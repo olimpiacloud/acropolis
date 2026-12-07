@@ -1,8 +1,7 @@
-export type Product = "olimpia" | "agora" | "acropolis";
+export type Product = "olimpia" | "acropolis";
 
 const sites: Record<Product, { name: string; url: string; repo: string; tag?: string }> = {
   olimpia: { name: "Olimpia", url: "https://docs.olimpia.dev", repo: "https://github.com/olimpiacloud" },
-  agora: { name: "Agora", url: "https://agora.olimpia.dev", repo: "https://github.com/olimpiacloud/agora" },
   acropolis: {
     name: "Acropolis",
     url: "https://acropolis.olimpia.dev",
@@ -13,17 +12,15 @@ const sites: Record<Product, { name: string; url: string; repo: string; tag?: st
 
 const sections: Record<Product, { agents: string; humans: string }> = {
   olimpia: { agents: "/agentes", humans: "/introduccion" },
-  agora: { agents: "/agents", humans: "/introduction" },
   acropolis: { agents: "/agents", humans: "/introduction" },
 };
 
 const ctas: Record<Product, { href: string; label: string | Record<string, string> }> = {
   olimpia: { href: "https://olimpia.dev/dashboard", label: { en: "Open the console", es: "Abrir la consola" } },
-  agora: { href: "/install", label: { en: "Install", es: "Instalar" } },
   acropolis: { href: "https://github.com/olimpiacloud/acropolis", label: "GitHub" },
 };
 
-const defaultLocales: Record<Product, "en" | "es"> = { olimpia: "es", agora: "en", acropolis: "en" };
+const defaultLocales: Record<Product, "en" | "es"> = { olimpia: "es", acropolis: "en" };
 
 export const tagline = {
   en: "What is built on stone, lasts.",
@@ -48,7 +45,15 @@ export function family(product: Product) {
       radius: "sm" as const,
       mode: "system" as const,
       fonts: {
-        display: { name: "Redaction 10", provider: "fontsource", weights: [400, 700], fallback: "serif" },
+        display: {
+          name: "Redaction 10",
+          fallback: "serif",
+          variants: [
+            { src: "public/fonts/redaction-10-latin-400-normal.woff2", weight: 400, style: "normal" },
+            { src: "public/fonts/redaction-10-latin-700-normal.woff2", weight: 700, style: "normal" },
+            { src: "public/fonts/redaction-10-latin-400-italic.woff2", weight: 400, style: "italic" },
+          ],
+        },
         body: { name: "Commissioner", weights: ["100..900"] },
         mono: "jetbrains-mono",
       },
@@ -93,7 +98,6 @@ export function family(product: Product) {
       links: [
         { label: "Olimpia", href: "https://olimpia.dev" },
         { label: "Olimpia Docs", href: sites.olimpia.url },
-        { label: "Agora", href: sites.agora.url },
         { label: { en: "Acropolis (experimental)", es: "Acropolis (experimental)" }, href: sites.acropolis.url },
         { label: "GitHub", href: site.repo },
         { label: "hola@olimpia.dev", href: "mailto:hola@olimpia.dev" },
