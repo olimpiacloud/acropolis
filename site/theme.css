@@ -126,7 +126,7 @@ header .family-brand > a:first-child {
   white-space: nowrap;
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 79.99rem) {
   .family-badge,
   .family-by {
     display: none;
