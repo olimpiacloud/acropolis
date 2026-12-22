@@ -1,6 +1,6 @@
 # Layerpack docs
 
-Source of [layerpack.olimpia.dev](https://layerpack.olimpia.dev), built with [Blume](https://useblume.dev). Content is in `docs/` (MDX, ordered by `docs/meta.ts`); `blume.config.ts`, `theme.css` and `components/Logo.astro` hold the configuration, the Olimpia palette and the header with the Experimental badge.
+Source of [layerpack.olimpia.dev](https://layerpack.olimpia.dev), built with [Blume](https://useblume.dev). Content is in `docs/` (MDX, ordered by `docs/meta.ts`); `blume.config.ts`, `theme.css` and `components/Logo.astro` hold the configuration, Olimpia's palette and the logo.
 
 ```bash
 bun install

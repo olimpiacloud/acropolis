@@ -23,7 +23,7 @@ Layerpack is at 0.x: only the latest published version receives security fixes. 
 
 ## Threat model
 
-Layerpack is designed to build third-party repos inside a PaaS (see the "In production" section of the [README](README.md) and decisions D18, D19 and D22 in [`docs/decisions.md`](docs/decisions.md)):
+Layerpack is designed to build third-party repos inside a PaaS (see [Production](https://layerpack.olimpia.dev/production) and decisions D18, D19 and D22 in [`docs/decisions.md`](docs/decisions.md)):
 
 - **Untrusted:** all content of the app repo (code, lockfiles, `railpack.json`/`layerpack.json`, patches, build scripts) and the app variables (`-e`).
 - **Trusted:** whoever operates the builder and the environment of the `layerpack` process (operator `LAYERPACK_*` variables, registry credentials).

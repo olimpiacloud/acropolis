@@ -7,6 +7,41 @@ sidebar:
 
 The source is [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md). Until 0.3.1 Layerpack was called Acropolis.
 
+## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
+
+The tests that other builders publish now run on every change, at their current versions. This release fixes what they found.
+
+### Node
+
+- **pnpm 12 works.** It became a native program that downloads itself on first use, which a build step can't do. Its lockfile with two documents is read too.
+- Commands of packages installed with a recent pnpm are linked again. The lockfile no longer says which packages have one, and `next` or `vite` were missing in workspaces.
+- `latest` no longer picks an alpha of the next Node.
+- If the start command uses a development dependency, such as `tsx`, the image keeps them, with a warning. It used to fail when starting.
+- Nx no longer stops a build at random, Turborepo works with pnpm 11, and yarn works with `nodeLinker: pnpm`.
+- Without a lockfile, a package's optional dependencies for other systems no longer stop the build.
+- Cypress and Husky are not installed during a build.
+
+### Other languages
+
+- **Java:** projects with the Maven wrapper build again. With several jars, the one with the dependencies inside is started.
+- **Python:** a package without a prebuilt version is compiled instead of failing. Flask and FastAPI start from `app.py` and other names, not only `main.py`. Django runs `collectstatic` when it has a `STATIC_ROOT`.
+- **Go:** libraries, tests and helper scripts at the root are no longer taken for the program. `LAYERPACK_GO_WORKSPACE_MODULE` picks a module of a `go.work`.
+- **PHP:** Symfony is supported. Apps with `public/index.php` are served from `public`. Errors are not shown to visitors.
+- **Ruby:** apps on Rack 3 start with puma, unicorn or thin when `rackup` is not there. `~> 3.4.0` uses the latest 3.4. ExecJS works with recent Node versions.
+- **.NET:** the app listens on `PORT`, reads its `appsettings.json` and honors `AssemblyName` and `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** apps build on systems with a glibc newer than 2.41, such as Ubuntu 26.04.
+- A Procfile without `web` uses `worker`, or its first process.
+- Default versions: Go 1.26 and Rust 1.98.
+
+### Images
+
+- `docker load` reads the `--oci` file with Docker's classic image store too, not only with containerd's.
+- Base images that repeat a layer no longer fail with `Too many levels of symbolic links`.
+
+### Errors
+
+- A package registry that answers `429` counts as infrastructure (exit code `75`), so the build can be retried.
+
 ## [0.4.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.4.0) - 2026-12-22
 
 Acropolis is now Layerpack. Existing setups keep working:

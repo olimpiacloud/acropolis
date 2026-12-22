@@ -9,6 +9,41 @@ sidebar:
 
 El original está en [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), en inglés. Hasta la 0.3.1 Layerpack se llamó Acropolis.
 
+## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
+
+Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su versión actual. Esta versión arregla lo que encontraron.
+
+### Node
+
+- **pnpm 12 funciona.** Pasó a ser un programa nativo que se descarga la primera vez que se usa, y un paso del build no puede hacerlo. También se lee su lockfile con dos documentos.
+- Se vuelven a enlazar los comandos de los paquetes instalados con un pnpm reciente. El lockfile ya no dice qué paquetes tienen uno, y en los workspaces faltaban `next` o `vite`.
+- `latest` ya no elige una alfa del próximo Node.
+- Si el comando de inicio usa una dependencia de desarrollo, como `tsx`, la imagen las conserva y avisa. Antes fallaba al arrancar.
+- Nx ya no corta un build al azar, Turborepo funciona con pnpm 11 y yarn funciona con `nodeLinker: pnpm`.
+- Sin lockfile, las dependencias opcionales de un paquete para otros sistemas ya no detienen el build.
+- Cypress y Husky no se instalan durante un build.
+
+### Otros lenguajes
+
+- **Java:** los proyectos con el wrapper de Maven vuelven a construirse. Si hay varios jar, se inicia el que trae las dependencias.
+- **Python:** un paquete sin versión precompilada se compila en lugar de fallar. Flask y FastAPI arrancan desde `app.py` y otros nombres, no solo `main.py`. Django ejecuta `collectstatic` cuando tiene un `STATIC_ROOT`.
+- **Go:** las librerías, las pruebas y los scripts auxiliares de la raíz ya no se confunden con el programa. `LAYERPACK_GO_WORKSPACE_MODULE` elige un módulo de un `go.work`.
+- **PHP:** se soporta Symfony. Las apps con `public/index.php` se sirven desde `public`. Los errores no se muestran a los visitantes.
+- **Ruby:** las apps con Rack 3 arrancan con puma, unicorn o thin si falta `rackup`. `~> 3.4.0` usa la última 3.4. ExecJS funciona con versiones recientes de Node.
+- **.NET:** la app escucha en `PORT`, lee su `appsettings.json` y respeta `AssemblyName` y `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** las apps se construyen en sistemas con una glibc posterior a la 2.41, como Ubuntu 26.04.
+- Un Procfile sin `web` usa `worker`, o su primer proceso.
+- Versiones por defecto: Go 1.26 y Rust 1.98.
+
+### Imágenes
+
+- `docker load` lee el archivo de `--oci` también con el almacén clásico de Docker, no solo con el de containerd.
+- Las imágenes base que repiten una capa ya no fallan con `Too many levels of symbolic links`.
+
+### Errores
+
+- Un registry de paquetes que responde `429` cuenta como infraestructura (código de salida `75`), así que el build se puede reintentar.
+
 ## [0.4.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.4.0) - 2026-12-22
 
 Acropolis ahora se llama Layerpack. Lo que ya tenías sigue funcionando:
