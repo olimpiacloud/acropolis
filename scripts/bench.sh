@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-EXT="${ACROPOLIS_EXT:-$PWD/../acropolis-ext}"
-UNIT=acropolis-bench
+EXT="${LAYERPACK_EXT:-$PWD/../layerpack-ext}"
+UNIT=layerpack-bench
 
 label() {
   python3 - "$@" <<'PY'
@@ -14,8 +14,8 @@ for path in sys.argv[1:]:
         if not line.strip():
             continue
         r = json.loads(line)
-        if r["tool"] in ("acropolis", "acro"):
-            r["tool"] = f"acropolis@{name}"
+        if r["tool"] in ("layerpack", "acro"):
+            r["tool"] = f"layerpack@{name}"
         out.append(json.dumps(r))
 print("\n".join(out))
 PY
@@ -24,15 +24,15 @@ PY
 case "${1:-}" in
   report)
     shift
-    [ $# -gt 0 ] || set -- bench/results/baseline-2cpu-91378f6.jsonl $(ls -t bench/results/acropolis-*.jsonl 2>/dev/null | head -1)
+    [ $# -gt 0 ] || set -- bench/results/baseline-2cpu-91378f6.jsonl $(ls -t bench/results/layerpack-*.jsonl 2>/dev/null | head -1)
     tmp=$(mktemp --suffix=.jsonl)
     label "$@" > "$tmp"
-    target/"${PROFILE:-release}"/acropolis report "$tmp" 2>/dev/null || target/fast/acropolis report "$tmp"
+    target/"${PROFILE:-release}"/layerpack report "$tmp" 2>/dev/null || target/fast/layerpack report "$tmp"
     rm -f "$tmp"
     exit 0 ;;
   status)
     systemctl is-active "$UNIT" || true
-    tail -3 "$(ls -t /tmp/acropolis-bench-*.log | head -1)" 2>/dev/null || true
+    tail -3 "$(ls -t /tmp/layerpack-bench-*.log | head -1)" 2>/dev/null || true
     exit 0 ;;
 esac
 
@@ -44,22 +44,22 @@ PROFILE="${PROFILE:-release}" scripts/build.sh
 rev=$(git rev-parse --short HEAD)
 git diff --quiet HEAD -- crates Cargo.toml Cargo.lock || rev="$rev-dirty"
 stamp=$(date +%Y%m%d-%H%M%S)
-prev=$(ls -t "$EXT"/bin/acropolis-bench-* 2>/dev/null | head -1 || true)
-bin="$EXT/bin/acropolis-bench-$rev-$stamp"
-cp target/"${PROFILE:-release}"/acropolis "$bin"
-ls -t "$EXT"/bin/acropolis-bench-* 2>/dev/null | tail -n +5 | xargs -r rm -f || true
-tools="${TOOLS:-acropolis}"
-out="bench/results/acropolis-$rev-$stamp.jsonl"
+prev=$(ls -t "$EXT"/bin/layerpack-bench-* 2>/dev/null | head -1 || true)
+bin="$EXT/bin/layerpack-bench-$rev-$stamp"
+cp target/"${PROFILE:-release}"/layerpack "$bin"
+ls -t "$EXT"/bin/layerpack-bench-* 2>/dev/null | tail -n +5 | xargs -r rm -f || true
+tools="${TOOLS:-layerpack}"
+out="bench/results/layerpack-$rev-$stamp.jsonl"
 if [ "${AB:-0}" = 1 ]; then
   base="${AB_BASE:-$prev}"
-  [ -n "$base" ] || { echo "AB=1 needs a previous acropolis-bench binary in $EXT/bin (or AB_BASE=path)" >&2; exit 1; }
-  plabel=$(basename "$base" | sed -E 's/^acropolis-bench-//')
-  tools="acropolis@$plabel=$base,acropolis@$rev-$stamp=$bin"
+  [ -n "$base" ] || { echo "AB=1 needs a previous layerpack-bench binary in $EXT/bin (or AB_BASE=path)" >&2; exit 1; }
+  plabel=$(basename "$base" | sed -E 's/^layerpack-bench-//')
+  tools="layerpack@$plabel=$base,layerpack@$rev-$stamp=$bin"
   out="bench/results/ab-$plabel-vs-$rev-$stamp.jsonl"
-elif [ "$tools" != acropolis ]; then
+elif [ "$tools" != layerpack ]; then
   out="bench/results/full-${SCENARIO:-both}-$rev-$stamp.jsonl"
 fi
-log="/tmp/acropolis-bench-$stamp.log"
+log="/tmp/layerpack-bench-$stamp.log"
 
 systemd-run --quiet --collect --unit "$UNIT" -p OOMPolicy=continue \
   --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=HOME="$HOME" \

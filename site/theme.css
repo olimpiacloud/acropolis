@@ -40,10 +40,6 @@
   --olimpia-olivo: #58c492;
 }
 
-img[src^="/arte/"] {
-  image-rendering: pixelated;
-}
-
 h1,
 h2,
 h3,

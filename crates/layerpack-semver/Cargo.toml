@@ -1,0 +1,16 @@
+[package]
+name = "layerpack-semver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+semver.workspace = true
+
+[lints]
+workspace = true

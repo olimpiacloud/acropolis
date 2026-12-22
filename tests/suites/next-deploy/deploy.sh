@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # NEXT_TEST_DEPLOY_SCRIPT_PATH for the Next.js deploy tests (NEXT_TEST_MODE=deploy).
-# The harness runs it with cwd set to the isolated test app: build it with Acropolis (OCI tar, like Olimpia),
+# The harness runs it with cwd set to the isolated test app: build it with Layerpack (OCI tar, like Olimpia),
 # `docker load` + `docker run` it on a free local port and print the URL. Only the URL goes to stdout; the
 # rest goes to stderr and to files in the app dir that logs.sh replays.
 set -euo pipefail
-: "${ACROPOLIS_BIN:?set ACROPOLIS_BIN (run.sh does)}"
-home="${ACROPOLIS_DEPLOY_HOME:-/tmp/acropolis-next-deploy-home}"
+: "${LAYERPACK_BIN:?set LAYERPACK_BIN (run.sh does)}"
+home="${LAYERPACK_DEPLOY_HOME:-/tmp/layerpack-next-deploy-home}"
 id="nd-$(basename "$PWD" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | cut -c1-40)-$$"
-image="acropolis-next-deploy/$id:latest"
+image="layerpack-next-deploy/$id:latest"
 deployment_id="dpl-$id"
 
 # The app's variables are the ones the harness put on top of run.sh's own environment (`createNext({ env })`);
@@ -20,7 +20,7 @@ for kv in data.split("\0"):
     if "=" in kv:
         k, v = kv.split("=", 1)
         base[k] = v
-skip_prefix = ("JEST_", "NEXT_TEST_", "npm_", "__NEXT_TEST", "PLAYWRIGHT", "NEXT_DEPLOY_", "ACROPOLIS_")
+skip_prefix = ("JEST_", "NEXT_TEST_", "npm_", "__NEXT_TEST", "PLAYWRIGHT", "NEXT_DEPLOY_", "LAYERPACK_")
 skip = {"NODE_ENV", "PWD", "OLDPWD", "SHLVL", "_", "INIT_CWD", "NODE_OPTIONS", "FORCE_COLOR", "COLOR", "PATH", "HOME"}
 for k, v in sorted(os.environ.items()):
     if k in skip or k.startswith(skip_prefix) or base.get(k) == v:
@@ -32,7 +32,7 @@ args=(-e NEXT_TELEMETRY_DISABLED=1 -e NEXT_PRIVATE_TEST_MODE=e2e -e "NEXT_DEPLOY
 for kv in "${app_env[@]}"; do args+=(-e "$kv"); done
 
 # The harness writes `build` (next build + its post-build marker script) but no `start`, which Vercel doesn't need
-# and Acropolis (like Railpack) does: give the app the one `create-next-app` writes.
+# and Layerpack (like Railpack) does: give the app the one `create-next-app` writes.
 node -e '
 const fs = require("fs");
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -43,7 +43,7 @@ if (!pkg.scripts.start) {
 }'
 
 {
-  echo "=== acropolis build ($(date -u +%FT%TZ))"
+  echo "=== layerpack build ($(date -u +%FT%TZ))"
   echo "app env: ${app_env[*]%%=*}"
 } > .adapter-build.log
 # Diagnostics for every deployment, failed ones too, next to the run's results. A failed deploy gets no URL, so the
@@ -54,31 +54,31 @@ on_exit() {
     local keep
     keep="$(dirname "$NEXT_DEPLOY_BUILDS")/apps/$id"
     mkdir -p "$keep"
-    cp package.json .acropolis-info.json .adapter-build.log "$keep/" 2>/dev/null || true
+    cp package.json .layerpack-info.json .adapter-build.log "$keep/" 2>/dev/null || true
     docker history --no-trunc --format '{{.Size}}\t{{.CreatedBy}}' "$image" > "$keep/layers.tsv" 2>/dev/null || true
   fi
   if [ "$code" != 0 ]; then
     docker rm -f "$id" >/dev/null 2>&1 || true
     docker rmi "$image" >/dev/null 2>&1 || true
-    rm -f .acropolis-image.tar
+    rm -f .layerpack-image.tar
   fi
 }
 trap on_exit EXIT
 start=$(date +%s.%N)
 # Every test app is built once: a per-app cache would only fill the disk (~0.5 GB of node_modules each). The store
 # (tarballs, toolchains) is still shared.
-export ACROPOLIS_NO_CACHE=1
-if ! "$ACROPOLIS_BIN" --home "$home" build . --oci .acropolis-image.tar --info .acropolis-info.json "${args[@]}" \
+export LAYERPACK_NO_CACHE=1
+if ! "$LAYERPACK_BIN" --home "$home" build . --oci .layerpack-image.tar --info .layerpack-info.json "${args[@]}" \
   >> .adapter-build.log 2>&1; then
   tail -40 .adapter-build.log >&2
   exit 1
 fi
 build_s=$(python3 -c "import time; print(round(time.time() - $start, 1))")
 # Compressed size, as pushed (the e2e reports the registry size the same way).
-image_mb=$(stat -c %s .acropolis-image.tar | python3 -c 'import sys; print(round(int(sys.stdin.read()) / 1e6, 1))')
-loaded=$(docker load -i .acropolis-image.tar)
+image_mb=$(stat -c %s .layerpack-image.tar | python3 -c 'import sys; print(round(int(sys.stdin.read()) / 1e6, 1))')
+loaded=$(docker load -i .layerpack-image.tar)
 echo "docker load: $loaded" >> .adapter-build.log
-rm -f .acropolis-image.tar
+rm -f .layerpack-image.tar
 ref=$(printf '%s\n' "$loaded" | sed -n 's/^Loaded image: //p; s/^Loaded image ID: //p' | head -1)
 [ -n "$ref" ] || { echo "docker load printed no image: $loaded" >&2; exit 1; }
 docker tag "$ref" "$image"

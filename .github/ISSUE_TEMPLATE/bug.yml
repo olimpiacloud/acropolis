@@ -1,5 +1,5 @@
 name: Bug
-description: A build fails, the image doesn't run, or Acropolis does something other than expected.
+description: A build fails, the image doesn't run, or Layerpack does something other than expected.
 labels: [bug]
 body:
   - type: markdown
@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `acropolis --version`.
-      placeholder: acropolis 0.1.0
+      description: Output of `layerpack --version`.
+      placeholder: layerpack 0.1.0
     validations:
       required: true
   - type: input
@@ -39,7 +39,7 @@ body:
     id: plan
     attributes:
       label: Plan
-      description: Output of `acropolis plan <dir> --json`.
+      description: Output of `layerpack plan <dir> --json`.
       render: json
   - type: textarea
     id: events

@@ -1,12 +1,12 @@
 name: App not detected
-description: Acropolis doesn't recognize the language or framework, or picks the wrong version, start command or base image.
+description: Layerpack doesn't recognize the language or framework, or picks the wrong version, start command or base image.
 labels: [detection]
 body:
   - type: input
     id: version
     attributes:
       label: Version
-      description: Output of `acropolis --version`.
+      description: Output of `layerpack --version`.
     validations:
       required: true
   - type: input
@@ -27,7 +27,7 @@ body:
     id: plan
     attributes:
       label: Plan
-      description: Output of `acropolis plan <dir> --json`.
+      description: Output of `layerpack plan <dir> --json`.
       render: json
     validations:
       required: true
@@ -35,5 +35,5 @@ body:
     id: config
     attributes:
       label: Config
-      description: Contents of `railpack.json` or `acropolis.json`, if any.
+      description: Contents of `railpack.json` or `layerpack.json`, if any.
       render: json

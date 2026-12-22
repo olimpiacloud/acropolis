@@ -1,0 +1,31 @@
+[package]
+name = "layerpack-toolchain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+layerpack-events.workspace = true
+layerpack-store.workspace = true
+layerpack-fetch.workspace = true
+layerpack-oci.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+flate2.workspace = true
+semver.workspace = true
+layerpack-semver = { path = "../layerpack-semver" }
+layerpack-gomod = { path = "../layerpack-gomod" }
+reqwest.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

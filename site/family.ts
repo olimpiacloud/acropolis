@@ -1,12 +1,12 @@
-export type Product = "olimpia" | "agora" | "acropolis";
+export type Product = "olimpia" | "agora" | "layerpack";
 
 const sites: Record<Product, { name: string; url: string; repo: string; tag?: string }> = {
   olimpia: { name: "Olimpia", url: "https://docs.olimpia.dev", repo: "https://github.com/olimpiacloud" },
   agora: { name: "Agora", url: "https://agora.olimpia.dev", repo: "https://github.com/olimpiacloud/agora" },
-  acropolis: {
-    name: "Acropolis",
-    url: "https://acropolis.olimpia.dev",
-    repo: "https://github.com/olimpiacloud/acropolis",
+  layerpack: {
+    name: "Layerpack",
+    url: "https://layerpack.olimpia.dev",
+    repo: "https://github.com/olimpiacloud/layerpack",
     tag: "Experimental",
   },
 };
@@ -14,16 +14,16 @@ const sites: Record<Product, { name: string; url: string; repo: string; tag?: st
 const sections: Record<Product, { agents: string; humans: string }> = {
   olimpia: { agents: "/agentes", humans: "/introduccion" },
   agora: { agents: "/agents", humans: "/introduction" },
-  acropolis: { agents: "/agents", humans: "/introduction" },
+  layerpack: { agents: "/agents", humans: "/introduction" },
 };
 
 const ctas: Record<Product, { href: string; label: string | Record<string, string> }> = {
   olimpia: { href: "https://olimpia.dev/dashboard", label: { en: "Open the console", es: "Abrir la consola" } },
   agora: { href: "/install", label: { en: "Install", es: "Instalar" } },
-  acropolis: { href: "https://github.com/olimpiacloud/acropolis", label: "GitHub" },
+  layerpack: { href: "https://github.com/olimpiacloud/layerpack", label: "GitHub" },
 };
 
-const defaultLocales: Record<Product, "en" | "es"> = { olimpia: "es", agora: "en", acropolis: "en" };
+const defaultLocales: Record<Product, "en" | "es"> = { olimpia: "es", agora: "en", layerpack: "en" };
 
 export const tagline = {
   en: "What is built on stone, lasts.",
@@ -73,12 +73,12 @@ export function family(product: Product) {
       actions: [{ href: "https://olimpia.dev", label: "olimpia.dev" }],
       repo: false,
     },
-    ...(product === "acropolis"
+    ...(product === "layerpack"
       ? {
           banner: {
             content: {
-              en: "Acropolis is experimental: interfaces, output and defaults can change between releases.",
-              es: "Acropolis es experimental: la interfaz, la salida y los valores por defecto pueden cambiar entre versiones.",
+              en: "Layerpack is experimental: interfaces, output and defaults can change between releases.",
+              es: "Layerpack es experimental: la interfaz, la salida y los valores por defecto pueden cambiar entre versiones.",
             },
             link: { text: { en: "What that means", es: "Qué significa" }, href: "/introduction#status" },
           },
@@ -94,7 +94,7 @@ export function family(product: Product) {
         { label: "Olimpia", href: "https://olimpia.dev" },
         { label: "Olimpia Docs", href: sites.olimpia.url },
         { label: "Agora", href: sites.agora.url },
-        { label: { en: "Acropolis (experimental)", es: "Acropolis (experimental)" }, href: sites.acropolis.url },
+        { label: { en: "Layerpack (experimental)", es: "Layerpack (experimental)" }, href: sites.layerpack.url },
         { label: "GitHub", href: site.repo },
         { label: "hola@olimpia.dev", href: "mailto:hola@olimpia.dev" },
       ],

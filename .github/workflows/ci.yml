@@ -54,7 +54,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # Acropolis runs as root in production; the sandbox tests (mount and
+      # Layerpack runs as root in production; the sandbox tests (mount and
       # network namespaces) only run as root. Cargo builds as the runner user
       # and only the test binaries run through sudo.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
@@ -126,12 +126,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --bin acropolis
-      # Outside the repository, like the local `acropolis-ext` clone the snapshots come from.
+      - run: cargo build --locked --bin layerpack
+      # Outside the repository, like the local `layerpack-ext` clone the snapshots come from.
       - run: mv .railpack "$RUNNER_TEMP/railpack"
       - name: Compare plan snapshots
         run: scripts/plans.sh
         env:
-          BIN: target/debug/acropolis
+          BIN: target/debug/layerpack
           EXAMPLES: ${{ runner.temp }}/railpack/examples
           VERBOSE: "1"

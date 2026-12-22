@@ -2,7 +2,7 @@
 # `cargo deny check` runs in CI (advisories, bans, licenses, sources).
 
 [graph]
-# Acropolis only builds for Linux (namespaces, overlayfs).
+# Layerpack only builds for Linux (namespaces, overlayfs).
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 all-features = true
 

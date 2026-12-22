@@ -1,6 +1,6 @@
 name: release
 
-# Builds the `acropolis` binaries and the builder image for a published
+# Builds the `layerpack` binaries and the builder image for a published
 # release (created by release-plz.yml) and attaches them to it.
 on:
   release:
@@ -68,21 +68,22 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
-          cargo build --release --locked --bin acropolis
-          strip target/release/acropolis
-          target/release/acropolis --version
+          cargo build --release --locked --bin layerpack
+          strip target/release/layerpack
+          target/release/layerpack --version
       - name: Package
         env:
           TAG: ${{ needs.tag.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          name="acropolis-$TAG-$TARGET"
+          name="layerpack-$TAG-$TARGET"
           mkdir -p "dist/$name"
-          cp target/release/acropolis LICENSE-APACHE LICENSE-MIT README.md "dist/$name/"
+          cp target/release/layerpack LICENSE-APACHE LICENSE-MIT README.md "dist/$name/"
+          ln -s layerpack "dist/$name/acropolis"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: acropolis-${{ matrix.target }}
+          name: layerpack-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -99,7 +100,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: acropolis-*
+          pattern: layerpack-*
           path: dist
           merge-multiple: true
       - run: sha256sum -- *.tar.gz > SHA256SUMS
@@ -133,7 +134,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/acropolis-builder
+      IMAGE: ghcr.io/${{ github.repository_owner }}/layerpack-builder
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,7 +189,7 @@ jobs:
       attestations: write # store the attestation
       artifact-metadata: write # artifact storage record
     env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/acropolis-builder
+      IMAGE: ghcr.io/${{ github.repository_owner }}/layerpack-builder
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
