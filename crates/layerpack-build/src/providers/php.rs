@@ -319,8 +319,9 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         &["php-setup"],
     );
     let mut files = BTreeMap::new();
+    let only_public = !dir.join("index.php").exists() && dir.join("public/index.php").exists();
     let root = env.config("PHP_ROOT_DIR").map(|(r, _)| r).unwrap_or_else(|| {
-        if laravel || symfony {
+        if laravel || symfony || only_public {
             "/app/public".into()
         } else {
             "/app".into()

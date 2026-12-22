@@ -281,7 +281,7 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
         Some(_) if sdk.split('.').count() > 1 => sdk.split('.').take(2).collect::<Vec<_>>().join("."),
         _ => runtime_version,
     };
-    let web = text.contains("Microsoft.NET.Sdk.Web");
+    let web = text.contains("Microsoft.NET.Sdk.Web") || text.contains("Microsoft.AspNetCore.App");
     let runtime = if web { "aspnet" } else { "runtime" };
     let project = proj.rsplit_once('.').map_or(proj.as_str(), |(name, _)| name);
     let assembly = assembly_name(&text, project).unwrap_or_else(|| project.to_string());
@@ -355,6 +355,13 @@ fn gradle_java(dir: &Path) -> Option<String> {
     )
 }
 
+/// Builds leave several jars: the one with the dependencies inside is the largest.
+fn runnable_jar(quarkus: &str, jars: &str) -> String {
+    format!(
+        "java $JAVA_OPTS -jar $({{ ls -1 {quarkus}; ls -1S {jars}; }} 2>/dev/null | grep -vE '(-sources|-javadoc|-tests|-plain)[.]jar$|(^|/)original-|^buildSrc/' | head -1)"
+    )
+}
+
 fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
     let pom = read(dir, "pom.xml");
     let gradle = dir.join("gradlew").exists();
@@ -406,8 +413,10 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
                 "chmod +x gradlew".into(),
                 "./gradlew clean build -x check -x test -Pproduction".into(),
             ],
-            "java $JAVA_OPTS -jar $(ls -1 */build/libs/*jar build/libs/*jar 2>/dev/null | grep -v plain | head -1)"
-                .to_string(),
+            runnable_jar(
+                "build/quarkus-app/quarkus-run.jar",
+                "*/build/libs/*.jar build/libs/*.jar",
+            ),
         )
     } else {
         let mvn = if dir.join("mvnw").exists() {
@@ -419,7 +428,7 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
         (
             format!("maven:3-eclipse-temurin-{jdk}"),
             vec![format!("{mvn} -B -DskipTests clean install -Pproduction")],
-            "java $JAVA_OPTS -jar $(ls -1 target/*.jar | head -1)".to_string(),
+            runnable_jar("target/quarkus-app/quarkus-run.jar", "target/*.jar"),
         )
     };
     Ok(ImageBuild {

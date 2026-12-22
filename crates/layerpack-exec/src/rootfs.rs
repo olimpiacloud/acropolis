@@ -119,12 +119,14 @@ pub async fn run(spec: RootfsRun) -> Result<Vec<String>> {
             spec.upper.display()
         );
     }
-    let lower: Vec<String> = spec
-        .lower
-        .iter()
-        .rev()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    let mut lower: Vec<String> = Vec::new();
+    for p in spec.lower.iter().rev() {
+        let p = p.to_string_lossy().into_owned();
+        // Images repeat layers, usually empty ones, and the kernel refuses the same directory twice (ELOOP).
+        if !lower.contains(&p) {
+            lower.push(p);
+        }
+    }
     let opts = format!(
         "lowerdir={},upperdir={},workdir={}",
         lower.join(":"),
