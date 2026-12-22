@@ -43,12 +43,12 @@ export function family(product: Product) {
       routeByBrowserLanguage: true,
     },
     theme: {
-      accent: { light: "#1d63d8", dark: "#6aa8ff" },
+      accent: { light: "#1457e0", dark: "#6ea8ff" },
       background: { light: "#ffffff", dark: "#070b16" },
       radius: "sm" as const,
       mode: "system" as const,
       fonts: {
-        display: { name: "Redaction 10", provider: "fontsource", weights: [400, 700], fallback: "serif" },
+        display: { name: "Hanken Grotesk", weights: ["100..900"] },
         body: { name: "Commissioner", weights: ["100..900"] },
         mono: "jetbrains-mono",
       },
@@ -100,7 +100,7 @@ export function family(product: Product) {
       ],
     },
     seo: {
-      og: { logo: "/logo.svg", palette: { background: "#ffffff", foreground: "#0e1726", accent: "#1d63d8" } },
+      og: { logo: "/logo.svg", palette: { background: "#ffffff", foreground: "#071638", accent: "#1457e0" } },
     },
     lastModified: "git" as const,
     deployment: { site: site.url },
