@@ -8,17 +8,17 @@
   "cmd": [
    "/bin/sh",
    "-c",
-   "exec dotnet out/csharp-api.dll"
+   "cd out && ASPNETCORE_URLS=\"${ASPNETCORE_URLS:-http://0.0.0.0:${PORT:-3000}}\" exec dotnet 'csharp-api.dll'"
   ],
   "entrypoint": [],
   "env": [
    [
-    "ASPNETCORE_URLS",
-    "http://0.0.0.0:8080"
-   ],
-   [
     "DOTNET_CLI_TELEMETRY_OPTOUT",
     "1"
+   ],
+   [
+    "DOTNET_ROLL_FORWARD",
+    "Major"
    ]
   ],
   "layers": [

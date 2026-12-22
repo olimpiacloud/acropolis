@@ -314,7 +314,7 @@ pub fn detect(dir: &Path, env: &Env) -> Result<App> {
         return Ok(App::Node(detect_node(dir, env)?));
     }
     bail!(
-        "could not detect how to build {}: no package.json or go.mod",
+        "could not detect how to build {}: no file of a supported language, such as package.json, go.mod or requirements.txt",
         dir.display()
     )
 }

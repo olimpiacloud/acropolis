@@ -529,7 +529,8 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         ));
     }
     commands.extend(install.into_iter().map(|c| {
-        if build_pkgs.contains(&"g++") || !(c.starts_with("uv ") || c.starts_with("pip ")) {
+        let installs = ["uv sync", "uv pip install", "pip install"].iter().any(|p| c.starts_with(p));
+        if build_pkgs.contains(&"g++") || !installs {
             return c;
         }
         // A package without a wheel for this Python needs a compiler, which only shows when the install fails.

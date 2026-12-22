@@ -1,13 +1,13 @@
 ---
 title: Benchmarks
-description: Cold builds, rebuilds, image size and peak RAM of Layerpack against Docker and Railpack.
+description: Time, size and memory against Docker and Railpack.
 sidebar:
   icon: gauge
 ---
 
-## Sample apps
+Measured in October 2026 with Layerpack 0.3, 2 CPUs, the three tools on the same day, median of two runs. Docker uses a multi-stage Dockerfile written for each app ([`bench/dockerfiles`](https://github.com/olimpiacloud/layerpack/tree/main/bench/dockerfiles)).
 
-Cold and rebuild benchmark with 2 CPUs, all three tools on the same day under the same conditions, median of 2 runs. Docker uses an idiomatic multi-stage Dockerfile for each app ([`bench/dockerfiles`](https://github.com/olimpiacloud/layerpack/tree/main/bench/dockerfiles)).
+## First build
 
 | app | cold time (Docker / Railpack / **Layerpack**) | image (Docker / Railpack / **Layerpack**) | peak RAM (Docker / Railpack / **Layerpack**) |
 | --- | --- | --- | --- |
@@ -19,29 +19,27 @@ Cold and rebuild benchmark with 2 CPUs, all three tools on the same day under th
 | TanStack Start | 26.8 s / 78.1 s / **8.1 s** | 80.1 / 203.0 / **53.6 MB** | 1242 / 3575 / **960 MB** |
 | Next 15 | 118.1 s / 170.5 s / **47.5 s** | 105.4 / 345.6 / **69.8 MB** | 3075 / 4560 / **1936 MB** |
 
-Rebuild after changing one file (Docker / Railpack / **Layerpack**): Go 41 s / 5.8 s / **1.1 s**, Rust 49 s / 15 s / **6.5 s** and Next 71 s / 81 s / **24.8 s**.
+Memory includes the disk cache of the system. Without it, a first build uses about the same as Docker: most of it is each language's compiler.
 
-Peak RAM includes page cache. Anonymous memory, which cannot be reclaimed, is on par with Docker on cold builds and below it on rebuilds: most of it is each language's compiler, not Layerpack.
+## After changing one file
+
+| app | Docker | Railpack | **Layerpack** |
+| --- | --- | --- | --- |
+| Go | 41 s | 5.8 s | **1.1 s** |
+| Rust | 49 s | 15 s | **6.5 s** |
+| Next 15 | 71 s | 81 s | **24.8 s** |
 
 ## A real monorepo
 
-olimpia-cloud (bun workspace; a TanStack Start/Nitro web app and an Axum + sqlx API), against its own production Dockerfiles, 4 CPUs, median of 2 runs:
+Olimpia's own web and API, against their production Dockerfiles, with 4 CPUs:
 
 | app | cold (Docker / **Layerpack**) | rebuild, one file changed | image, compressed / unpacked | peak RAM, cold / rebuild |
 | --- | --- | --- | --- | --- |
 | web | 53.3 s / **42.4 s** | 26.0 s / **26.9 s** | 66.4 / 259.2 MB vs **57.1 / 224.0 MB** | 3077 / 3187 MB vs **3708 / 1875 MB** |
 | api | 240.5 s / **228.0 s** | 109.7 s / **115.3 s** | 23.2 / 91.1 MB vs **24.5 / 95.2 MB** | 3988 / 3918 MB vs **3483 / 1781 MB** |
 
-Here the compilers dominate (`vp build` ~20 s, `cargo build --release` of the API ~190 s), and those Dockerfiles are already well tuned (cache mounts, distroless/alpine runtimes), so the gap is small. Layerpack builds them with no Dockerfile: it only needed a `layerpack.json` input to copy `regctl` into the API image, as the Dockerfile does.
+Those Dockerfiles were already tuned and most of the time goes to the compilers, so the difference is small.
 
-## Reproducing
+## Run it yourself
 
-`TOOLS=layerpack,docker,railpack FRESH=1 scripts/bench.sh` runs the benchmark against Docker and Railpack (`TOOLS` defaults to Layerpack only; without `FRESH=1` cached results are reused), and `AB=1 scripts/bench.sh` compares two Layerpack binaries interleaved (`APPS=`, `RUNS=`).
-
-The script needs:
-
-- A release build (`target/release/layerpack`, or the profile in `PROFILE`), which it copies into `$LAYERPACK_EXT/bin`. That directory must exist; `LAYERPACK_EXT` defaults to `../layerpack-ext`.
-- Railpack at `$LAYERPACK_EXT/tools/railpack`.
-- A running systemd: it runs as a unit with `systemd-run`.
-
-With `AB=1`, the baseline is `AB_BASE=path/to/binary`, or else the newest `layerpack-bench-*` binary already in `$LAYERPACK_EXT/bin`. Every run copies its own binary into `$LAYERPACK_EXT/bin`, so if you rerun `AB=1` without code changes, the newest binary there is the same revision and the run compares it against itself. Set `AB_BASE` to pick the baseline explicitly. The apps are in [`bench/apps`](https://github.com/olimpiacloud/layerpack/tree/main/bench/apps).
+`TOOLS=layerpack,docker,railpack FRESH=1 scripts/bench.sh`. What it needs is explained at the top of the script and in [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).

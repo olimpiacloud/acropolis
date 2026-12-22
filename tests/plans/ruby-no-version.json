@@ -7,7 +7,7 @@
   "cmd": [
    "/bin/sh",
    "-c",
-   "exec bundle exec rackup config.ru -o 0.0.0.0 -p ${PORT:-3000}"
+   "exec bundle exec puma -b tcp://0.0.0.0:${PORT:-3000} config.ru"
   ],
   "entrypoint": [],
   "env": [

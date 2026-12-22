@@ -1,57 +1,36 @@
 ---
 title: Contributing
-description: Build and test Layerpack, run the plan snapshots and the e2e, and open a pull request.
+description: Build Layerpack, test it and send a change.
 sidebar:
   icon: git-pull-request
 ---
 
-Issues and PRs are welcome in Spanish or English; code, error messages and commits are in English. The full guide is [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).
-
-## Requirements
-
-- Linux x86_64 or arm64 (a VM or a `--privileged` container works on other systems).
-- A recent stable Rust (at least the `rust-version` in `Cargo.toml`) with `rustfmt` and `clippy`, and a C compiler.
-- Root for full builds and the sandbox tests; Docker for the e2e suite.
+Issues and pull requests are welcome in English or Spanish. Code and commits are in English. The full guide is [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).
 
 ## Build and test
 
+With Linux, a recent stable Rust and a C compiler:
+
 ```bash
-cargo build --bin layerpack           # target/debug/layerpack
-cargo test --workspace                # unit tests
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' cargo test --workspace  # as root, like CI
+cargo build --bin layerpack
+cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI runs the same plus `cargo deny check`, the minimum Rust version and the plan snapshots.
+## The suites
 
-## Plan snapshots
-
-`tests/plans` stores `layerpack plan --json` for the 131 Railpack examples, the fastest way to see whether a change alters detection:
+Each pull request that touches the code builds and runs the apps of other builders' tests on GitHub, and comes with a table of what changed. To run some of them at home you need root and Docker:
 
 ```bash
-mkdir -p ../layerpack-ext
-git clone https://github.com/railwayapp/railpack ../layerpack-ext/railpack
-git -C ../layerpack-ext/railpack checkout <RAILPACK_REF from .github/workflows/ci.yml>
-cargo build --bin layerpack
-BIN=target/debug/layerpack scripts/plans.sh            # compare
-BIN=target/debug/layerpack scripts/plans.sh update     # regenerate, if the change is intended
+cargo build --profile fast --bin layerpack
+sudo target/fast/layerpack e2e --examples "$(scripts/suite.sh railpack)" --filter python-flask
 ```
 
-If a PR changes plans, the `tests/plans` diff must be in the PR and the description must explain why.
+A failure that is not a bug goes in `tests/suites/known-failures.json`, with its reason.
 
-## e2e
+## Send it
 
-`scripts/e2e.sh` uses `target/fast/layerpack`, so run `scripts/build.sh` first. It runs the suite as a systemd unit (`systemd-run`, `systemctl`), so it needs a host with a running systemd: a privileged container without systemd can't run it. It builds each Railpack example, runs it with `docker run`, and checks the output; `--filter <example>` runs a single one. It is not required for a PR, but if you touch detection, dependency installation or layer assembly, running the affected examples saves a review round.
-
-## Pull requests
-
-- One change per PR, with a behavior test that fails without the change when possible.
-- The PR title follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) (`feat(npm): ...`, `fix(oci): ...`, `docs: ...`). PRs are squash-merged, and release-plz builds the next version and `CHANGELOG.md` from the titles.
-- Design decisions with measurements go in [`docs/decisions.md`](https://github.com/olimpiacloud/layerpack/blob/main/docs/decisions.md).
-- Vulnerabilities are reported privately: see [`SECURITY.md`](https://github.com/olimpiacloud/layerpack/blob/main/SECURITY.md).
-
-## This site
-
-The documentation lives in [`site/`](https://github.com/olimpiacloud/layerpack/tree/main/site) and is built with [Blume](https://useblume.dev). `cd site && bun install && bun run dev` serves it on `localhost:4321`. Blume runs on the `node` in your `PATH`, which must be 22.23.4 or later (what its Astro requires; Blume alone asks for 22.19.0).
+- One change per pull request, with a test that fails without it.
+- The title follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `fix(oci): ...`.
+- Security problems are [reported in private](/security#report-a-problem).

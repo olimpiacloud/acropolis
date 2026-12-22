@@ -66,6 +66,9 @@ pub async fn install(fetcher: &Fetcher, release: &NpmRelease, dest: &Path) -> Re
             },
         )
         .await?;
+    if release.name == "pnpm" {
+        install_pnpm_binary(fetcher, &release.version, &pkg_dir).await?;
+    }
     let bin_dir = dest.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let short = release.name.rsplit('/').next().unwrap_or(&release.name).to_string();
@@ -102,4 +105,35 @@ pub async fn install(fetcher: &Fetcher, release: &NpmRelease, dest: &Path) -> Re
         bin_dir,
         archive: Some(blob),
     })
+}
+
+/// Since version 12 the `pnpm` package is a wrapper that fetches its native binary on first use, into its own folder,
+/// which build steps cannot write to. The binary goes in now, as the package's install script would do.
+async fn install_pnpm_binary(fetcher: &Fetcher, version: &str, pkg_dir: &Path) -> Result<()> {
+    let platform = format!("@pnpm/exe.linux-{}", crate::node::arch());
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(pkg_dir.join("package.json"))?)?;
+    if manifest["optionalDependencies"].get(&platform).is_none() {
+        return Ok(());
+    }
+    let native = resolve(fetcher, &platform, version).await?;
+    let into = pkg_dir.to_path_buf();
+    fetcher
+        .blob_streaming(
+            &native.name,
+            &native.tarball,
+            &HeaderMap::new(),
+            Some(native.integrity.clone()),
+            move |r| {
+                let mut gz = flate2::read::GzDecoder::new(r);
+                crate::extract_tar_filtered(&mut gz, &into, 1, &|rel| rel == "pnpm")
+            },
+        )
+        .await
+        .with_context(|| format!("installing the pnpm {version} binary"))?;
+    for alias in ["pn", "pnpx", "pnx"] {
+        let path = pkg_dir.join(alias);
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink("pnpm", &path)?;
+    }
+    Ok(())
 }

@@ -110,6 +110,6 @@
   }
  ],
  "warnings": [
-  "crates with system libraries are built inside the rust image with network access"
+  "the build runs inside the rust image with network access"
  ]
 }

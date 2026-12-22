@@ -56,7 +56,7 @@ jobs:
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json
           e2e = {"railpack": 8, "nixpacks": 2, "smoke": 2, "own": 2, "techempower": 8}
-          following = {"16.5.3": 5, "15.5.27": 2}
+          following = {"16.5.3": 5, "15.5.31": 2}
           rows = lambda m, k: [{k: n, "shard": f"{i}/{t}", "id": f"{n}-{i}"} for n, t in m.items() for i in range(1, t + 1)]
           print("e2e=" + json.dumps(rows(e2e, "suite")))
           print("next=" + json.dumps(rows(following, "version")))

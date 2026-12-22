@@ -1,0 +1,54 @@
+---
+title: Security
+description: What Layerpack verifies, how it isolates a build and what is left to you.
+sidebar:
+  icon: shield-check
+---
+
+Layerpack is made to build code that you didn't write. This page says how far that protection goes.
+
+## In short
+
+- Everything it downloads is checked before it is used.
+- A build step can't read your credentials or write outside its folder.
+- **It is not a virtual machine.** Code from different owners needs a separate container or machine per build.
+
+## Downloads
+
+| what | how it is checked |
+| --- | --- |
+| Node, Go, Rust, Bun, uv, pnpm | Checksum published by the project, over HTTPS |
+| npm, pnpm, yarn and bun packages | Hash in the lockfile |
+| Go modules | `go.sum` |
+| Crates | `Cargo.lock` |
+| Base images | Digest |
+
+Checksums and files come from the same place, so this protects from a damaged download or a mirror, not from an attack on the project itself. An app without a lockfile installs whatever version the registry gives that day: commit the lockfile.
+
+Layerpack refuses `http://` and private addresses for its own downloads. It does not check where a public name resolves to: block the internal network from outside.
+
+## Build steps
+
+Each step runs with its own processes and mounts. It has:
+
+- the system in read-only mode, except its working folder, its app's cache and the temporary folders;
+- the permissions of an ordinary container, and a system call filter based on Docker's;
+- no network, unless it is needed to install or to build.
+
+A step that does have network can reach anything the container reaches. `--hermetic off` removes this isolation: use it only with your own code.
+
+Python, Ruby, PHP, Java, .NET and Elixir install their packages with network access and run their install scripts, as they would in a Dockerfile.
+
+## Credentials
+
+Registry passwords go only to their registry. Build steps can't see them.
+
+Variables passed with `-e` do reach the build, because the build may need them. A script of the app, or of one of its packages, can print them. Pass only what the build uses.
+
+## Verify Layerpack
+
+Each release has `SHA256SUMS` and a provenance attestation signed by GitHub Actions. [Install](/install) shows how to check both.
+
+## Report a problem
+
+Write in private from [GitHub](https://github.com/olimpiacloud/layerpack/security/advisories/new), not in a public issue. Only the latest version gets security fixes. The threat model is in [`SECURITY.md`](https://github.com/olimpiacloud/layerpack/blob/main/SECURITY.md).

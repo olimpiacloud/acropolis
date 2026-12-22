@@ -2,7 +2,7 @@
  "app": "python-uv-latest-locked",
  "facts": {
   "manager": "uv",
-  "python": "3.14.8 (mise.lock)"
+  "python": "3.15.3 (mise.lock)"
  },
  "image": {
   "cmd": [
@@ -37,12 +37,12 @@
  "steps": [
   {
    "action": {
-    "image": "python:3.14.8-slim-bookworm",
+    "image": "python:3.15.3-slim-bookworm",
     "kind": "resolve-base"
    },
    "deps": [],
    "id": "base",
-   "name": "resolve python:3.14.8-slim-bookworm"
+   "name": "resolve python:3.15.3-slim-bookworm"
   },
   {
    "action": {
@@ -71,7 +71,7 @@
    "action": {
     "kind": "toolchain",
     "parts": [],
-    "spec": "0.12.23",
+    "spec": "0.13.17",
     "tool": "uv"
    },
    "deps": [],
@@ -96,7 +96,7 @@
      "UV_TOOL_DIR": "/tmp/uv-tools",
      "VIRTUAL_ENV": "/app/.venv"
     },
-    "image": "python:3.14.8-slim-bookworm",
+    "image": "python:3.15.3-slim-bookworm",
     "kind": "image-run",
     "mount_app": true,
     "network": true,

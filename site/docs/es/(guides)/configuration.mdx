@@ -1,16 +1,15 @@
 ---
 title: Configuración
-description: >-
-  Configurá un build con layerpack.json o railpack.json y con variables
-  LAYERPACK_ o RAILPACK_.
+description: Cambia lo que Layerpack detecta, con un archivo o con variables.
 sidebar:
   icon: settings
 ---
-La mayoría de las apps no necesitan configuración: Layerpack detecta el provider a partir del repo, con la misma precedencia que Railpack (Go, Rust, Python, Java y otros ganan sobre un `package.json`). Cuando la detección necesita ayuda, tenés dos formas de orientarla.
 
-## Archivo de configuración [#config-file]
+La mayoría de las apps no necesita nada. Si el plan está mal, corrige solo esa parte y ejecuta `layerpack plan` otra vez.
 
-Layerpack lee `layerpack.json`, o `railpack.json` si no existe, desde el directorio de la app. `--config` (o la variable `CONFIG_FILE`) elige otro archivo, que tiene que estar dentro del directorio de la app. El archivo es JSON (también se acepta JSON5) y sigue el schema de Railpack:
+## Archivo [#file]
+
+`layerpack.json`, en la raíz de la app:
 
 ```json layerpack.json
 {
@@ -21,41 +20,56 @@ Layerpack lee `layerpack.json`, o `railpack.json` si no existe, desde el directo
   },
   "deploy": {
     "startCommand": "node dist/server.js",
-    "aptPackages": ["ffmpeg"],
-    "paths": ["dist"]
+    "aptPackages": ["ffmpeg"]
   }
 }
 ```
 
-Claves soportadas: `provider`, `packages`, `buildAptPackages`, `steps` (con `commands`, `variables`, `secrets`, `deployOutputs`), `deploy` (`startCommand`, `aptPackages`, `inputs`, `paths`, `variables`) y `exclude`. Los `secrets` y `caches` de primer nivel de Railpack, los `inputs` y `caches` de los steps y `deploy.base` se aceptan por compatibilidad, pero se ignoran. Las claves desconocidas hacen fallar el build, así que un typo no pasa desapercibido.
+| clave | qué hace |
+| --- | --- |
+| `provider` | Usa este provider en lugar de detectarlo. |
+| `packages` | Herramientas extra para el build, como `{ "jq": "latest" }`. |
+| `buildAptPackages` | Paquetes de Debian para el build. |
+| `steps.<nombre>` | Reemplaza un paso o agrega otro: `commands`, `variables`, `secrets`, `deployOutputs`. |
+| `deploy.startCommand` | Cómo arranca la imagen. |
+| `deploy.aptPackages` | Paquetes de Debian en la imagen. |
+| `deploy.paths` | Carpetas que se suman al `PATH` de la imagen. |
+| `deploy.inputs` | Archivos que se copian de otras imágenes o pasos. |
+| `deploy.variables` | Variables que quedan en la imagen. |
+| `exclude` | Archivos que quedan fuera. |
+
+Una clave desconocida detiene el build, así un error de tipeo se nota enseguida.
+
+**¿Vienes de Railpack?** Layerpack lee tu `railpack.json` tal como está. Acepta `caches`, los `secrets` del nivel superior, los `inputs` de un paso y `deploy.base`, pero no tienen efecto.
 
 ## Variables
 
-Las variables de la app se pasan con `-e KEY=VALUE`. Cada setting se lee primero con el prefijo `LAYERPACK_` y después con el prefijo `RAILPACK_`, así una configuración de Railpack sigue funcionando:
+Van con `-e`. También funcionan con el prefijo `RAILPACK_`.
 
 | variable | qué hace |
 | --- | --- |
-| `BUILD_CMD`, `START_CMD` | Reemplazan los comandos de build y de arranque detectados. |
-| `PROVIDER` | Fuerza un provider en lugar de detectarlo. |
-| `PACKAGES` | Herramientas extra que se instalan con mise, como `node@22 jq`. |
-| `BUILD_APT_PACKAGES`, `DEPLOY_APT_PACKAGES` | Paquetes de Debian para el build y para la imagen de runtime. |
-| `NODE_VERSION`, `BUN_VERSION`, `GO_VERSION`, `RUST_VERSION`, `PYTHON_VERSION`, `UV_VERSION`, `RUBY_VERSION`, `PHP_VERSION`, `JDK_VERSION`, `DOTNET_VERSION`, `ELIXIR_VERSION`, `GLEAM_VERSION`, `DENO_VERSION` | Fijan la versión de un toolchain. |
-| `CONFIG_FILE` | Ruta del archivo de configuración, relativa a la app. |
+| `LAYERPACK_BUILD_CMD` | Comando de build. |
+| `LAYERPACK_START_CMD` | Comando de inicio. |
+| `LAYERPACK_PROVIDER` | Provider. |
+| `LAYERPACK_PACKAGES` | Herramientas extra, como `node@22 jq`. |
+| `LAYERPACK_BUILD_APT_PACKAGES`, `LAYERPACK_DEPLOY_APT_PACKAGES` | Paquetes de Debian para el build y para la imagen. |
+| `LAYERPACK_<LENGUAJE>_VERSION` | Una versión: `NODE`, `BUN`, `GO`, `RUST`, `PYTHON`, `UV`, `RUBY`, `PHP`, `JDK`, `DOTNET`, `ELIXIR`, `GLEAM`, `DENO`. |
+| `LAYERPACK_GO_BIN`, `LAYERPACK_GO_WORKSPACE_MODULE` | Qué comando de `cmd/`, o qué módulo de un `go.work`, construir. |
+| `LAYERPACK_CONFIG_FILE` | Otro archivo de configuración. |
+| `LAYERPACK_SKIP_MIGRATIONS` | `true` inicia Laravel y Symfony sin ejecutar migraciones. Va en el contenedor. |
+| `DISABLE_COLLECTSTATIC` | `1` omite el `collectstatic` de Django. |
 
-Las variables comunes de la app que pasás con `-e` (cualquier nombre sin el prefijo `LAYERPACK_` o `RAILPACK_`) llegan a los steps del build, pero el plan solo lleva referencias `{env:NAME}`, nunca los valores, y la config de la imagen no las recibe: definí las variables de runtime en el contenedor que corre la imagen. Los settings de la tabla de arriba son distintos: Layerpack lee sus valores para armar el plan, así que pueden terminar en el plan que imprime `plan --json` y en la config de la imagen (`START_CMD` pasa a ser el comando de la imagen, por ejemplo). Las `variables` escritas en los steps personalizados de un archivo de configuración también forman parte del plan. Nunca pongas secretos en estos settings.
+No pongas secretos en las opciones `LAYERPACK_*`: pasan a ser parte del plan y pueden quedar en la imagen. Para un secreto, usa una variable común.
 
-`info.json` no guarda el plan: tiene el hash del plan, los datos detectados y las versiones de toolchain pedidas y resueltas.
+## Opciones de la máquina [#settings-of-the-machine]
 
-## Settings del operador [#operator-settings]
-
-Estas (con el prefijo `LAYERPACK_` o `RAILPACK_`) se leen solo del entorno del proceso `layerpack`. Si llegan por `-e` o por el archivo de configuración se ignoran, así que una app no puede cambiarlas:
+Son para quien ejecuta Layerpack. Se leen solo de su propio entorno: una app no puede cambiarlas con `-e` ni con su archivo.
 
 | variable | qué hace |
 | --- | --- |
-| `LAYERPACK_CACHE_KEY` | Clave de caché por app (también es el `--key` por defecto de `layerpack cache`). Si no está, el build usa un hash de la ruta de la app. |
-| `LAYERPACK_CACHE_MAX` | Después de cada build, recorta el home a este tamaño (`20G`), como `layerpack gc`. |
-| `LAYERPACK_NO_CACHE` | Hace el build sin la caché por app. |
-| `LAYERPACK_BUILD_TIMEOUT` | Timeout del build completo; 1 h por defecto. |
-| `LAYERPACK_STEP_TIMEOUT` | Timeout de cada step. |
-| `LAYERPACK_BUILD_ID` | Id del build que se escribe en cada evento JSON. |
-| `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | Permite registries privados y `http://` para lo que Layerpack descarga por su cuenta. |
+| `LAYERPACK_CACHE_KEY` | Nombre de la caché de la app. Por defecto, una por carpeta. |
+| `LAYERPACK_CACHE_MAX` | Tamaño máximo del home, como `20G`. |
+| `LAYERPACK_NO_CACHE` | `1` construye sin la caché de la app. |
+| `LAYERPACK_BUILD_TIMEOUT`, `LAYERPACK_STEP_TIMEOUT` | Límites en segundos. Un build tiene una hora por defecto. |
+| `LAYERPACK_BUILD_ID` | Identificador que va en cada evento. |
+| `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` permite registries en una red privada y por `http://`. |

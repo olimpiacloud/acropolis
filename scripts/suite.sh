@@ -39,7 +39,7 @@ case "${1:?usage: suite.sh <suite>}" in
     dir="$LAYERPACK_EXT/own-suite"
     rm -rf "$dir"
     mkdir -p "$dir"
-    cp -r tests/suites/next/. tests/suites/workspaces/. tests/suites/layers/. "$dir/"
+    cp -r tests/suites/next/. tests/suites/workspaces/. tests/suites/layers/. tests/suites/node/. "$dir/"
     echo "$dir" ;;
   *)
     echo "unknown suite: $1" >&2

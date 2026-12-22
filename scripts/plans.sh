@@ -18,13 +18,13 @@ try:
     p = json.loads(text)
 except ValueError:
     lines = [l for l in text.strip().splitlines() if l.startswith("error:")] or text.strip().splitlines() or [""]
-    print(json.dumps({"error": lines[0]}, indent=1))
+    print(json.dumps({"error": lines[0].replace(sys.argv[1] + "/", "")}, indent=1))
     sys.exit()
 p.pop("hash", None)
 for s in p.get("steps", []):
     s.pop("hash", None)
 print(json.dumps(p, indent=1, sort_keys=True))
-')
+' "$EXAMPLES")
   if [ "$mode" = update ]; then
     printf '%s\n' "$out" > "$DIR/$ex.json"
   elif ! diff -q <(printf '%s\n' "$out") "$DIR/$ex.json" >/dev/null 2>&1; then

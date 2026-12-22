@@ -167,6 +167,10 @@ impl<'a> Resolver<'a> {
                         }
                         if let Some(m) = meta.get(k).and_then(|d| d.as_object()) {
                             for (dn, dr) in m {
+                                // Old packages were published with their optional dependencies in both lists.
+                                if !opt && meta["optionalDependencies"].get(dn).is_some() {
+                                    continue;
+                                }
                                 next.push((
                                     Some(id.clone()),
                                     dn.clone(),
