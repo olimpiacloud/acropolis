@@ -1,7 +1,7 @@
 {
  "app": "node-bun-vite",
  "facts": {
-  "bundler": "acropolis (rolldown, lazy install)",
+  "bundler": "layerpack (rolldown, lazy install)",
   "framework": "vite",
   "node": "lts (default)",
   "package-manager": "bun",

@@ -1,1 +1,1 @@
-{ "name": "acropolis-render-check", "private": true, "type": "module", "dependencies": { "playwright-core": "1.56.0" } }
+{ "name": "layerpack-render-check", "private": true, "type": "module", "dependencies": { "playwright-core": "1.56.0" } }

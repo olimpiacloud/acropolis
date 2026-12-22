@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
-A=${ACROPOLIS:-$(cd "$(dirname "$0")/.." && pwd)/target/release/acropolis}
+A=${LAYERPACK:-$(cd "$(dirname "$0")/.." && pwd)/target/release/layerpack}
 H=/tmp/warm/home
 for app in "$@"; do
   rm -rf "/tmp/warm/$app" "$H"

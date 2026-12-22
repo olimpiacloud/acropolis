@@ -275,7 +275,7 @@
   }
  ],
  "warnings": [
-  "install scripts of @esbuild/linux-x64, @img/sharp-libvips-linux-x64, @img/sharp-linux-x64, @rollup/rollup-linux-x64-gnu, esbuild run with network access (policy: all); set ACROPOLIS_INSTALL_SCRIPTS=none to disable",
-  "the build step runs with network access like docker build; set ACROPOLIS_HERMETIC_BUILD=1 to run it without network"
+  "install scripts of @esbuild/linux-x64, @img/sharp-libvips-linux-x64, @img/sharp-linux-x64, @rollup/rollup-linux-x64-gnu, esbuild run with network access (policy: all); set LAYERPACK_INSTALL_SCRIPTS=none to disable",
+  "the build step runs with network access like docker build; set LAYERPACK_HERMETIC_BUILD=1 to run it without network"
  ]
 }

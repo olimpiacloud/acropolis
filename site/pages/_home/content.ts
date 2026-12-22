@@ -1,8 +1,8 @@
 export type Locale = "en" | "es";
 
 const clients = (planLabel: string, buildLabel: string) => [
-  { label: planLabel, icon: "list-checks", command: "acropolis plan ./app --json" },
-  { label: buildLabel, icon: "package", command: "acropolis build ./app --oci image.tar --events json" },
+  { label: planLabel, icon: "list-checks", command: "layerpack plan ./app --json" },
+  { label: buildLabel, icon: "package", command: "layerpack build ./app --oci image.tar --events json" },
   { label: "Claude Code", logo: "/agents/claude.svg", command: "claude mcp add --transport http olimpia https://api.olimpia.dev/mcp" },
   { label: "Codex", logo: "/agents/codex.svg", command: "codex mcp add olimpia --url https://api.olimpia.dev/mcp" },
 ];
@@ -16,17 +16,17 @@ const machine = (markdown: string, page: string) => [
 
 export const home = {
   en: {
-    title: "Acropolis by Olimpia: source code in, OCI image out",
+    title: "Layerpack by Olimpia: source code in, OCI image out",
     description:
-      "Acropolis by Olimpia: an experimental, daemonless builder that turns an app's source code into an OCI image with no Dockerfile. A single Rust binary.",
-    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: source code in, a small image out" },
+      "Layerpack by Olimpia: an experimental, daemonless builder that turns an app's source code into an OCI image with no Dockerfile. A single Rust binary.",
+    og: { image: "/arte/og.png", alt: "Layerpack by Olimpia: source code in, a small image out" },
     eyebrow: "Documentation · Experimental",
     heading: "Source code in. A small image out.",
-    lede: "Acropolis detects your app's language and framework, fetches verified toolchains and builds an OCI image with no Dockerfile and no daemon. These docs have two doors: one for your agent and one for you.",
+    lede: "Layerpack detects your app's language and framework, fetches verified toolchains and builds an OCI image with no Dockerfile and no daemon. These docs have two doors: one for your agent and one for you.",
     doors: { agents: "Let your agent do it", humans: "Do it yourself" },
     agents: {
       intro:
-        "Acropolis has no MCP server of its own: your agent runs the CLI and reads its JSON. To build and deploy on Olimpia, connect Olimpia's MCP server and choose Acropolis as the builder.",
+        "Layerpack has no MCP server of its own: your agent runs the CLI and reads its JSON. To build and deploy on Olimpia, connect Olimpia's MCP server and choose Layerpack as the builder.",
       clients: clients("Plan", "Build"),
       copy: "Copy the command for",
       machineIntro: "These docs also read without HTML: ",
@@ -43,7 +43,7 @@ export const home = {
         { href: "/install", icon: "download", title: "Install", body: "Release binaries for Linux x86_64 and arm64, with checksums and provenance." },
         { href: "/how-it-works", icon: "layers", title: "How it works", body: "Detection, plans, verified toolchains and how the image is assembled." },
         { href: "/usage", icon: "terminal", title: "Usage", body: "Build to a registry or to a tar, print the plan and pass build variables." },
-        { href: "/compatibility", icon: "list-checks", title: "Compatibility", body: "The languages and frameworks Acropolis detects today." },
+        { href: "/compatibility", icon: "list-checks", title: "Compatibility", body: "The languages and frameworks Layerpack detects today." },
         { href: "/production", icon: "server", title: "Production", body: "Privileges, caches and the builder image for running it in CI." },
       ],
       cta: { href: "/introduction", label: "Read the introduction" },
@@ -53,14 +53,14 @@ export const home = {
       
       agents: {
         src: "/arte/home.webp",
-        alt: "Illustration: an acropolis built up in layers facing the bay of Buenos Aires",
+        alt: "Illustration: a package made of separate layers, from deep blue at the bottom to a white lid with Olimpia's symbol",
         quote: "Every layer, verified.",
         caption: "Single binary · No daemon",
       },
     },
     features: {
       eyebrow: "The builder",
-      heading: "What Acropolis does",
+      heading: "What Layerpack does",
       more: { href: "/introduction", label: "See everything included" },
       items: [
         { icon: "file-x", title: "No Dockerfile", body: "Detects the language and framework and writes the build plan for you.", href: "/how-it-works" },
@@ -73,17 +73,17 @@ export const home = {
     },
   },
   es: {
-    title: "Acropolis by Olimpia: código fuente adentro, imagen OCI afuera",
+    title: "Layerpack by Olimpia: código fuente adentro, imagen OCI afuera",
     description:
-      "Acropolis by Olimpia: un builder experimental y sin daemon que convierte el código de una app en una imagen OCI, sin Dockerfile. Un solo binario en Rust.",
-    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: entra el código, sale una imagen chica" },
+      "Layerpack by Olimpia: un builder experimental y sin daemon que convierte el código de una app en una imagen OCI, sin Dockerfile. Un solo binario en Rust.",
+    og: { image: "/arte/og.png", alt: "Layerpack by Olimpia: entra el código, sale una imagen chica" },
     eyebrow: "Documentación · Experimental",
     heading: "Entra el código. Sale una imagen chica.",
-    lede: "Acropolis detecta el lenguaje y el framework de tu app, baja toolchains verificadas y arma una imagen OCI sin Dockerfile y sin daemon. Esta documentación tiene dos puertas: una para tu agente y otra para vos.",
+    lede: "Layerpack detecta el lenguaje y el framework de tu app, baja toolchains verificadas y arma una imagen OCI sin Dockerfile y sin daemon. Esta documentación tiene dos puertas: una para tu agente y otra para vos.",
     doors: { agents: "Que lo haga tu agente", humans: "Hacelo vos" },
     agents: {
       intro:
-        "Acropolis no tiene un servidor MCP propio: tu agente corre la CLI y lee su JSON. Para construir y desplegar en Olimpia, conectá el servidor MCP de Olimpia y elegí Acropolis como builder.",
+        "Layerpack no tiene un servidor MCP propio: tu agente corre la CLI y lee su JSON. Para construir y desplegar en Olimpia, conectá el servidor MCP de Olimpia y elegí Layerpack como builder.",
       clients: clients("Plan", "Build"),
       copy: "Copiar el comando de",
       machineIntro: "Esta documentación también se lee sin HTML: ",
@@ -100,7 +100,7 @@ export const home = {
         { href: "/es/install", icon: "download", title: "Instalar", body: "Binarios para Linux x86_64 y arm64, con checksums y procedencia verificable." },
         { href: "/es/how-it-works", icon: "layers", title: "Cómo funciona", body: "Detección, planes, toolchains verificadas y cómo se arma la imagen." },
         { href: "/es/usage", icon: "terminal", title: "Uso", body: "Construir a un registry o a un tar, ver el plan y pasar variables de build." },
-        { href: "/es/compatibility", icon: "list-checks", title: "Compatibilidad", body: "Los lenguajes y frameworks que Acropolis detecta hoy." },
+        { href: "/es/compatibility", icon: "list-checks", title: "Compatibilidad", body: "Los lenguajes y frameworks que Layerpack detecta hoy." },
         { href: "/es/production", icon: "server", title: "Producción", body: "Privilegios, caches y la imagen del builder para correrlo en CI." },
       ],
       cta: { href: "/es/introduction", label: "Leer la introducción" },
@@ -110,14 +110,14 @@ export const home = {
       
       agents: {
         src: "/arte/home.webp",
-        alt: "Ilustración: una acrópolis construida en capas frente a la bahía de Buenos Aires",
+        alt: "Ilustración: un paquete hecho de capas separadas, del azul en la base a una tapa blanca con el símbolo de Olimpia",
         quote: "Cada capa, verificada.",
         caption: "Un binario · Sin daemon",
       },
     },
     features: {
       eyebrow: "El builder",
-      heading: "Qué hace Acropolis",
+      heading: "Qué hace Layerpack",
       more: { href: "/es/introduction", label: "Ver todo lo que incluye" },
       items: [
         { icon: "file-x", title: "Sin Dockerfile", body: "Detecta el lenguaje y el framework y escribe el plan de build por vos.", href: "/es/how-it-works" },

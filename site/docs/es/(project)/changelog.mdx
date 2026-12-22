@@ -1,18 +1,28 @@
 ---
 title: Changelog
 description: >-
-  Todos los cambios importantes de Acropolis por versión, tomados del
+  Todos los cambios importantes de Layerpack por versión, tomados del
   CHANGELOG.md del repositorio.
 sidebar:
   icon: history
 ---
 :::caution[Experimental]
-Acropolis está en `0.x`: las versiones menores pueden cambiar flags, salida y valores por defecto. Antes de actualizar, leé las entradas entre tu versión y la nueva. Solo la última versión `0.x` recibe correcciones de seguridad.
+Layerpack está en `0.x`: las versiones menores pueden cambiar flags, salida y valores por defecto. Antes de actualizar, leé las entradas entre tu versión y la nueva. Solo la última versión `0.x` recibe correcciones de seguridad.
 :::
 
-Todos los cambios importantes de Acropolis. El formato sigue [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/). Desde la 0.1.0, release-plz genera las entradas a partir de los títulos de los PR ([Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)). La fuente es [`CHANGELOG.md`](https://github.com/olimpiacloud/acropolis/blob/main/CHANGELOG.md), y los binarios están en la [página de releases](https://github.com/olimpiacloud/acropolis/releases).
+Todos los cambios importantes de Layerpack, que hasta la 0.3.1 se llamó Acropolis. El formato sigue [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/). Desde la 0.1.0, release-plz genera las entradas a partir de los títulos de los PR ([Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)). La fuente es [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), y los binarios están en la [página de releases](https://github.com/olimpiacloud/layerpack/releases).
 
-## [0.3.1](https://github.com/olimpiacloud/acropolis/releases/tag/v0.3.1) - 2026-10-14
+## [0.4.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.4.0) - 2026-12-22
+
+Acropolis ahora se llama Layerpack. Lo que ya tenías sigue funcionando:
+
+- El comando es `layerpack`. Los archivos de cada release y la imagen del builder también traen `acropolis`, como enlace al nuevo.
+- Las variables `ACROPOLIS_*` se leen como `LAYERPACK_*` cuando el nombre nuevo no está, y `acropolis.json` se lee si no hay un `layerpack.json`.
+- La imagen del builder es `ghcr.io/olimpiacloud/layerpack-builder`. Las de `acropolis-builder` ya publicadas quedan donde están.
+- La carpeta por defecto es `~/.cache/layerpack`, así que el primer build después de actualizar vuelve a bajar los toolchains. `~/.cache/acropolis` se puede borrar.
+- La etiqueta de la imagen con el hash del plan es `dev.layerpack.plan`.
+
+## [0.3.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.3.1) - 2026-10-14
 
 ### Imágenes [#images]
 
@@ -29,20 +39,20 @@ Todos los cambios importantes de Acropolis. El formato sigue [Keep a Changelog](
 
 - El e2e verifica que ninguna capa de ninguna imagen (incluidas las capas base) tenga rutas duplicadas, el chequeo que hace `docker pull` sobre overlay2, ya que el Docker local usa el image store de containerd. `tests/suites/layers` buildea una app de bun y una de npm con una dependencia anidada.
 
-## [0.3.0](https://github.com/olimpiacloud/acropolis/releases/tag/v0.3.0) - 2026-10-13
+## [0.3.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.3.0) - 2026-10-13
 
 ### Builds
 
 - Los miembros de un workspace reciben en tiempo de build las devDependencies de los miembros de los que dependen (bun instalaba solo sus dependencies: un `extends` de `tsconfig` hacia un miembro que era devDependency fallaba en Vite y Astro). La imagen de runtime sigue recibiendo solo las dependencies.
 - Los miembros de workspaces de yarn berry conservan en la imagen el `node_modules` raíz (o los archivos de PnP); quedaban afuera y la app no podía importar sus dependencias del workspace.
 - Un toolchain de node que instaló primero un plan que pedía menos partes (yarn berry solo toma los headers) ya no se usa para un plan que necesita npm: los install scripts fallaban con `node-gyp: not found` en un `--home` compartido.
-- El `node_modules` reutilizado de la caché de una app y las capas de `node_modules` cacheadas también usan la versión de Acropolis como clave: un plan de instalación más nuevo no reutiliza lo que una versión anterior buildeó a partir del mismo lockfile.
+- El `node_modules` reutilizado de la caché de una app y las capas de `node_modules` cacheadas también usan la versión de Layerpack como clave: un plan de instalación más nuevo no reutiliza lo que una versión anterior buildeó a partir del mismo lockfile.
 - Sin lockfile, las imágenes glibc ya no reciben los builds musl de paquetes nativos (`@next/swc-linux-x64-musl`, `@img/sharp-libvips-linuxmusl-x64`): la metadata abreviada del registry no tiene `libc`, así que decide el nombre del paquete, como ya pasaba con lockfile.
 - Sin lockfile, los archivos `package.json` ocupan el lugar del lockfile en los hashes de los pasos: dos apps así en un mismo `--home` (o una app después de cambiar sus dependencias) reutilizaban la capa de `node_modules` cacheada de la otra, y corrían con los paquetes equivocados.
 
 ### Salida [#output]
 
-- `info.json` tiene `watchPaths`: las rutas del repo, relativas a la raíz del workspace, cuyos cambios pueden cambiar la imagen (el miembro, los miembros del workspace de los que depende, devDependencies incluidas, y el lockfile, el `package.json` y los archivos de instalación/toolchain de la raíz). `["."]` cuando Acropolis no puede acotarlo.
+- `info.json` tiene `watchPaths`: las rutas del repo, relativas a la raíz del workspace, cuyos cambios pueden cambiar la imagen (el miembro, los miembros del workspace de los que depende, devDependencies incluidas, y el lockfile, el `package.json` y los archivos de instalación/toolchain de la raíz). `["."]` cuando Layerpack no puede acotarlo.
 
 ### Tests
 
@@ -52,13 +62,13 @@ Todos los cambios importantes de Acropolis. El formato sigue [Keep a Changelog](
 
 - El YAML (`pnpm-lock.yaml`, `pnpm-workspace.yaml`, `package.yaml`) se parsea con `serde_norway` en lugar de `serde_yaml`, cuyo `unsafe-libyaml` no tiene mantenimiento (RUSTSEC-2024-0449).
 
-## [0.2.1](https://github.com/olimpiacloud/acropolis/releases/tag/v0.2.1) - 2026-10-09
+## [0.2.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.2.1) - 2026-10-09
 
 ### Empaquetado [#packaging]
 
-- Imagen del builder ~30 % más liviana para descargar (573 → ~400 MB comprimida para amd64): se eliminan los archivos comprimidos de toolchains que `acropolis prewarm` deja en el store; los builds solo usan los toolchains extraídos.
+- Imagen del builder ~30 % más liviana para descargar (573 → ~400 MB comprimida para amd64): se eliminan los archivos comprimidos de toolchains que `layerpack prewarm` deja en el store; los builds solo usan los toolchains extraídos.
 
-## [0.2.0](https://github.com/olimpiacloud/acropolis/releases/tag/v0.2.0) - 2026-10-09
+## [0.2.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.2.0) - 2026-10-09
 
 ### Seguridad [#security-2]
 
@@ -79,27 +89,27 @@ Todos los cambios importantes de Acropolis. El formato sigue [Keep a Changelog](
 - Binario de release de 25 MB (ring en vez de aws-lc, `codegen-units = 1`); imagen del builder multi-arquitectura (amd64 y arm64).
 - Documentación en inglés.
 
-## [0.1.0](https://github.com/olimpiacloud/acropolis/releases/tag/v0.1.0) - 2026-10-08
+## [0.1.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.1.0) - 2026-10-08
 
 Primera versión pública.
 
 ### Construcción de imágenes [#image-building]
 
-- Un único binario `acropolis` con `build`, `plan`, `prewarm` y `cache export|import`. Salida a un registry (`-t`), a un tar OCI que se puede cargar con `docker load` (`--oci`) y un resumen en JSON (`--info`); eventos JSON delimitados por línea con `--events json`.
+- Un único binario `layerpack` con `build`, `plan`, `prewarm` y `cache export|import`. Salida a un registry (`-t`), a un tar OCI que se puede cargar con `docker load` (`--oci`) y un resumen en JSON (`--info`); eventos JSON delimitados por línea con `--events json`.
 - Store direccionado por contenido, descargas verificadas por checksum, segmentadas y con duplicación del segmento que se atrasa; la base se copia de registry a registry por digest y las capas nuevas se comprimen en paralelo.
 - Pasos de build aislados en namespaces de mount, PID y red; pasos dentro del rootfs de imágenes oficiales con overlayfs (Python, Ruby, PHP, Java, .NET, Elixir).
-- Cachés por app que sobreviven a builders efímeros (`acropolis cache export|import`).
+- Cachés por app que sobreviven a builders efímeros (`layerpack cache export|import`).
 
 ### Ecosistemas [#ecosystems]
 
 - Node: instalador propio para npm, pnpm, yarn 1 y bun (yarn berry y `bun.lockb` con sus CLI oficiales), hoisting, install scripts, `patchedDependencies` de bun y pnpm, filtrado de binarios por plataforma en yarn; Next (standalone forzado, Turbopack), Nuxt, Astro, SvelteKit, Remix, React Router, TanStack Start, Angular, Vite (bundler nativo con Rolldown), Nx y Turborepo.
 - Go (módulos verificados contra `go.sum`, `go.work`, apps sin `go.mod`), Rust (toolchain desde el manifiesto del canal y crates vendorizados), Python (uv, poetry, pdm, pipenv, pip), Ruby/Rails, PHP/Laravel, Java, .NET, Elixir, Gleam, Deno, C/C++, sitios estáticos y scripts.
 - Runtimes livianos: distroless para Node, Bun, Go y Rust; imágenes slim oficiales para el resto.
-- Compatible con `railpack.json` y `acropolis.json`.
+- Compatible con `railpack.json` y `layerpack.json`.
 
 ### Producción [#production]
 
-- Configuración del operador (`ACROPOLIS_CACHE_KEY`, `ACROPOLIS_CACHE_MAX`, `ACROPOLIS_BUILD_TIMEOUT`, `ACROPOLIS_STEP_TIMEOUT`, `ACROPOLIS_BUILD_ID`) separada de la de la app.
+- Configuración del operador (`LAYERPACK_CACHE_KEY`, `LAYERPACK_CACHE_MAX`, `LAYERPACK_BUILD_TIMEOUT`, `LAYERPACK_STEP_TIMEOUT`, `LAYERPACK_BUILD_ID`) separada de la de la app.
 - Endurecimiento de lo que se procesa como root: rutas de lockfile, capas y config validadas, extracción en streaming, límites en logs y cuerpos HTTP, timeout de build por defecto.
 - Códigos de salida tipados (0, 1, 70, 75, 78) y una imagen del builder en Debian 12 en `deploy/builder`.
 - Auditoría de seguridad (D22): pasos de host con su propio namespace de PID, sistema de archivos en solo lectura salvo su directorio de trabajo y la caché de su app, `/proc/sys` y `/sys` en solo lectura, `/dev` mínimo y una allowlist de capabilities; lecturas y escrituras del repo confinadas a la app; límites de tamaño en tar, zips de Go, crates y registry; credenciales del registry enviadas solo a su host. `--info` incluye `errorClass` y `exitCode`.
@@ -107,4 +117,4 @@ Primera versión pública.
 
 ### Verificación [#verification]
 
-- 154 de 156 casos de los ejemplos de Railpack, 8/8 de la suite de Next.js y 37 de 73 casos de Nixpacks; snapshots de `acropolis plan --json` en `tests/plans`.
+- 154 de 156 casos de los ejemplos de Railpack, 8/8 de la suite de Next.js y 37 de 73 casos de Nixpacks; snapshots de `layerpack plan --json` en `tests/plans`.

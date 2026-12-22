@@ -1,6 +1,6 @@
-# Acropolis ships one binary (`acropolis-cli`) and is not published to crates.io.
+# Layerpack ships one binary (`layerpack-cli`) and is not published to crates.io.
 # All crates share `[workspace.package] version`; the whole workspace is released
-# under a single `v{{ version }}` tag created by `acropolis-cli`.
+# under a single `v{{ version }}` tag created by `layerpack-cli`.
 [workspace]
 git_only = true
 git_tag_name = "v{{ version }}"
@@ -15,23 +15,23 @@ release_always = false
 pr_labels = ["release"]
 
 [[package]]
-name = "acropolis-cli"
+name = "layerpack-cli"
 git_tag_enable = true
 git_release_enable = true
 git_release_name = "v{{ version }}"
 changelog_update = true
 changelog_path = "CHANGELOG.md"
 changelog_include = [
-  "acropolis-build",
-  "acropolis-bundle",
-  "acropolis-cargo",
-  "acropolis-events",
-  "acropolis-exec",
-  "acropolis-fetch",
-  "acropolis-gomod",
-  "acropolis-npm",
-  "acropolis-oci",
-  "acropolis-semver",
-  "acropolis-store",
-  "acropolis-toolchain",
+  "layerpack-build",
+  "layerpack-bundle",
+  "layerpack-cargo",
+  "layerpack-events",
+  "layerpack-exec",
+  "layerpack-fetch",
+  "layerpack-gomod",
+  "layerpack-npm",
+  "layerpack-oci",
+  "layerpack-semver",
+  "layerpack-store",
+  "layerpack-toolchain",
 ]

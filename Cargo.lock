@@ -3,233 +3,6 @@
 version = 4
 
 [[package]]
-name = "acropolis-build"
-version = "0.3.1"
-dependencies = [
- "acropolis-bundle",
- "acropolis-cargo",
- "acropolis-events",
- "acropolis-exec",
- "acropolis-fetch",
- "acropolis-gomod",
- "acropolis-npm",
- "acropolis-oci",
- "acropolis-semver",
- "acropolis-store",
- "acropolis-toolchain",
- "anyhow",
- "bytes",
- "flate2",
- "futures",
- "json5",
- "libc",
- "rayon",
- "reqwest",
- "serde",
- "serde_json",
- "serde_norway",
- "tempfile",
- "tokio",
- "url",
- "zstd",
-]
-
-[[package]]
-name = "acropolis-bundle"
-version = "0.3.1"
-dependencies = [
- "acropolis-fetch",
- "acropolis-npm",
- "acropolis-oci",
- "anyhow",
- "base64",
- "lightningcss",
- "rolldown",
- "rolldown_common",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
-name = "acropolis-cargo"
-version = "0.3.1"
-dependencies = [
- "acropolis-fetch",
- "acropolis-store",
- "acropolis-toolchain",
- "anyhow",
- "flate2",
- "futures",
- "liblzma",
- "reqwest",
- "serde",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "acropolis-cli"
-version = "0.3.1"
-dependencies = [
- "acropolis-build",
- "acropolis-events",
- "acropolis-exec",
- "acropolis-fetch",
- "acropolis-oci",
- "acropolis-store",
- "anyhow",
- "clap",
- "json5",
- "libc",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "acropolis-events"
-version = "0.3.1"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "acropolis-exec"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "anyhow",
- "futures",
- "libc",
- "tokio",
-]
-
-[[package]]
-name = "acropolis-fetch"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "acropolis-store",
- "anyhow",
- "bytes",
- "futures",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "acropolis-gomod"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "acropolis-fetch",
- "anyhow",
- "base64",
- "flate2",
- "futures",
- "hex",
- "sha2",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "acropolis-npm"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "acropolis-fetch",
- "acropolis-oci",
- "acropolis-semver",
- "acropolis-store",
- "anyhow",
- "flate2",
- "futures",
- "json5",
- "libc",
- "rayon",
- "reqwest",
- "semver",
- "serde",
- "serde_json",
- "serde_norway",
-]
-
-[[package]]
-name = "acropolis-oci"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "acropolis-fetch",
- "acropolis-store",
- "anyhow",
- "base64",
- "bytes",
- "flate2",
- "futures",
- "libc",
- "rayon",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "zstd",
-]
-
-[[package]]
-name = "acropolis-semver"
-version = "0.3.1"
-dependencies = [
- "semver",
-]
-
-[[package]]
-name = "acropolis-store"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "base64",
- "hex",
- "libc",
- "sha1",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "acropolis-toolchain"
-version = "0.3.1"
-dependencies = [
- "acropolis-events",
- "acropolis-fetch",
- "acropolis-gomod",
- "acropolis-oci",
- "acropolis-semver",
- "acropolis-store",
- "anyhow",
- "flate2",
- "reqwest",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1499,6 +1272,233 @@ checksum = "0348cde6df2b507ba3c3753beba226baba8567af588d6568cdb9877f02c75b60"
 dependencies = [
  "serde",
  "ucd-trie",
+]
+
+[[package]]
+name = "layerpack-build"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "flate2",
+ "futures",
+ "json5",
+ "layerpack-bundle",
+ "layerpack-cargo",
+ "layerpack-events",
+ "layerpack-exec",
+ "layerpack-fetch",
+ "layerpack-gomod",
+ "layerpack-npm",
+ "layerpack-oci",
+ "layerpack-semver",
+ "layerpack-store",
+ "layerpack-toolchain",
+ "libc",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "tokio",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "layerpack-bundle"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "layerpack-fetch",
+ "layerpack-npm",
+ "layerpack-oci",
+ "lightningcss",
+ "rolldown",
+ "rolldown_common",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "layerpack-cargo"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "futures",
+ "layerpack-fetch",
+ "layerpack-store",
+ "layerpack-toolchain",
+ "liblzma",
+ "reqwest",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "layerpack-cli"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "json5",
+ "layerpack-build",
+ "layerpack-events",
+ "layerpack-exec",
+ "layerpack-fetch",
+ "layerpack-oci",
+ "layerpack-store",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "layerpack-events"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "layerpack-exec"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "layerpack-events",
+ "libc",
+ "tokio",
+]
+
+[[package]]
+name = "layerpack-fetch"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "layerpack-events",
+ "layerpack-store",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "layerpack-gomod"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "flate2",
+ "futures",
+ "hex",
+ "layerpack-events",
+ "layerpack-fetch",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "layerpack-npm"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "futures",
+ "json5",
+ "layerpack-events",
+ "layerpack-fetch",
+ "layerpack-oci",
+ "layerpack-semver",
+ "layerpack-store",
+ "libc",
+ "rayon",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_norway",
+]
+
+[[package]]
+name = "layerpack-oci"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "flate2",
+ "futures",
+ "layerpack-events",
+ "layerpack-fetch",
+ "layerpack-store",
+ "libc",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "layerpack-semver"
+version = "0.4.0"
+dependencies = [
+ "semver",
+]
+
+[[package]]
+name = "layerpack-store"
+version = "0.4.0"
+dependencies = [
+ "base64",
+ "hex",
+ "layerpack-events",
+ "libc",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "layerpack-toolchain"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "layerpack-events",
+ "layerpack-fetch",
+ "layerpack-gomod",
+ "layerpack-oci",
+ "layerpack-semver",
+ "layerpack-store",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

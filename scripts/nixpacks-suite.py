@@ -5,7 +5,7 @@ import re
 import shutil
 import sys
 
-ext = os.environ.get("ACROPOLIS_EXT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "acropolis-ext"))
+ext = os.environ.get("LAYERPACK_EXT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "layerpack-ext"))
 repo = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ext, "nixpacks")
 dst = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ext, "nixpacks-suite")
 src = open(os.path.join(repo, "tests/docker_run_tests.rs")).read()

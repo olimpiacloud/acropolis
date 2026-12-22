@@ -1,9 +1,9 @@
 """Smoke suite from the Heroku getting-started apps and the Paketo samples.
 
-Clones what is missing (depth 1) under $ACROPOLIS_EXT, copies each chosen app to
+Clones what is missing (depth 1) under $LAYERPACK_EXT, copies each chosen app to
 smoke-suite/<source>-<lang>-<name>/ with a test.json, writes smoke-suite/manifest.json and
-records what `acropolis plan --json` detects (binary: $ACROPOLIS_BIN, default the newest
-acropolis-ext/bin/acropolis-e2e-*; ACROPOLIS_BIN= skips planning).
+records what `layerpack plan --json` detects (binary: $LAYERPACK_BIN, default the newest
+layerpack-ext/bin/layerpack-e2e-*; LAYERPACK_BIN= skips planning).
 
 Every expected string carries its evidence: a repo-relative file that must contain a needle
 (the string itself unless given), so the generator fails if upstream changes under it.
@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 
-ext = os.environ.get("ACROPOLIS_EXT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "acropolis-ext"))
+ext = os.environ.get("LAYERPACK_EXT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "layerpack-ext"))
 ext = os.path.abspath(ext)
 dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ext, "smoke-suite")
 REPOS = {
@@ -69,9 +69,9 @@ EXAMPLES = [
     ex("heroku-php", H + "php-getting-started", ".", "php",
        [http("/", out("PHP Getting Started on Heroku", "views/header.html"),
              out("Getting Started with PHP on Heroku", "views/index.twig"))],
-       envs={"ACROPOLIS_PHP_ROOT_DIR": "/app/web"},
+       envs={"LAYERPACK_PHP_ROOT_DIR": "/app/web"},
        notes="Slim 4 + Twig front controller in web/index.php. Procfile `heroku-php-apache2 web/` sets the document "
-       "root; ACROPOLIS_PHP_ROOT_DIR=/app/web is the Acropolis equivalent."),
+       "root; LAYERPACK_PHP_ROOT_DIR=/app/web is the Layerpack equivalent."),
     ex("heroku-go", H + "go-getting-started", ".", "go",
        [http("/", out("Go Getting Started on Heroku", "templates/header.tmpl.html"),
              out("Getting Started with Go on Heroku", "templates/index.tmpl.html"))],
@@ -138,12 +138,12 @@ EXAMPLES = [
        output=[out("I am the main rake task", "ruby/rake/Rakefile")],
        notes="Gemfile + Rakefile only; Paketo's Rake buildpack runs `bundle exec rake` (default task) and exits."),
     ex("paketo-php-builtin-server", P, "php/builtin-server", "php",
-       [http("/", out(PAKETO, "php/builtin-server/htdocs/index.php"))], envs={"ACROPOLIS_PHP_ROOT_DIR": "/app/htdocs"},
+       [http("/", out(PAKETO, "php/builtin-server/htdocs/index.php"))], envs={"LAYERPACK_PHP_ROOT_DIR": "/app/htdocs"},
        notes="index.php in htdocs/ (Paketo's default BP_PHP_WEB_DIR, also set in project.toml); "
-       "ACROPOLIS_PHP_ROOT_DIR=/app/htdocs is the Acropolis equivalent."),
+       "LAYERPACK_PHP_ROOT_DIR=/app/htdocs is the Layerpack equivalent."),
     ex("paketo-php-composer", P, "php/composer", "php", [http("/", out(PAKETO, "php/composer/htdocs/index.php"),
        out("Powered By Paketo Buildpacks</p>", "php/composer/htdocs/.env", 'PROJECT_NAME="Paketo"'))],
-       envs={"ACROPOLIS_PHP_ROOT_DIR": "/app/htdocs"},
+       envs={"LAYERPACK_PHP_ROOT_DIR": "/app/htdocs"},
        notes="composer.json (vlucas/phpdotenv); htdocs/index.php requires ../vendor/autoload.php and prints PROJECT_NAME "
        "from htdocs/.env, so the .env file must be served to PHP (not hidden from the image)."),
     ex("paketo-php-composer-extensions", P, "php/composer_with_extensions", "php",
@@ -152,11 +152,11 @@ EXAMPLES = [
        notes="composer.json requires ext-zip, ext-gd, ext-fileinfo, ext-mysqli, ext-mbstring; index.php (root) lists "
        "get_loaded_extensions()."),
     ex("paketo-php-httpd", P, "php/httpd", "php", [http("/", out(PAKETO, "php/httpd/htdocs/index.php"))],
-       envs={"ACROPOLIS_PHP_ROOT_DIR": "/app/htdocs"},
-       notes="Same app as builtin-server; project.toml BP_PHP_SERVER=httpd is Paketo-only (Acropolis uses its own server)."),
+       envs={"LAYERPACK_PHP_ROOT_DIR": "/app/htdocs"},
+       notes="Same app as builtin-server; project.toml BP_PHP_SERVER=httpd is Paketo-only (Layerpack uses its own server)."),
     ex("paketo-php-nginx", P, "php/nginx", "php", [http("/", out(PAKETO, "php/nginx/htdocs/index.php"))],
-       envs={"ACROPOLIS_PHP_ROOT_DIR": "/app/htdocs"},
-       notes="Same app as builtin-server; project.toml BP_PHP_SERVER=nginx is Paketo-only (Acropolis uses its own server)."),
+       envs={"LAYERPACK_PHP_ROOT_DIR": "/app/htdocs"},
+       notes="Same app as builtin-server; project.toml BP_PHP_SERVER=nginx is Paketo-only (Layerpack uses its own server)."),
     ex("paketo-dotnet-aspnet", P, "dotnet-core/aspnet", "dotnet",
        [http("/", out(PAKETO, "dotnet-core/aspnet/Startup.cs"))],
        notes="ASP.NET Core net8.0 (aspnet.csproj); the app does not read PORT, so the image has to map it (ASPNETCORE_URLS)."),
@@ -167,12 +167,12 @@ EXAMPLES = [
        [http("/", out(PAKETO, "dotnet-core/dotnet_test.go"))],
        notes="Prebuilt framework-dependent deployment (aspnet.dll + runtimeconfig.json, no project file); "
        "string from the upstream smoke test (UTF-16 inside the dll).",
-       by_design="prebuilt binaries without a .csproj/.fsproj: Acropolis (like Railpack) builds .NET from sources"),
+       by_design="prebuilt binaries without a .csproj/.fsproj: Layerpack (like Railpack) builds .NET from sources"),
     ex("paketo-dotnet-fde", P, "dotnet-core/fde-app", "dotnet",
        [http("/", out(PAKETO, "dotnet-core/dotnet_test.go"))],
        notes="Prebuilt framework-dependent executable (apphost `aspnet` + aspnet.dll, no project file); "
        "string from the upstream smoke test.",
-       by_design="prebuilt binaries without a .csproj/.fsproj: Acropolis (like Railpack) builds .NET from sources"),
+       by_design="prebuilt binaries without a .csproj/.fsproj: Layerpack (like Railpack) builds .NET from sources"),
     ex("paketo-java-maven", P, "java/maven", "java",
        [http("/", out(PAKETO, "java/maven/src/main/java/io/paketo/demo/HomeController.java")),
         http("/actuator/health", out("UP", "java/maven/pom.xml", "spring-boot-starter-actuator"))],
@@ -205,17 +205,17 @@ EXAMPLES = [
        "(upstream: BP_JAVA_INSTALL_NODE=true)."),
     ex("paketo-static-httpd", P, "web-servers/httpd-sample", "static",
        [http("/", out(PAKETO, "web-servers/httpd-sample/htdocs/index.html"))],
-       envs={"ACROPOLIS_STATIC_FILE_ROOT": "htdocs"},
-       notes="httpd.conf DocumentRoot ${APP_ROOT}/htdocs; ACROPOLIS_STATIC_FILE_ROOT=htdocs is the Acropolis equivalent."),
+       envs={"LAYERPACK_STATIC_FILE_ROOT": "htdocs"},
+       notes="httpd.conf DocumentRoot ${APP_ROOT}/htdocs; LAYERPACK_STATIC_FILE_ROOT=htdocs is the Layerpack equivalent."),
     ex("paketo-static-nginx", P, "web-servers/nginx-sample", "static",
        [http("/", out(PAKETO, "web-servers/nginx-sample/public/index.html"))],
-       envs={"ACROPOLIS_STATIC_FILE_ROOT": "public"},
-       notes="nginx.conf `root public;`; ACROPOLIS_STATIC_FILE_ROOT=public is the Acropolis equivalent."),
+       envs={"LAYERPACK_STATIC_FILE_ROOT": "public"},
+       notes="nginx.conf `root public;`; LAYERPACK_STATIC_FILE_ROOT=public is the Layerpack equivalent."),
     ex("paketo-static-no-config", P, "web-servers/no-config-file-sample/app", "static",
        [http("/", out(PAKETO, "web-servers/no-config-file-sample/app/public/index.html"))],
-       envs={"ACROPOLIS_STATIC_FILE_ROOT": "public"},
+       envs={"LAYERPACK_STATIC_FILE_ROOT": "public"},
        notes="Only the app/ subdir (binding/ is for the basic-auth variant). Paketo serves public/ by default when "
-       "BP_WEB_SERVER is set; ACROPOLIS_STATIC_FILE_ROOT=public is the equivalent."),
+       "BP_WEB_SERVER is set; LAYERPACK_STATIC_FILE_ROOT=public is the equivalent."),
     ex("paketo-static-react-frontend", P, "web-servers/react-frontend-sample", "node",
        [http("/", out("<title>Paketo Buildpacks</title>", "web-servers/react-frontend-sample/public/index.html"))],
        notes="Create React App (npm) built and served as static files (upstream: BP_NODE_RUN_SCRIPTS=build, "
@@ -265,14 +265,14 @@ def ignore(_dir, names):
 
 
 def binary():
-    if "ACROPOLIS_BIN" in os.environ:
-        return os.environ["ACROPOLIS_BIN"] or None
-    found = sorted(glob.glob(os.path.join(ext, "bin", "acropolis-e2e-*")), key=os.path.getmtime)
+    if "LAYERPACK_BIN" in os.environ:
+        return os.environ["LAYERPACK_BIN"] or None
+    found = sorted(glob.glob(os.path.join(ext, "bin", "layerpack-e2e-*")), key=os.path.getmtime)
     return found[-1] if found else None
 
 
-acropolis = binary()
-plan_home = os.environ.get("ACROPOLIS_PLAN_HOME", "/tmp/acropolis-plans-home")
+layerpack = binary()
+plan_home = os.environ.get("LAYERPACK_PLAN_HOME", "/tmp/layerpack-plans-home")
 shutil.rmtree(dst, ignore_errors=True)
 os.makedirs(dst)
 manifest = {}
@@ -306,8 +306,8 @@ for e in EXAMPLES:
         "evidence": sorted({o[1] for c in e["checks"] for o in c["outs"]} | {o[1] for o in e["output"]}),
         "by_design": e["by_design"],
     }
-    if acropolis:
-        cmd = [acropolis, "--home", plan_home, "plan", target, "--json"]
+    if layerpack:
+        cmd = [layerpack, "--home", plan_home, "plan", target, "--json"]
         for k, v in e["envs"].items():
             cmd += ["-e", f"{k}={v}"]
         p = subprocess.run(cmd, capture_output=True, text=True)

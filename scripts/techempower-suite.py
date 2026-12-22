@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""TechEmpower FrameworkBenchmarks -> Acropolis e2e suite.
+"""TechEmpower FrameworkBenchmarks -> Layerpack e2e suite.
 
   python3 scripts/techempower-suite.py                 clone (if missing), regenerate the suite, plan every example
-  python3 scripts/techempower-suite.py plan [BIN]      only re-run `acropolis plan --json` and update manifest.json
+  python3 scripts/techempower-suite.py plan [BIN]      only re-run `layerpack plan --json` and update manifest.json
   python3 scripts/techempower-suite.py report R.jsonl  join e2e results with manifest.json, print a markdown summary
 
-The suite lands in $ACROPOLIS_EXT/techempower-suite (default ../acropolis-ext): one `<lang>-<framework>/` per
+The suite lands in $LAYERPACK_EXT/techempower-suite (default ../layerpack-ext): one `<lang>-<framework>/` per
 framework whose test declares json_url and/or plaintext_url, with every *.dockerfile/Dockerfile* removed, a
 test.json with one httpCheck case and manifest.json with what the upstream dockerfile does (for diagnosis).
-Planning uses $ACROPOLIS, else target/fast/acropolis (skipped if neither exists), with --home $ACROPOLIS_PLAN_HOME
-(default /tmp/acropolis-plans-home). Run the suite with
-  EXAMPLES=$ACROPOLIS_EXT/techempower-suite JOBS=3 scripts/e2e.sh
+Planning uses $LAYERPACK, else target/fast/layerpack (skipped if neither exists), with --home $LAYERPACK_PLAN_HOME
+(default /tmp/layerpack-plans-home). Run the suite with
+  EXAMPLES=$LAYERPACK_EXT/techempower-suite JOBS=3 scripts/e2e.sh
 """
 
 import collections
@@ -25,11 +25,11 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXT = os.path.abspath(os.environ.get("ACROPOLIS_EXT", os.path.join(HERE, "..", "..", "acropolis-ext")))
+EXT = os.path.abspath(os.environ.get("LAYERPACK_EXT", os.path.join(HERE, "..", "..", "layerpack-ext")))
 REPO = os.path.join(EXT, "FrameworkBenchmarks")
 DST = os.path.join(EXT, "techempower-suite")
 UPSTREAM = "https://github.com/TechEmpower/FrameworkBenchmarks"
-PLAN_HOME = os.environ.get("ACROPOLIS_PLAN_HOME", "/tmp/acropolis-plans-home")
+PLAN_HOME = os.environ.get("LAYERPACK_PLAN_HOME", "/tmp/layerpack-plans-home")
 
 # TechEmpower language dir -> example-name prefix. Anything else is skipped as unsupported.
 LANGUAGES = {
@@ -73,7 +73,7 @@ BENIGN_PACKAGES = re.compile(
     r"openjdk-.*|golang.*|default-jdk|default-jre|maven|gradle|dotnet.*|elixir|erlang.*|nginx-light|"
     r"php\d*(\.\d+)?-(cli|fpm|common|dev)|php\d*(\.\d+)?|php-pear|composer)$"
 )
-# PHP extensions the provider's base image ships (crates/acropolis-build/src/providers/php.rs `builtin`, plus
+# PHP extensions the provider's base image ships (crates/layerpack-build/src/providers/php.rs `builtin`, plus
 # opcache/mysqlnd which FrankenPHP bundles, and the database drivers, which only the db/query/fortune/update endpoints
 # need). Anything else must be declared as ext-* in composer.json.
 PHP_BUILTIN = set(
@@ -302,7 +302,7 @@ def generate():
             envs = {"PORT": str(port)}
             if lang == "PHP" and os.path.exists(os.path.join(app_dir, "artisan")):
                 # The PHP provider runs `php artisan migrate --force` at startup; TFB has no database here.
-                envs["ACROPOLIS_SKIP_MIGRATIONS"] = "true"
+                envs["LAYERPACK_SKIP_MIGRATIONS"] = "true"
             case = {"httpCheck": checks, "envs": envs}
             if directory:
                 case["directory"] = directory
@@ -337,11 +337,11 @@ def generate():
     print(f"unsupported languages (frameworks): {dict(unsupported)}")
     print(f"static_by_design: {sum(bool(m['static_by_design']) for m in manifest.values())}, "
           f"upstream broken: {sum(m['upstream_broken'] for m in manifest.values())}")
-    binary = os.environ.get("ACROPOLIS") or os.path.join(HERE, "..", "target", "fast", "acropolis")
+    binary = os.environ.get("LAYERPACK") or os.path.join(HERE, "..", "target", "fast", "layerpack")
     if os.path.exists(binary):
         plan(binary)
     else:
-        print(f"no acropolis binary at {binary}: skipping plan (set ACROPOLIS=...)")
+        print(f"no layerpack binary at {binary}: skipping plan (set LAYERPACK=...)")
 
 
 def write_manifest(manifest):
@@ -493,7 +493,7 @@ if __name__ == "__main__":
             sys.exit("usage: techempower-suite.py report <results.jsonl>")
         report(sys.argv[2])
     elif len(sys.argv) > 1 and sys.argv[1] == "plan":
-        plan(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("ACROPOLIS") or os.path.join(HERE, "..", "target", "fast", "acropolis"))
+        plan(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("LAYERPACK") or os.path.join(HERE, "..", "target", "fast", "layerpack"))
     elif len(sys.argv) == 1:
         generate()
     else:

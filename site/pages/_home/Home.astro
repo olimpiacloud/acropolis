@@ -153,7 +153,7 @@ const redirectTargets = Object.fromEntries(
         by.textContent = "by Olimpia";
         brand.append(by);
       }
-      if (product === "Acropolis") {
+      if (product === "Layerpack") {
         const badge = document.createElement("a");
         badge.className = "family-badge";
         badge.href = script.dataset.prefix + "/introduction#status";
@@ -212,7 +212,7 @@ const redirectTargets = Object.fromEntries(
 
       <aside class="home-art relative hidden min-h-[640px] overflow-hidden rounded-xl bg-[var(--olimpia-card)] shadow-[0_24px_60px_-24px_rgb(14_23_38/0.35)] ring-1 ring-[color-mix(in_oklab,var(--blume-foreground)_8%,transparent)] lg:block lg:h-[calc(100dvh-7rem)] lg:max-h-[920px]">
         <img src={t.art.agents.src} alt={t.art.agents.alt} class:list={["absolute inset-0 size-full origin-top object-cover", artPosition]} />
-        <div class="absolute inset-x-0 bottom-0 bg-linear-to-t from-[rgb(14_23_38/0.92)] via-[rgb(14_23_38/0.6)] to-transparent px-12 pt-40 pb-12 text-[var(--olimpia-pergamino)]">
+        <div class="absolute inset-x-0 bottom-0 bg-linear-to-t from-[rgb(7_22_56/0.92)] via-[rgb(7_22_56/0.5)] to-transparent px-12 pt-40 pb-12 text-[var(--olimpia-pergamino)]">
           <p class="max-w-md font-display text-4xl leading-[1.1] text-balance">“{t.art.agents.quote}”</p>
           <p class="mt-5 flex items-center gap-3 text-sm tracking-[0.18em] uppercase opacity-85">
             <span aria-hidden="true" class="h-px w-8 bg-current opacity-70"></span>

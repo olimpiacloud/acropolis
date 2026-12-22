@@ -1,31 +1,31 @@
 ---
 title: Introducción
-description: Qué es Acropolis, su estado experimental, por qué existe y qué soporta.
+description: Qué es Layerpack, su estado experimental, por qué existe y qué soporta.
 seo:
   image: /arte/og.png
 sidebar:
   icon: book-open
 ---
-![Acropolis: una acrópolis construida en capas frente a la bahía de Buenos Aires](/arte/intro.webp)
+![Un paquete hecho de capas separadas, del azul en la base a una tapa blanca con el símbolo de Olimpia](/arte/intro.webp)
 
-Acropolis convierte el código fuente de una app en una imagen OCI sin Dockerfile y sin daemon. Detecta el lenguaje y el framework, descarga toolchains y dependencias verificadas, compila y arma la imagen. Es un único binario de Rust, `acropolis`, con licencia Apache-2.0 o MIT, y es el builder que usa [Olimpia](https://olimpia.dev).
+Layerpack convierte el código fuente de una app en una imagen OCI sin Dockerfile y sin daemon. Detecta el lenguaje y el framework, descarga toolchains y dependencias verificadas, compila y arma la imagen. Es un único binario de Rust, `layerpack`, con licencia Apache-2.0 o MIT, y es el builder que usa [Olimpia](https://olimpia.dev).
 
 ```bash
-acropolis build ./my-app -t registry.example.com/team/my-app:latest
-acropolis build ./my-app --oci image.tar --info info.json
-acropolis plan ./my-app
+layerpack build ./my-app -t registry.example.com/team/my-app:latest
+layerpack build ./my-app --oci image.tar --info info.json
+layerpack plan ./my-app
 ```
 
 ## Estado [#status]
 
 :::caution[Experimental]
-Acropolis es software experimental. En la práctica, eso significa que:
+Layerpack es software experimental. En la práctica, eso significa que:
 
 - Los flags del CLI, el schema de `--events json`, las claves de `info.json` y los códigos de salida pueden cambiar entre versiones minor mientras la versión sea `0.x`. Cada cambio figura en el [changelog](/changelog).
-- La detección sigue las reglas de Railpack, pero una versión nueva puede elegir otra base de runtime u otro plan de instalación para la misma app. [`acropolis plan`](/usage#check-the-plan-first) te muestra qué va a hacer antes de buildear.
+- La detección sigue las reglas de Railpack, pero una versión nueva puede elegir otra base de runtime u otro plan de instalación para la misma app. [`layerpack plan`](/usage#check-the-plan-first) te muestra qué va a hacer antes de buildear.
 - Solo corre en Linux, como root, y el sandbox de build no es un límite de VM. Leé [En producción](/production) antes de buildear código no confiable.
 
-Fijá una versión, tené un builder de respaldo para las apps que no puede buildear (código de salida `78`) y reportá lo que se rompa en los [issues de GitHub](https://github.com/olimpiacloud/acropolis/issues). En [Olimpia](https://olimpia.dev) es un builder opcional que vuelve al Dockerfile o a Railpack cuando no puede buildear una app.
+Fijá una versión, tené un builder de respaldo para las apps que no puede buildear (código de salida `78`) y reportá lo que se rompa en los [issues de GitHub](https://github.com/olimpiacloud/layerpack/issues). En [Olimpia](https://olimpia.dev) es un builder opcional que vuelve al Dockerfile o a Railpack cuando no puede buildear una app.
 :::
 
 ## Por qué [#why]
@@ -38,7 +38,7 @@ En una PaaS cada build arranca en una máquina vacía, y las herramientas dispon
 - **Los rebuilds no reutilizan nada.** Con Docker, cambiar una línea de una app de Go recompila todo (41 s).
 - **Ninguna caché sobrevive en un builder efímero.**
 
-Los resultados están en [Benchmarks](/benchmarks), y cómo llega Acropolis hasta ahí, en [Conceptos](/how-it-works).
+Los resultados están en [Benchmarks](/benchmarks), y cómo llega Layerpack hasta ahí, en [Conceptos](/how-it-works).
 
 ## Qué soporta [#what-it-supports]
 
@@ -52,7 +52,7 @@ Los resultados están en [Benchmarks](/benchmarks), y cómo llega Acropolis hast
 | Ruby, PHP/Laravel, Java, .NET, Elixir, Gleam, Deno, C/C++ | la imagen slim oficial de cada uno |
 | Sitios estáticos y scripts | Caddy, Debian slim |
 
-Respeta `railpack.json` y `acropolis.json`: mirá [Configuración](/configuration). Las apps con Dockerfile quedan fuera del alcance: seguí buildeándolas con BuildKit.
+Respeta `railpack.json` y `layerpack.json`: mirá [Configuración](/configuration). Las apps con Dockerfile quedan fuera del alcance: seguí buildeándolas con BuildKit.
 
 ## Próximos pasos [#next-steps]
 
@@ -67,11 +67,11 @@ Respeta `railpack.json` y `acropolis.json`: mirá [Configuración](/configuratio
     Cada comando, flag, valor por defecto, código de salida y evento.
   </Card>
   <Card title="For agents" icon="bot" href="/agents">
-    Cómo un agente de código maneja Acropolis.
+    Cómo un agente de código maneja Layerpack.
   </Card>
 </CardGroup>
 
 ## Parte de Olimpia [#part-of-olimpia]
 
-- [Olimpia](https://olimpia.dev): la plataforma cloud que corre las imágenes que buildea Acropolis. Su documentación está en [docs.olimpia.dev](https://docs.olimpia.dev).
+- [Olimpia](https://olimpia.dev): la plataforma cloud que corre las imágenes que buildea Layerpack. Su documentación está en [docs.olimpia.dev](https://docs.olimpia.dev).
 - [Agora](https://agora.olimpia.dev): escritorios para agentes de IA, también open source.

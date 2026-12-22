@@ -18,7 +18,7 @@ import DeleteIcon from '@mui/icons-material/Delete'
 const theme = createTheme({ palette: { primary: { main: '#5b4bdb' } } })
 
 function App() {
-  const [items, setItems] = useState<string[]>(['Acropolis', 'Rolldown'])
+  const [items, setItems] = useState<string[]>(['Layerpack', 'Rolldown'])
   const [value, setValue] = useState('')
   return (
     <ThemeProvider theme={theme}>

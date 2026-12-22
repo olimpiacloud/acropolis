@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Next.js deploy tests (NEXT_TEST_MODE=deploy) against Acropolis: the harness creates each test app, deploy.sh builds
-# it with Acropolis and runs it with docker, and the tests drive it over HTTP and Playwright.
+# Next.js deploy tests (NEXT_TEST_MODE=deploy) against Layerpack: the harness creates each test app, deploy.sh builds
+# it with Layerpack and runs it with docker, and the tests drive it over HTTP and Playwright.
 #
 #   tests/suites/next-deploy/run.sh 16.4.0 [test files or dirs...]   (default: SAMPLE=N files of test/e2e/app-dir)
 #
 # The Next.js checkout (sparse: test/, the root and packages/next/package.json) lives in
-# $ACROPOLIS_EXT/next-deploy/next-<version>; packages/next/dist comes from the published tarball of the same version
+# $LAYERPACK_EXT/next-deploy/next-<version>; packages/next/dist comes from the published tarball of the same version
 # instead of building the monorepo, and test apps install `next@<version>` from npm (NEXT_TEST_VERSION).
 # Next 15 has no custom deploy scripts: next15-custom-deploy.patch adds the 16.x contract to its harness.
 # Results: tests/results/next-deploy-<version>-<rev>-<stamp>.jsonl (one line per test file, like the Railpack e2e)
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../../.."
 repo=$PWD
 version="${1:?usage: run.sh <next version> [tests...]}"
 shift
-ext="${ACROPOLIS_EXT:-$repo/../acropolis-ext}"
+ext="${LAYERPACK_EXT:-$repo/../layerpack-ext}"
 src="$ext/next-deploy/next-$version"
 suite="$repo/tests/suites/next-deploy"
 major="${version%%.*}"
@@ -75,9 +75,9 @@ stamp=$(date +%Y%m%d-%H%M%S)
 out="$repo/tests/results/next-deploy-$version-$rev-$stamp.jsonl"
 logs="${out%.jsonl}.logs"
 mkdir -p "$logs"
-bin="${ACROPOLIS_BIN:-$repo/target/fast/acropolis}"
-cp "$bin" "$logs/acropolis"
-export ACROPOLIS_BIN="$logs/acropolis"
+bin="${LAYERPACK_BIN:-$repo/target/fast/layerpack}"
+cp "$bin" "$logs/layerpack"
+export LAYERPACK_BIN="$logs/layerpack"
 export NEXT_DEPLOY_BUILDS="$logs/builds.tsv"
 export NEXT_DEPLOY_BASELINE_ENV="$logs/baseline.env"
 env -0 > "$NEXT_DEPLOY_BASELINE_ENV"

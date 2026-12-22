@@ -20,7 +20,7 @@ jobs:
   release:
     name: release
     # Skipped until the release GitHub App is configured (CONTRIBUTING.md, "Releases").
-    if: github.repository == 'olimpiacloud/acropolis' && vars.RELEASE_PLZ_CLIENT_ID != ''
+    if: github.repository == 'olimpiacloud/layerpack' && vars.RELEASE_PLZ_CLIENT_ID != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -47,7 +47,7 @@ jobs:
 
   release-pr:
     name: release-pr
-    if: github.repository == 'olimpiacloud/acropolis' && vars.RELEASE_PLZ_CLIENT_ID != ''
+    if: github.repository == 'olimpiacloud/layerpack' && vars.RELEASE_PLZ_CLIENT_ID != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release

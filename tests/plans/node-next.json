@@ -2,7 +2,7 @@
  "app": "node-next",
  "facts": {
   "framework": "next",
-  "next-output": "standalone (set by acropolis; ACROPOLIS_NEXT_STANDALONE=0 to keep next start)",
+  "next-output": "standalone (set by layerpack; LAYERPACK_NEXT_STANDALONE=0 to keep next start)",
   "node": "lts (default)",
   "package-manager": "npm",
   "runtime": "next standalone server",
@@ -112,11 +112,11 @@
     ],
     "cwd": ".",
     "env": {
-     "ACROPOLIS_NFT_CACHE": "{src}/.next/cache/acropolis-nft-analysis.json",
+     "LAYERPACK_NFT_CACHE": "{src}/.next/cache/layerpack-nft-analysis.json",
      "NEXT_PRIVATE_STANDALONE": "1",
      "NEXT_TELEMETRY_DISABLED": "1",
      "NODE_ENV": "production",
-     "NODE_OPTIONS": "--require {work}/acropolis-nft-cache.js",
+     "NODE_OPTIONS": "--require {work}/layerpack-nft-cache.js",
      "npm_lifecycle_event": "build",
      "npm_package_name": "node-next"
     },
@@ -242,6 +242,6 @@
   }
  ],
  "warnings": [
-  "the build step runs with network access like docker build; set ACROPOLIS_HERMETIC_BUILD=1 to run it without network"
+  "the build step runs with network access like docker build; set LAYERPACK_HERMETIC_BUILD=1 to run it without network"
  ]
 }

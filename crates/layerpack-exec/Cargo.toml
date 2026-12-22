@@ -1,0 +1,20 @@
+[package]
+name = "layerpack-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+layerpack-events.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+libc.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true

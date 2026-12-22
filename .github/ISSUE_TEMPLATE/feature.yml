@@ -13,6 +13,6 @@ body:
     id: proposal
     attributes:
       label: Proposal
-      description: How Acropolis should behave. If Railpack or Nixpacks already solve it, how they do it.
+      description: How Layerpack should behave. If Railpack or Nixpacks already solve it, how they do it.
     validations:
       required: true

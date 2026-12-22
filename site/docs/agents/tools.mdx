@@ -1,16 +1,16 @@
 ---
 title: Tools
-description: The acropolis CLI commands an agent calls as tools, with what each prints on stdout and stderr, the JSON shapes and the exit codes.
+description: The layerpack CLI commands an agent calls as tools, with what each prints on stdout and stderr, the JSON shapes and the exit codes.
 sidebar:
   label: Tools
   icon: wrench
 ---
 
-Acropolis has no MCP tools: an agent runs the `acropolis` CLI from a shell. This page describes each command as a tool, with its inputs and outputs. Every flag and default is in the [CLI reference](/cli).
+Layerpack has no MCP tools: an agent runs the `layerpack` CLI from a shell. This page describes each command as a tool, with its inputs and outputs. Every flag and default is in the [CLI reference](/cli).
 
 :::note[Conventions]
 - **stdout** carries the result (a plan, a digest, a JSON document, a one-line summary). **stderr** carries progress events and errors.
-- `--events json` is a global flag: `acropolis --events json build ...`. Every stderr line is then one JSON object.
+- `--events json` is a global flag: `layerpack --events json build ...`. Every stderr line is then one JSON object.
 - Every command exits `0` on success, or with the codes in [Exit codes](#exit-codes).
 - Shapes below match v0.3.1 and can change between `0.x` releases.
 :::
@@ -20,8 +20,8 @@ Acropolis has no MCP tools: an agent runs the `acropolis` CLI from a shell. This
 Detects the app and prints the build plan without building. No root, no image written. Use it first, and again after each config change.
 
 ```bash
-acropolis plan ./app --json
-acropolis plan ./app --json -e ACROPOLIS_NODE_VERSION=22
+layerpack plan ./app --json
+layerpack plan ./app --json -e LAYERPACK_NODE_VERSION=22
 ```
 
 | input | |
@@ -30,7 +30,7 @@ acropolis plan ./app --json -e ACROPOLIS_NODE_VERSION=22
 | `-e KEY=VALUE` | App variables, repeatable. |
 | `--json` | JSON instead of text. |
 
-`plan` has no `--config`. If the build uses `--config FILE`, pass `-e ACROPOLIS_CONFIG_FILE=FILE` to `plan`.
+`plan` has no `--config`. If the build uses `--config FILE`, pass `-e LAYERPACK_CONFIG_FILE=FILE` to `plan`.
 
 Output on stdout, one pretty-printed object:
 
@@ -46,15 +46,15 @@ Output on stdout, one pretty-printed object:
 }
 ```
 
-The example is shortened from [`tests/plans/bun-pnpm.json`](https://github.com/olimpiacloud/acropolis/blob/main/tests/plans/bun-pnpm.json). Read `provider`, `facts`, `image.cmd` and `warnings` to check that detection matches the app.
+The example is shortened from [`tests/plans/bun-pnpm.json`](https://github.com/olimpiacloud/layerpack/blob/main/tests/plans/bun-pnpm.json). Read `provider`, `facts`, `image.cmd` and `warnings` to check that detection matches the app.
 
 ## `build`
 
 Builds the image. Needs root and network.
 
 ```bash
-acropolis --events json build ./app --oci image.tar --info info.json
-acropolis --events json build ./app -t registry.example.com/team/app:latest --info info.json
+layerpack --events json build ./app --oci image.tar --info info.json
+layerpack --events json build ./app -t registry.example.com/team/app:latest --info info.json
 ```
 
 | input | |
@@ -93,9 +93,9 @@ Fields of every type are in the [CLI reference](/cli#events). `log` events carry
 
 ```json
 {
-  "acropolisVersion": "0.3.1",
+  "layerpackVersion": "0.3.1",
   "detectedProviders": ["node"],
-  "resolvedPackages": { "node": { "name": "node", "resolvedVersion": "...", "source": "acropolis", "requestedVersion": "22" } },
+  "resolvedPackages": { "node": { "name": "node", "resolvedVersion": "...", "source": "layerpack", "requestedVersion": "22" } },
   "metadata": { "framework": "...", "package-manager": "pnpm", "nodePackageManager": "pnpm" },
   "planHash": "...",
   "manifestDigest": "sha256:...",
@@ -115,7 +115,7 @@ On failure, `success` is `false`, `manifestDigest` is `null`, and `error`, `erro
 Resolves an image reference for the host platform. Read-only, no root needed.
 
 ```bash
-acropolis inspect node:22-bookworm-slim
+layerpack inspect node:22-bookworm-slim
 ```
 
 Output on stdout: `{ "reference": "...", "digest": "sha256:...", "manifest": { ... }, "config": { ... } }`.
@@ -125,19 +125,19 @@ Output on stdout: `{ "reference": "...", "digest": "sha256:...", "manifest": { .
 Moves the per-app cache in and out of a file. Run `import` before `build` and `export` after it, with the same key.
 
 ```bash
-acropolis cache import cache.tar.zst --key my-app
-acropolis cache export cache.tar.zst --key my-app
+layerpack cache import cache.tar.zst --key my-app
+layerpack cache export cache.tar.zst --key my-app
 ```
 
-`--key` defaults to `ACROPOLIS_CACHE_KEY` and cannot be empty. Set the same `ACROPOLIS_CACHE_KEY` in the environment of the build (through `-e` it is ignored): without it the build uses a hash of the app path and won't find the imported cache. Keys are sanitized (`team/app` and `team_app` are the same cache), so keep them unique after sanitizing. Use the same home for `import`, `build` and `export`: the same `--home` or `ACROPOLIS_HOME`, or the same user (a build under `sudo` uses root's home). Output on stdout: `cache my-app: imported 12.3 MB from cache.tar.zst in 1.2s`. If the file is missing or not valid zstd, `cache import` exits non-zero (a failed import can leave a `<key>.import-<pid>` directory in `cache/apps` of the home); a file damaged in other ways can import without an error, so if a build fails after an import, rerun it with `ACROPOLIS_NO_CACHE=1`. When the cache is optional, ignore that failure (`acropolis cache import ... || true`): the build works without it.
+`--key` defaults to `LAYERPACK_CACHE_KEY` and cannot be empty. Set the same `LAYERPACK_CACHE_KEY` in the environment of the build (through `-e` it is ignored): without it the build uses a hash of the app path and won't find the imported cache. Keys are sanitized (`team/app` and `team_app` are the same cache), so keep them unique after sanitizing. Use the same home for `import`, `build` and `export`: the same `--home` or `LAYERPACK_HOME`, or the same user (a build under `sudo` uses root's home). Output on stdout: `cache my-app: imported 12.3 MB from cache.tar.zst in 1.2s`. If the file is missing or not valid zstd, `cache import` exits non-zero (a failed import can leave a `<key>.import-<pid>` directory in `cache/apps` of the home); a file damaged in other ways can import without an error, so if a build fails after an import, rerun it with `LAYERPACK_NO_CACHE=1`. When the cache is optional, ignore that failure (`layerpack cache import ... || true`): the build works without it.
 
 ## `prewarm` and `gc`
 
 Housekeeping for a long-lived home.
 
 ```bash
-acropolis prewarm --tools node:lts,go:latest
-acropolis gc --max-size 20G
+layerpack prewarm --tools node:lts,go:latest
+layerpack gc --max-size 20G
 ```
 
 `prewarm` prints nothing on stdout. `gc` prints `gc: BEFORE GB -> AFTER GB, N entries removed`.
@@ -150,6 +150,6 @@ acropolis gc --max-size 20G
 | `1` | `user` | The app's own build failed (or timed out). Read the `log` and `step_failed` events, fix the app, build again. Don't retry unchanged. |
 | `75` | `infra` | Network, registry, disk, out of memory, a step killed by a signal, or the build interrupted by SIGTERM or SIGINT. Retry once. |
 | `78` | `config` | The app cannot be built as configured (unsupported stack or config, paths outside the app, private registries). Fix the config, or use another builder. |
-| `70` | `internal` | Acropolis bug. Use another builder and report it on [GitHub issues](https://github.com/olimpiacloud/acropolis/issues). |
+| `70` | `internal` | Layerpack bug. Use another builder and report it on [GitHub issues](https://github.com/olimpiacloud/layerpack/issues). |
 
 The same class applies to `plan`, `inspect`, `cache` and `gc` failures.

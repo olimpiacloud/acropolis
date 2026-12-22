@@ -116,7 +116,7 @@
     "dest": "app",
     "from": {
      "exclude": [
-      ".acropolis-runtime-debs"
+      ".layerpack-runtime-debs"
      ],
      "path": ".",
      "type": "work-dir"
