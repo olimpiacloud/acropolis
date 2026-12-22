@@ -19,7 +19,7 @@ export const home = {
     title: "Acropolis by Olimpia: source code in, OCI image out",
     description:
       "Acropolis by Olimpia: an experimental, daemonless builder that turns an app's source code into an OCI image with no Dockerfile. A single Rust binary.",
-    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: an acropolis built up in layers facing the bay of Buenos Aires" },
+    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: source code in, a small image out" },
     eyebrow: "Documentation · Experimental",
     heading: "Source code in. A small image out.",
     lede: "Acropolis detects your app's language and framework, fetches verified toolchains and builds an OCI image with no Dockerfile and no daemon. These docs have two doors: one for your agent and one for you.",
@@ -76,7 +76,7 @@ export const home = {
     title: "Acropolis by Olimpia: código fuente adentro, imagen OCI afuera",
     description:
       "Acropolis by Olimpia: un builder experimental y sin daemon que convierte el código de una app en una imagen OCI, sin Dockerfile. Un solo binario en Rust.",
-    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: una acrópolis construida en capas frente a la bahía de Buenos Aires" },
+    og: { image: "/arte/og.png", alt: "Acropolis by Olimpia: entra el código, sale una imagen chica" },
     eyebrow: "Documentación · Experimental",
     heading: "Entra el código. Sale una imagen chica.",
     lede: "Acropolis detecta el lenguaje y el framework de tu app, baja toolchains verificadas y arma una imagen OCI sin Dockerfile y sin daemon. Esta documentación tiene dos puertas: una para tu agente y otra para vos.",

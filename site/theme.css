@@ -1,6 +1,7 @@
 @font-face {
-  font-family: "Departure Mono";
-  src: url(/fonts/departure-mono.woff2) format("woff2");
+  font-family: "Hanken Grotesk";
+  font-weight: 100 900;
+  src: url(/fonts/hanken-grotesk.woff2) format("woff2");
   font-display: swap;
 }
 
@@ -10,7 +11,7 @@
   --blume-muted: #f1f4f8;
   --blume-muted-foreground: #56627a;
   --blume-border: #dfe3ea;
-  --blume-accent: #1d63d8;
+  --blume-accent: #1457e0;
   --blume-accent-foreground: #ffffff;
   --blume-action: #0e1726;
   --blume-action-foreground: #ffffff;
@@ -29,13 +30,13 @@
   --blume-muted: #151e33;
   --blume-muted-foreground: #93a0bb;
   --blume-border: #222c44;
-  --blume-accent: #6aa8ff;
+  --blume-accent: #6ea8ff;
   --blume-accent-foreground: #070b16;
   --blume-action: #eaf0fb;
   --blume-action-foreground: #070b16;
   --blume-code-background: #0e1526;
   --olimpia-card: #0e1526;
-  --olimpia-egeo: #6aa8ff;
+  --olimpia-egeo: #6ea8ff;
   --olimpia-olivo: #58c492;
 }
 
@@ -49,7 +50,7 @@ h3,
 h4,
 .font-display {
   font-weight: 400;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.035em;
 }
 
 ::selection {
@@ -75,12 +76,12 @@ h4,
 header a[href="/"] > span.truncate,
 header a[href="/en"] > span.truncate,
 header a[href="/es"] > span.truncate {
-  font-family: "Departure Mono", ui-monospace, monospace;
-  font-size: 22px;
-  font-weight: 400;
+  overflow: visible;
+  font-family: "Hanken Grotesk", ui-sans-serif, sans-serif;
+  font-size: 23px;
+  font-weight: 600;
   line-height: 1;
-  letter-spacing: 4px;
-  text-transform: uppercase;
+  letter-spacing: -0.035em;
 }
 
 header a[href="/"] > span:first-child > svg,
@@ -90,8 +91,8 @@ header a[href="/es"] > span:first-child > svg {
   width: 2rem;
 }
 
-:root[data-theme="dark"] .olimpia-cielo {
-  fill: #6aa8ff;
+:root[data-theme="dark"] .olimpia-marca {
+  fill: #6ea8ff;
 }
 
 .family-brand {
@@ -99,6 +100,10 @@ header a[href="/es"] > span:first-child > svg {
   min-width: 0;
   align-items: center;
   gap: 0.6rem;
+}
+
+header .family-brand > a:first-child {
+  flex-shrink: 0;
 }
 
 .family-by {
@@ -122,6 +127,7 @@ header a[href="/es"] > span:first-child > svg {
 }
 
 @media (max-width: 40rem) {
+  .family-badge,
   .family-by {
     display: none;
   }
