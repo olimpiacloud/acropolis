@@ -1,0 +1,12 @@
+{
+  "railpack": { "repo": "railwayapp/railpack", "ref": "8fd81c008d1f166a2e476d41928bbf5013bf4c52" },
+  "nixpacks": { "repo": "railwayapp/nixpacks", "ref": "144b4f9ab1c3943af4dfe76d3c79d91263f5b465" },
+  "FrameworkBenchmarks": { "repo": "TechEmpower/FrameworkBenchmarks", "ref": "57d92fbec6f8fd7431bc77326dd0484e60c96e20" },
+  "heroku/python-getting-started": { "repo": "heroku/python-getting-started", "ref": "e6575ed49cc08a4ba0fb9e2dff2eb1289eae86cd" },
+  "heroku/ruby-getting-started": { "repo": "heroku/ruby-getting-started", "ref": "361f73a52110039d1109ff314d84f902e0f14924" },
+  "heroku/java-getting-started": { "repo": "heroku/java-getting-started", "ref": "64f2be1e6035bc7bd39e3a128b4293ba18b49cb5" },
+  "heroku/php-getting-started": { "repo": "heroku/php-getting-started", "ref": "ccc0ebb0c84d7044e57b981762de1ade886ccdff" },
+  "heroku/go-getting-started": { "repo": "heroku/go-getting-started", "ref": "3a914bfe0d79451d4f7506ef041d3fe0a94fd97c" },
+  "heroku/node-js-getting-started": { "repo": "heroku/node-js-getting-started", "ref": "8225dc9aa2da5bf03c63b97bf7a05ca9ff3aeb37" },
+  "paketo-samples": { "repo": "paketo-buildpacks/samples", "ref": "fd643ee9d410f4aa702166b12272a067486e3e7e" }
+}

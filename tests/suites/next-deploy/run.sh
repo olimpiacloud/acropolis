@@ -69,6 +69,13 @@ else
   set -- "${all[@]}"
 fi
 
+if [ -n "${SHARD:-}" ]; then
+  part=${SHARD%/*} parts=${SHARD#*/}
+  all=("$@")
+  set --
+  for ((i = part - 1; i < ${#all[@]}; i += parts)); do set -- "$@" "${all[i]}"; done
+fi
+
 rev=$(git -C "$repo" rev-parse --short HEAD)
 git -C "$repo" diff --quiet HEAD -- crates Cargo.toml Cargo.lock || rev="$rev-dirty"
 stamp=$(date +%Y%m%d-%H%M%S)

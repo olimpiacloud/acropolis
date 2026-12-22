@@ -102,6 +102,7 @@ pub struct E2eConfig {
     pub home: PathBuf,
     pub isolated: bool,
     pub only: Option<std::collections::BTreeSet<(String, usize)>>,
+    pub shard: Option<(usize, usize)>,
 }
 
 fn docker(args: &[&str]) -> Result<String> {
@@ -756,6 +757,14 @@ fn previous_durations(out: &Path) -> BTreeMap<(String, usize), f64> {
     out_map
 }
 
+pub fn parse_shard(value: &str) -> Result<(usize, usize), String> {
+    value
+        .split_once('/')
+        .and_then(|(part, parts)| Some((part.parse().ok()?, parts.parse().ok()?)))
+        .filter(|(part, parts)| (1..=*parts).contains(part))
+        .ok_or_else(|| "expected PART/PARTS, such as 2/8".to_string())
+}
+
 pub fn failed_cases(path: &Path) -> Result<std::collections::BTreeSet<(String, usize)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut last: BTreeMap<(String, usize), String> = BTreeMap::new();
@@ -795,6 +804,9 @@ pub fn run(cfg: E2eConfig) -> Result<Vec<CaseResult>> {
             }
             cases.push((name.clone(), i, c));
         }
+    }
+    if let Some((part, parts)) = cfg.shard {
+        cases = cases.into_iter().skip(part - 1).step_by(parts).collect();
     }
     let durations = previous_durations(&cfg.out);
     if !durations.is_empty() {

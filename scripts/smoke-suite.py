@@ -276,8 +276,12 @@ plan_home = os.environ.get("LAYERPACK_PLAN_HOME", "/tmp/layerpack-plans-home")
 shutil.rmtree(dst, ignore_errors=True)
 os.makedirs(dst)
 manifest = {}
+gone = []
 for e in EXAMPLES:
     root = os.path.join(ext, REPOS[e["repo"]])
+    if not os.path.isdir(os.path.join(root, e["path"])):
+        gone.append(e["name"])
+        continue
     for text, evidence, needle in [o for c in e["checks"] for o in c["outs"]] + e["output"]:
         with open(os.path.join(root, evidence), errors="replace") as f:
             if needle not in f.read():
@@ -325,6 +329,8 @@ with open(os.path.join(dst, "manifest.json"), "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 failed = [n for n, m in manifest["examples"].items() if m.get("plan_error")]
-print(f"{len(EXAMPLES)} examples in {dst}; {len(SKIPPED)} upstream samples skipped; plan errors: {failed or 'none'}")
+if gone:
+    print(f"no longer upstream: {gone}")
+print(f"{len(manifest['examples'])} examples in {dst}; {len(SKIPPED)} upstream samples skipped; plan errors: {failed or 'none'}")
 for n, m in manifest["examples"].items():
     print(f"  {n}: {m.get('provider')}  {m.get('plan_error') or m.get('start')}")
