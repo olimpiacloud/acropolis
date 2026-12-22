@@ -1484,6 +1484,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             full_env.insert("TMPDIR".into(), tmp.to_string_lossy().into_owned());
             full_env.insert("LANG".into(), "C.UTF-8".into());
             full_env.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+            // Nx kills the pid its daemon left on disk, which in the next step's PID namespace is another process.
+            full_env.insert("NX_DAEMON".into(), "false".into());
+            if tools.iter().any(|t| t.name == "npm:pnpm") {
+                // node_modules comes from Layerpack, so pnpm must not check or reinstall it. A file because Turborepo
+                // does not pass the variables on to its tasks.
+                let config = home.join(".config/pnpm");
+                std::fs::create_dir_all(&config)?;
+                std::fs::write(config.join("config.yaml"), "verifyDepsBeforeRun: false\n")?;
+                std::fs::write(config.join("rc"), "verify-deps-before-run=false\n")?;
+            }
             let pnpm_hoisted = ctx.src.join("node_modules/.pnpm/node_modules");
             if pnpm_hoisted.is_dir() {
                 full_env.insert("NODE_PATH".into(), pnpm_hoisted.to_string_lossy().into_owned());
@@ -2099,6 +2109,9 @@ async fn run_lifecycle(
                     .to_string_lossy()
                     .into_owned(),
             );
+            // Browsers and git hooks that only tests and developers use.
+            env.entry("CYPRESS_INSTALL_BINARY".into()).or_insert_with(|| "0".into());
+            env.entry("HUSKY".into()).or_insert_with(|| "0".into());
             env.insert(
                 "npm_config_user_agent".to_string(),
                 format!("npm/10 node/v{} linux x64", node.version),
@@ -2481,6 +2494,12 @@ async fn write_oci_layout(
     }
     let index =
         serde_json::json!({ "schemaVersion": 2, "mediaType": layerpack_oci::image::MT_OCI_INDEX, "manifests": [desc] });
+    // Docker without the containerd image store reads this file and not index.json.
+    let docker = serde_json::json!([{
+        "Config": format!("blobs/{}", a.config_digest.replace(':', "/")),
+        "RepoTags": ctx.opts.target.as_ref().map(|t| vec![t.to_string()]),
+        "Layers": blobs.iter().map(|(hex, _)| format!("blobs/sha256/{hex}")).collect::<Vec<_>>(),
+    }]);
     let manifest = a.manifest.clone();
     let config = a.config.clone();
     let manifest_hex = a.manifest_digest.trim_start_matches("sha256:").to_string();
@@ -2497,6 +2516,7 @@ async fn write_oci_layout(
         tw.dir("blobs/sha256", 0o755)?;
         tw.file_bytes("oci-layout", 0o644, br#"{"imageLayoutVersion":"1.0.0"}"#)?;
         tw.file_bytes("index.json", 0o644, serde_json::to_vec(&index)?.as_slice())?;
+        tw.file_bytes("manifest.json", 0o644, serde_json::to_vec(&docker)?.as_slice())?;
         tw.file_bytes(&format!("blobs/sha256/{manifest_hex}"), 0o644, &manifest)?;
         tw.file_bytes(&format!("blobs/sha256/{config_hex}"), 0o644, &config)?;
         let mut seen = std::collections::HashSet::new();

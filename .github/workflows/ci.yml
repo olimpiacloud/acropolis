@@ -14,8 +14,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # Railpack examples used by the plan snapshots in tests/plans.
-  RAILPACK_REF: eaeabe030cefcfb4f6386a673fe9fb8bec62d338
 
 jobs:
   fmt:
@@ -115,23 +113,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: railwayapp/railpack
-          ref: ${{ env.RAILPACK_REF }}
-          path: .railpack
-          sparse-checkout: examples
-          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin layerpack
-      # Outside the repository, like the local `layerpack-ext` clone the snapshots come from.
-      - run: mv .railpack "$RUNNER_TEMP/railpack"
       - name: Compare plan snapshots
-        run: scripts/plans.sh
+        run: |
+          EXAMPLES=$(scripts/suite.sh railpack)
+          export EXAMPLES
+          scripts/plans.sh || { scripts/plans.sh update; exit 1; }
         env:
           BIN: target/debug/layerpack
-          EXAMPLES: ${{ runner.temp }}/railpack/examples
+          LAYERPACK_EXT: ${{ runner.temp }}/ext
           VERBOSE: "1"
+      # The snapshots depend on the runner's glibc, so an intended change is taken from here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: plans
+          path: tests/plans

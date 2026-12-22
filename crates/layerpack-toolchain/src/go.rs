@@ -8,7 +8,7 @@ use semver::Version;
 use serde::Deserialize;
 use std::path::Path;
 
-pub const DEFAULT_GO: &str = "1.25";
+pub const DEFAULT_GO: &str = "1.26";
 
 #[derive(Deserialize)]
 struct Release {

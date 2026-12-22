@@ -44,8 +44,13 @@ pub fn version(dir: &Path, env: &Env) -> VersionSpec {
                 .trim_matches('"')
                 .trim_matches('\'');
             if !v.is_empty() && v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                // `~> 3.4.0` is any 3.4: the exact patch may not even have an image.
+                let spec = match v.rsplit_once('.') {
+                    Some((minor, _)) if rest.contains("~>") && minor.contains('.') => minor,
+                    _ => v,
+                };
                 return VersionSpec {
-                    spec: v.to_string(),
+                    spec: spec.to_string(),
                     source: "Gemfile".into(),
                 };
             }
@@ -106,10 +111,8 @@ pub fn start_command(dir: &Path, env: &Env) -> Option<String> {
     if let Some((c, _)) = env.config("START_CMD") {
         return Some(c);
     }
-    for line in read(dir, "Procfile").lines() {
-        if let Some(c) = line.strip_prefix("web:") {
-            return Some(c.trim().to_string());
-        }
+    if let Some(c) = super::procfile_command(&read(dir, "Procfile")) {
+        return Some(c);
     }
     if is_rails(dir) {
         if dir.join("bin/rails").exists() {
@@ -118,7 +121,17 @@ pub fn start_command(dir: &Path, env: &Env) -> Option<String> {
         return Some("bundle exec rails server -b 0.0.0.0 -p ${PORT:-3000}".into());
     }
     if dir.join("config.ru").exists() {
-        return Some("bundle exec rackup config.ru -o 0.0.0.0 -p ${PORT:-3000}".into());
+        // Rack 3 moved `rackup` to a gem of its own.
+        let start = if has_gem(dir, "puma") {
+            "bundle exec puma -b tcp://0.0.0.0:${PORT:-3000} config.ru"
+        } else if has_gem(dir, "unicorn") {
+            "bundle exec unicorn -o 0.0.0.0 -p ${PORT:-3000} config.ru"
+        } else if has_gem(dir, "thin") {
+            "bundle exec thin -a 0.0.0.0 -p ${PORT:-3000} -R config.ru start"
+        } else {
+            "bundle exec rackup config.ru -o 0.0.0.0 -p ${PORT:-3000}"
+        };
+        return Some(start.into());
     }
     if dir.join("Rakefile").exists() {
         return Some("bundle exec rake".into());
@@ -250,6 +263,10 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
     }
     if mysql {
         runtime_pkgs.push("libmariadb3");
+    }
+    if has_gem(dir, "execjs") {
+        // The Node binaries of recent majors link to it.
+        runtime_pkgs.push("libatomic1");
     }
     b.step(
         "runtime-libs",

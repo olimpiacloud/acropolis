@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const DEFAULT_RUST: &str = "1.89";
+pub const DEFAULT_RUST: &str = "1.98";
 
 #[derive(Clone, Debug)]
 pub struct RustApp {
@@ -154,14 +154,11 @@ fn needs_system_libs(dir: &Path) -> bool {
     }) && !toml.contains("vendored")
 }
 
-fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
+fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) -> Result<Plan> {
     let mut b = PlanBuilder::new(name, "rust");
     b.fact("rust", format!("{} ({})", app.rust.spec, app.rust.source));
     b.fact("binary", app.bin.clone());
-    b.fact(
-        "build",
-        "inside rust image (system libraries needed by -sys crates)".to_string(),
-    );
+    b.fact("build", format!("inside rust image ({why})"));
     let tag = match app.rust.spec.as_str() {
         "stable" | "latest" | "" => "1".to_string(),
         v => layerpack_semver::fuzzy_version(v),
@@ -223,7 +220,7 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Pla
     b.step("push", "push image", Action::Push, &["base", "copy-base", "layer-bin"]);
     b.plan
         .warnings
-        .push("crates with system libraries are built inside the rust image with network access".into());
+        .push("the build runs inside the rust image with network access".into());
     b.plan.image.layers = vec!["layer-bin".into()];
     b.plan.image.workdir = Some("/app".into());
     b.plan.image.cmd = Some(vec![format!("/app/bin/{}", app.bin)]);
@@ -234,13 +231,21 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Pla
 
 pub fn plan(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
     if needs_system_libs(dir) {
-        return plan_in_image(app, env, dir, name);
+        return plan_in_image(app, env, dir, name, "system libraries needed by -sys crates");
     }
+    let glibc = layerpack_cargo::host_glibc();
+    let Some(base) = layerpack_cargo::runtime_base_for_glibc(glibc) else {
+        return plan_in_image(
+            app,
+            env,
+            dir,
+            name,
+            "the host's glibc is newer than the runtime image's",
+        );
+    };
     let mut b = PlanBuilder::new(name, "rust");
     b.fact("rust", format!("{} ({})", app.rust.spec, app.rust.source));
     b.fact("binary", app.bin.clone());
-    let glibc = layerpack_cargo::host_glibc();
-    let base = layerpack_cargo::runtime_base_for_glibc(glibc)?;
     if let Some((a, c)) = glibc {
         b.fact("host-glibc", format!("{a}.{c}"));
     }
@@ -369,6 +374,9 @@ mod tests {
                 })
                 .collect()
         };
+        if layerpack_cargo::runtime_base_for_glibc(layerpack_cargo::host_glibc()).is_none() {
+            return;
+        }
         let p = crate::plan_app(&dir, &Env::default()).unwrap();
         assert_eq!(cwds(&p), [".", "."]);
         std::fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();

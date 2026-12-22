@@ -29,8 +29,7 @@ The scripts in `scripts/` (`build.sh`, `test.sh`, `e2e.sh`) wrap cargo in a syst
 `tests/plans` stores the output of `layerpack plan --json` for the 131 [Railpack](https://github.com/railwayapp/railpack) examples. It is the fastest way to see whether a change alters detection:
 
 ```
-git clone https://github.com/railwayapp/railpack ../layerpack-ext/railpack
-git -C ../layerpack-ext/railpack checkout <RAILPACK_REF from .github/workflows/ci.yml>
+EXAMPLES=$(scripts/suite.sh railpack)
 cargo build --bin layerpack
 BIN=target/debug/layerpack scripts/plans.sh            # compare
 BIN=target/debug/layerpack scripts/plans.sh update     # regenerate, if the change is intended

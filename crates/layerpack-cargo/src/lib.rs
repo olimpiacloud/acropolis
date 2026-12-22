@@ -481,14 +481,12 @@ pub fn host_glibc() -> Option<(u32, u32)> {
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
-pub fn runtime_base_for_glibc(glibc: Option<(u32, u32)>) -> Result<&'static str> {
+/// `None` when a binary linked on this host would not run on any of the runtime images.
+pub fn runtime_base_for_glibc(glibc: Option<(u32, u32)>) -> Option<&'static str> {
     match glibc {
-        Some(v) if v <= (2, 36) => Ok("gcr.io/distroless/cc-debian12"),
-        Some(v) if v <= (2, 41) => Ok("gcr.io/distroless/cc-debian13"),
-        Some((a, b)) => {
-            bail!("host glibc {a}.{b} is newer than any supported runtime base; build for the musl target instead")
-        }
-        None => Ok("gcr.io/distroless/cc-debian12"),
+        Some(v) if v > (2, 41) => None,
+        Some(v) if v > (2, 36) => Some("gcr.io/distroless/cc-debian13"),
+        _ => Some("gcr.io/distroless/cc-debian12"),
     }
 }
 

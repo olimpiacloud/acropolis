@@ -21,7 +21,6 @@ struct Pkg {
     os: Option<Vec<String>>,
     cpu: Option<Vec<String>>,
     libc: Option<Vec<String>>,
-    has_bin: bool,
     requires_build: bool,
     optional: bool,
 }
@@ -152,7 +151,6 @@ impl PnpmLock {
                 os: str_list(m.get("os")),
                 cpu: str_list(m.get("cpu")),
                 libc: str_list(m.get("libc")),
-                has_bin: m.get("hasBin").and_then(|v| v.as_bool()).unwrap_or(false),
                 requires_build: m.get("requiresBuild").and_then(|v| v.as_bool()).unwrap_or(false),
                 optional: snap.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
                     || m.get("optional").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -270,7 +268,8 @@ impl PnpmLock {
                     name: p.name.clone(),
                     version: p.version.clone(),
                     source,
-                    bins: if p.has_bin { None } else { Some(Vec::new()) },
+                    // Not every pnpm writes `hasBin`, so the package's own manifest decides.
+                    bins: None,
                     has_install_script: p.requires_build,
                     optional: p.optional,
                     dev: false,

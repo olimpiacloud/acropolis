@@ -841,12 +841,7 @@ fn apply_member(plan: &mut Plan, app: &NodeApp, rel: &str) {
         items.extend(deps.iter().map(|d| (d.clone(), d.clone())));
         if tree_modules {
             let mut tree = vec!["node_modules", ".pnp.cjs", ".pnp.js", ".pnp.loader.mjs"];
-            let linker = std::fs::read_to_string(app.root.join(".yarnrc.yml")).unwrap_or_default();
-            if !linker.lines().any(|l| {
-                l.trim()
-                    .strip_prefix("nodeLinker:")
-                    .is_some_and(|v| matches!(v.trim().trim_matches(['"', '\'']), "node-modules" | "pnpm"))
-            }) {
+            if yarn_linker(&app.root) == "pnp" {
                 tree.push(".yarn");
             }
             items.extend(tree.into_iter().map(|p| (p.to_string(), p.to_string())));
@@ -953,8 +948,16 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
         layerpack_store::sha256_bytes(&std::fs::read(app.root.join(&lockfile))?).hex()
     };
     let rt = runtime(app, env)?;
+    let start_tools = dev_tools_of_start(app, env);
+    let keep_dev = !start_tools.is_empty();
+    if keep_dev {
+        b.plan.warnings.push(format!(
+            "the start command uses {}, a development dependency, so the image keeps all of them: move it to dependencies for a smaller image",
+            start_tools.join(", ")
+        ));
+    }
     let prod_opts = layerpack_npm::InstallOptions {
-        include_dev: false,
+        include_dev: keep_dev,
         include_optional: true,
         platform: Default::default(),
     };
@@ -1180,7 +1183,7 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                     manager: manager.into(),
                     lockfile: lockfile.clone(),
                     lockfile_sha256: lock_sha,
-                    dev: false,
+                    dev: keep_dev,
                     workspaces: vec![],
                     keep: vec![],
                 },
@@ -1558,7 +1561,7 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                             manager: manager.into(),
                             lockfile: lockfile.clone(),
                             lockfile_sha256: String::new(),
-                            dev: false,
+                            dev: keep_dev,
                             workspaces: vec![],
                             keep: runtime_dev_packages(app),
                         },
@@ -1752,6 +1755,11 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
     yenv.insert("YARN_ENABLE_TELEMETRY".to_string(), "0".to_string());
     yenv.insert("YARN_ENABLE_GLOBAL_CACHE".to_string(), "0".to_string());
     yenv.insert("YARN_ENABLE_INLINE_BUILDS".to_string(), "1".to_string());
+    let linker = yarn_linker(&app.root);
+    if linker == "pnpm" {
+        // Its index is hardlinked into node_modules, and the app cache is another mount inside a step.
+        yenv.insert("YARN_GLOBAL_FOLDER".to_string(), "{work}/yarn".to_string());
+    }
     let install_deps: Vec<&str> = if yarn_path.is_some() {
         vec!["node", "source"]
     } else {
@@ -1789,9 +1797,7 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
         );
         last = "build".into();
     }
-    let pnp = !std::fs::read_to_string(app.root.join(".yarnrc.yml"))
-        .unwrap_or_default()
-        .contains("nodeLinker: node-modules");
+    let pnp = linker == "pnp";
     let mut image_env = vec![("NODE_ENV".to_string(), "production".to_string())];
     match rt {
         Runtime::Spa { out } => {
@@ -2204,6 +2210,15 @@ fn plan_native_spa(
     Ok(b.finish())
 }
 
+/// Yarn berry's `nodeLinker`; `pnp` when it is not set.
+fn yarn_linker(root: &std::path::Path) -> String {
+    std::fs::read_to_string(root.join(".yarnrc.yml"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("nodeLinker:"))
+        .map_or("pnp".into(), |v| v.trim().trim_matches(['"', '\'']).to_string())
+}
+
 fn pnpm_spec(app: &NodeApp) -> String {
     if app.pm == PackageManager::Pnpm
         && let Some(v) = &app.pm_version
@@ -2551,6 +2566,49 @@ pub fn demote_distroless(plan: &mut Plan) {
     }
     plan.facts.remove("runtime-base");
     plan.finalize();
+}
+
+/// Tools the start command runs that the app declares only as development dependencies, such as `tsx src/index.ts`.
+fn dev_tools_of_start(app: &NodeApp, env: &Env) -> Vec<String> {
+    let root = crate::detect::read_package_json(&app.root).unwrap_or(Value::Null);
+    let declared = |section: &str, name: &str| {
+        [&app.package_json, &root]
+            .iter()
+            .any(|pj| pj.get(section).and_then(|d| d.get(name)).is_some())
+    };
+    let mut text = start_command(app, env).unwrap_or_default();
+    // `npm run serve` and the like: look at the script behind it too.
+    for _ in 0..3 {
+        let scripts: Vec<&str> = text
+            .split_whitespace()
+            .filter_map(|w| app.script(w))
+            .filter(|s| !text.contains(s))
+            .collect();
+        if scripts.is_empty() {
+            break;
+        }
+        text = format!("{text} ; {}", scripts.join(" ; "));
+    }
+    let mut found: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '\'' | '"' | '='))
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| {
+            let package = match w {
+                "nest" => "@nestjs/cli",
+                "ng" => "@angular/cli",
+                "vue-cli-service" => "@vue/cli-service",
+                "babel-node" => "@babel/node",
+                "dotenv" => "dotenv-cli",
+                "swc-node" => "@swc-node/register",
+                _ if w.starts_with('@') => w.match_indices('/').nth(1).map_or(w, |(i, _)| &w[..i]),
+                _ => w.split('/').next().unwrap_or(w),
+            };
+            (declared("devDependencies", package) && !declared("dependencies", package)).then(|| package.to_string())
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn runtime_dev_packages(app: &NodeApp) -> Vec<String> {

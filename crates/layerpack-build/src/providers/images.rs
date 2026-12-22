@@ -219,6 +219,26 @@ fn gleam(dir: &Path, env: &Env) -> Result<ImageBuild> {
     })
 }
 
+/// The last unconditional `AssemblyName`, as MSBuild would evaluate it; names with other properties are left out.
+fn assembly_name(project_file: &str, project: &str) -> Option<String> {
+    let mut found = None;
+    for group in project_file.split("<PropertyGroup").skip(1) {
+        let (attributes, body) = group.split_once('>')?;
+        if attributes.contains("Condition") {
+            continue;
+        }
+        let body = body.split("</PropertyGroup>").next().unwrap_or(body);
+        for value in body.split("<AssemblyName>").skip(1) {
+            let name = value.split("</AssemblyName>").next().unwrap_or("").trim();
+            let name = name.replace("$(MSBuildProjectName)", project);
+            if !name.is_empty() && !name.contains("$(") {
+                found = Some(name);
+            }
+        }
+    }
+    found
+}
+
 fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
     let proj = first_with_ext(dir, "csproj").or_else(|| first_with_ext(dir, "fsproj"));
     let Some(proj) = proj else {
@@ -256,18 +276,15 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
             }
         });
     let sdk = super::tag_part("dotnet SDK", &sdk)?;
+    // An explicit version is the one the app has to run on, not only the one that compiles it.
+    let runtime_version = match env.config("DOTNET_VERSION") {
+        Some(_) if sdk.split('.').count() > 1 => sdk.split('.').take(2).collect::<Vec<_>>().join("."),
+        _ => runtime_version,
+    };
     let web = text.contains("Microsoft.NET.Sdk.Web");
     let runtime = if web { "aspnet" } else { "runtime" };
-    let assembly = text
-        .split("<AssemblyName>")
-        .nth(1)
-        .and_then(|s| s.split("</AssemblyName>").next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| {
-            proj.rsplit_once('.')
-                .map(|(a, _)| a.to_string())
-                .unwrap_or(proj.clone())
-        });
+    let project = proj.rsplit_once('.').map_or(proj.as_str(), |(name, _)| name);
+    let assembly = assembly_name(&text, project).unwrap_or_else(|| project.to_string());
     let mut e = BTreeMap::new();
     e.insert("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into());
     e.insert("DOTNET_NOLOGO".into(), "1".into());
@@ -284,10 +301,13 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
         ],
         env: e,
         outputs: vec![("out".into(), "out".into())],
-        cmd: format!("dotnet out/{assembly}.dll"),
+        cmd: format!(
+            "cd out && ASPNETCORE_URLS=\"${{ASPNETCORE_URLS:-http://0.0.0.0:${{PORT:-3000}}}}\" exec dotnet {}",
+            super::sh_quote(&format!("{assembly}.dll"))
+        ),
         image_env: vec![
-            ("ASPNETCORE_URLS".into(), "http://0.0.0.0:8080".into()),
             ("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into()),
+            ("DOTNET_ROLL_FORWARD".into(), "Major".into()),
         ],
         facts: vec![("sdk".into(), sdk), ("framework".into(), tfm)],
     })
@@ -391,7 +411,8 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
         )
     } else {
         let mvn = if dir.join("mvnw").exists() {
-            "chmod +x mvnw && ./mvnw"
+            // The maven image sets MAVEN_CONFIG=/root/.m2, which mvnw takes for its own arguments.
+            "chmod +x mvnw && MAVEN_CONFIG= ./mvnw"
         } else {
             "mvn"
         };

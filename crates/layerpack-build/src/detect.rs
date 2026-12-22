@@ -679,13 +679,18 @@ pub fn detect_go(dir: &Path, env: &Env) -> Result<GoApp> {
             source: "default".into(),
         }
     };
-    let package = if let Some((p, _)) = env.config("GO_BIN") {
+    let package = if let Some((m, k)) = env.config("GO_WORKSPACE_MODULE") {
+        if m.starts_with('/') || m.split('/').any(|part| part == "..") {
+            bail!("{k} {m:?} must be a relative path inside the app directory");
+        }
+        format!("./{}", m.trim_start_matches("./"))
+    } else if let Some((p, _)) = env.config("GO_BIN") {
         format!("./cmd/{p}")
     } else if gomod.is_none() && !dir.join("go.work").exists() && dir.join("main.go").exists() {
         "main.go".to_string()
-    } else if has_go_files(dir) {
+    } else if has_main_package(dir) {
         ".".to_string()
-    } else if let Some(cmd) = first_dir(&dir.join("cmd")) {
+    } else if let Some(cmd) = first_main_dir(&dir.join("cmd")) {
         format!("./cmd/{cmd}")
     } else if let Some(m) = workspace_main(dir) {
         format!("./{m}")
@@ -739,16 +744,80 @@ fn workspace_main(dir: &Path) -> Option<String> {
     })
 }
 
-fn has_go_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().ends_with(".go"))
+/// Whether `go build` makes a binary of this directory: library packages, tests and helper scripts behind a
+/// `//go:build ignore` do not count.
+fn has_main_package(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".go") && !name.ends_with("_test.go")
         })
-        .unwrap_or(false)
+        .filter_map(|e| read_app_file(dir, &e.file_name().to_string_lossy()))
+        .any(|text| is_main_file(&text))
 }
 
-fn first_dir(dir: &Path) -> Option<String> {
+fn is_main_file(text: &str) -> bool {
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    let mut constraint = None;
+    loop {
+        if let Some(comment) = rest.strip_prefix("//") {
+            let (line, tail) = comment.split_once('\n').unwrap_or((comment, ""));
+            if let Some(expr) = line.strip_prefix("go:build ") {
+                constraint = Some(expr);
+            }
+            rest = tail.trim_start();
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, tail)| tail).trim_start();
+        } else {
+            break;
+        }
+    }
+    let main = rest
+        .strip_prefix("package")
+        .and_then(|r| r.split_whitespace().next())
+        .is_some_and(|name| name.split([';', '/']).next() == Some("main"));
+    main && constraint.is_none_or(go_constraint)
+}
+
+fn go_constraint(expr: &str) -> bool {
+    fn any<'a>(t: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> bool {
+        let mut value = all(t);
+        while t.next_if_eq(&"||").is_some() {
+            value |= all(t);
+        }
+        value
+    }
+    fn all<'a>(t: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> bool {
+        let mut value = one(t);
+        while t.next_if_eq(&"&&").is_some() {
+            value &= one(t);
+        }
+        value
+    }
+    fn one<'a>(t: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> bool {
+        let mut negate = false;
+        while t.next_if_eq(&"!").is_some() {
+            negate = !negate;
+        }
+        let value = match t.next() {
+            Some("linux" | "unix" | "amd64" | "arm64" | "cgo" | "gc") => true,
+            Some(tag) => tag.starts_with("go1."),
+            None => false,
+        };
+        value != negate
+    }
+    // Parentheses are rare here: an expression with them builds unless it names `ignore` or `tools`.
+    if expr.contains('(') {
+        return !expr
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "ignore" || t == "tools");
+    }
+    let spaced = expr.replace("&&", " && ").replace("||", " || ").replace('!', " ! ");
+    any(&mut spaced.split_whitespace().peekable())
+}
+
+fn first_main_dir(dir: &Path) -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -756,7 +825,7 @@ fn first_dir(dir: &Path) -> Option<String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    names.into_iter().next()
+    names.into_iter().find(|n| has_main_package(&dir.join(n)))
 }
 
 #[cfg(test)]
@@ -830,6 +899,18 @@ mod tests {
         let pj = serde_json::json!({ "workspaces": ["packages/*", "../outside/*", "linked/*", "../outside/b"] });
         assert_eq!(workspace_members(&root, &pj), vec!["packages/a".to_string()]);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn go_builds_only_main_packages() {
+        assert!(is_main_file("// Copyright\n\npackage main\n"));
+        assert!(is_main_file("//go:build linux && !windows\n\npackage main // entry\n"));
+        assert!(!is_main_file("/*\nUsage:\n\npackage main\n*/\npackage greeting\n"));
+        assert!(!is_main_file("//go:build ignore\n\npackage main\n"));
+        assert!(!is_main_file(
+            "//go:build windows || (darwin && ignore)\n\npackage main\n"
+        ));
+        assert!(!is_main_file("package mainly\n"));
     }
 
     #[test]

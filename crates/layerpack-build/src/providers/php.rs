@@ -31,7 +31,7 @@ fn version(dir: &Path, env: &Env) -> String {
     {
         let first = r.split("||").next().unwrap_or(r).trim();
         let f = layerpack_semver::fuzzy_version(first);
-        if f.split('.').count() == 1 {
+        if f.split('.').count() == 1 || f.contains('*') {
             return DEFAULT_PHP.into();
         }
         if !f.is_empty() && f != "latest" {
@@ -47,7 +47,28 @@ fn caddyfile(root: &str) -> String {
     )
 }
 
-const START: &str = "#!/bin/sh\nset -e\nif [ \"$IS_LARAVEL\" = \"true\" ]; then\n  if [ \"$LAYERPACK_SKIP_MIGRATIONS\" != \"true\" ] && [ \"$ACROPOLIS_SKIP_MIGRATIONS\" != \"true\" ] && [ \"$RAILPACK_SKIP_MIGRATIONS\" != \"true\" ]; then\n    php artisan migrate --force\n  fi\n  php artisan storage:link || true\n  php artisan optimize:clear\n  php artisan optimize\nfi\nexec docker-php-entrypoint --config /Caddyfile --adapter caddyfile 2>&1\n";
+const START: &str = r##"#!/bin/sh
+set -e
+skip() {
+  [ "$LAYERPACK_SKIP_MIGRATIONS" = "true" ] || [ "$ACROPOLIS_SKIP_MIGRATIONS" = "true" ] || [ "$RAILPACK_SKIP_MIGRATIONS" = "true" ]
+}
+if [ "$IS_LARAVEL" = "true" ]; then
+  skip || php artisan migrate --force
+  php artisan storage:link || true
+  php artisan optimize:clear
+  php artisan optimize
+elif [ "$IS_SYMFONY" = "true" ]; then
+  if ! skip && php bin/console list --raw 2>/dev/null | grep -q '^doctrine:migrations:migrate'; then
+    php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration
+  fi
+  mkdir -p var/cache var/log
+  php bin/console cache:warmup
+fi
+exec docker-php-entrypoint --config /Caddyfile --adapter caddyfile 2>&1
+"##;
+
+/// Without a php.ini PHP prints errors to visitors. Upload progress is off because of CVE-2026-109619.
+const INI: &str = "display_errors = Off\ndisplay_startup_errors = Off\nlog_errors = On\nerror_reporting = E_ALL & ~E_DEPRECATED\nexpose_php = Off\nmemory_limit = -1\npost_max_size = 0\nupload_max_filesize = 0\nsession.upload_progress.enabled = Off\n";
 
 pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
     let mut b = PlanBuilder::new(name, "php");
@@ -55,9 +76,16 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
     let image = format!("dunglas/frankenphp:php{}-trixie", super::tag_part("PHP", &v)?);
     let cj = composer_json(dir);
     let laravel = dir.join("artisan").exists() && cj.get("require").and_then(|r| r.get("laravel/framework")).is_some();
+    let requires = |package: &str| {
+        ["require", "require-dev"]
+            .iter()
+            .any(|section| cj.get(*section).and_then(|r| r.get(package)).is_some())
+    };
+    let console = dir.join("bin/console").exists();
+    let symfony = !laravel && console && (requires("symfony/framework-bundle") || dir.join("symfony.lock").exists());
     b.fact("php", v.clone());
-    if laravel {
-        b.fact("framework", "laravel");
+    if laravel || symfony {
+        b.fact("framework", if laravel { "laravel" } else { "symfony" });
     }
     let mut exts: Vec<String> = cj
         .get("require")
@@ -87,6 +115,15 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         ] {
             exts.push(e.into());
         }
+    }
+    if symfony {
+        exts.push("intl".into());
+    }
+    let database = env.vars.get("DATABASE_URL").map_or("", |s| s.as_str());
+    if symfony && database.starts_with("postgres") {
+        exts.push("pdo_pgsql".into());
+    } else if symfony && database.starts_with("mysql") {
+        exts.push("pdo_mysql".into());
     }
     match env.vars.get("DB_CONNECTION").map(|s| s.as_str()) {
         Some("mysql") => exts.push("pdo_mysql".into()),
@@ -282,12 +319,16 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         &["php-setup"],
     );
     let mut files = BTreeMap::new();
-    let root = env
-        .config("PHP_ROOT_DIR")
-        .map(|(r, _)| r)
-        .unwrap_or_else(|| if laravel { "/app/public".into() } else { "/app".into() });
+    let root = env.config("PHP_ROOT_DIR").map(|(r, _)| r).unwrap_or_else(|| {
+        if laravel || symfony {
+            "/app/public".into()
+        } else {
+            "/app".into()
+        }
+    });
     files.insert("Caddyfile".to_string(), caddyfile(&root));
     files.insert("start-container.sh".to_string(), START.to_string());
+    files.insert("usr/local/etc/php/conf.d/zz-layerpack.ini".to_string(), INI.to_string());
     b.step(
         "layer-config",
         "layer Caddyfile + start script",
@@ -321,12 +362,14 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
     b.plan.image.layers = vec!["layer-system".into(), "layer-config".into(), "layer-app".into()];
     b.plan.image.workdir = Some("/app".into());
     b.plan.image.env = vec![
-        ("APP_ENV".into(), "production".into()),
-        ("APP_DEBUG".into(), "false".into()),
+        // Symfony only takes `prod`, and reads the string "false" as true.
+        ("APP_ENV".into(), if symfony { "prod" } else { "production" }.into()),
+        ("APP_DEBUG".into(), if symfony { "0" } else { "false" }.into()),
         ("LOG_CHANNEL".into(), "stderr".into()),
         ("SERVER_NAME".into(), ":80".into()),
         ("OCTANE_SERVER".into(), "frankenphp".into()),
         ("IS_LARAVEL".into(), laravel.to_string()),
+        ("IS_SYMFONY".into(), symfony.to_string()),
     ];
     b.plan.image.cmd = Some(vec!["/start-container.sh".into()]);
     b.plan.image.entrypoint = Some(vec![]);
