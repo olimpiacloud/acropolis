@@ -848,6 +848,10 @@ impl Inside {
         &self.top
     }
 
+    pub fn holds(&self, path: &Path) -> bool {
+        path.starts_with(&self.given) || path.starts_with(&self.root)
+    }
+
     /// True if `path` exists and, with every symlink resolved, stays inside the root.
     pub fn contains(&self, path: &Path) -> bool {
         std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&self.root))

@@ -2,12 +2,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use layerpack_fetch::Fetcher;
 use layerpack_npm::install::Inside;
 use layerpack_npm::{InstallPackage, InstallPlan};
-use layerpack_store::nofollow::{Dir, Root};
+use layerpack_store::nofollow::{Dir, MAX_FILE, Root};
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
     HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
 };
-use rolldown::{Bundler, BundlerOptions, InputItem, ModuleType, OutputFormat, Platform, RawMinifyOptions};
+use rolldown::{Bundler, BundlerOptions, InputItem, ModuleType, OutputFormat, Platform, RawMinifyOptions, TsConfig};
 use rolldown_common::side_effects::HookSideEffects;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -203,6 +203,199 @@ struct LazyInstallPlugin {
     refused: Arc<Mutex<Vec<String>>>,
 }
 
+fn not_in_the_app(specifier: &str) -> anyhow::Error {
+    anyhow!("refusing to bundle {specifier}: it is missing or resolves outside the app directory")
+}
+
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+const TSCONFIG_KEPT: &[&str] = &[
+    "allowJs",
+    "baseUrl",
+    "checkJs",
+    "customConditions",
+    "emitDecoratorMetadata",
+    "experimentalDecorators",
+    "importsNotUsedAsValues",
+    "jsx",
+    "jsxFactory",
+    "jsxFragmentFactory",
+    "jsxImportSource",
+    "module",
+    "moduleSuffixes",
+    "paths",
+    "preserveValueImports",
+    "resolveJsonModule",
+    "rewriteRelativeImportExtensions",
+    "rootDirs",
+    "strict",
+    "strictNullChecks",
+    "target",
+    "useDefineForClassFields",
+    "verbatimModuleSyntax",
+];
+const TSCONFIG_DEPTH: usize = 8;
+const TSCONFIG_FILE: &str = "tsconfig.layerpack.json";
+
+type CompilerOptions = serde_json::Map<String, serde_json::Value>;
+
+struct TsOptions {
+    options: CompilerOptions,
+    paths_dir: PathBuf,
+}
+
+fn below(dir: &Path, value: &str) -> Option<String> {
+    let at = plain(&dir.join(value));
+    if at.is_absolute() || at.starts_with("..") {
+        return None;
+    }
+    Some(format!("./{}", at.display()))
+}
+
+fn tsconfig_target(inside: &Inside, dir: &Path, specifier: &str) -> Option<(PathBuf, serde_json::Value)> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..") {
+        return None;
+    }
+    let at = plain(&dir.join(specifier));
+    if at.is_absolute() || at.starts_with("..") {
+        return None;
+    }
+    let mut candidates = vec![at.clone()];
+    if at.extension().is_none_or(|e| e != "json") {
+        candidates.push(PathBuf::from(format!("{}.json", at.display())));
+    }
+    candidates.push(at.join("tsconfig.json"));
+    candidates.into_iter().find_map(|rel| {
+        let text = String::from_utf8(inside.read_capped(&rel, MAX_FILE).ok()?).ok()?;
+        Some((rel, json5::from_str(&text).ok()?))
+    })
+}
+
+fn tsconfig_chain(inside: &Inside, rel: &Path, config: &serde_json::Value, depth: usize) -> TsOptions {
+    let dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut merged = TsOptions {
+        options: CompilerOptions::new(),
+        paths_dir: dir.clone(),
+    };
+    let extends: Vec<&str> = match config.get("extends") {
+        Some(serde_json::Value::String(one)) => vec![one.as_str()],
+        Some(serde_json::Value::Array(many)) => many.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    for specifier in extends {
+        if depth >= TSCONFIG_DEPTH {
+            break;
+        }
+        let Some((base_rel, base)) = tsconfig_target(inside, &dir, specifier) else {
+            continue;
+        };
+        let base = tsconfig_chain(inside, &base_rel, &base, depth + 1);
+        if base.options.contains_key("paths") {
+            merged.paths_dir = base.paths_dir;
+        }
+        merged.options.extend(base.options);
+    }
+    let own = config.get("compilerOptions").and_then(|o| o.as_object());
+    for (key, value) in own.into_iter().flatten() {
+        if !TSCONFIG_KEPT.contains(&key.as_str()) {
+            continue;
+        }
+        let value = match (key.as_str(), value) {
+            ("baseUrl", serde_json::Value::String(url)) => match below(&dir, url) {
+                Some(url) => url.into(),
+                None => {
+                    merged.options.remove(key);
+                    continue;
+                }
+            },
+            ("rootDirs", serde_json::Value::Array(dirs)) => dirs
+                .iter()
+                .filter_map(|d| below(&dir, d.as_str()?))
+                .collect::<Vec<_>>()
+                .into(),
+            ("baseUrl" | "rootDirs", _) => {
+                merged.options.remove(key);
+                continue;
+            }
+            ("paths", _) => {
+                merged.paths_dir = dir.clone();
+                value.clone()
+            }
+            _ => value.clone(),
+        };
+        merged.options.insert(key.clone(), value);
+    }
+    merged
+}
+
+fn governs_the_app(options: &CompilerOptions) -> bool {
+    ["jsx", "jsxImportSource", "paths", "baseUrl"]
+        .iter()
+        .any(|key| options.contains_key(*key))
+}
+
+fn app_tsconfig(inside: &Inside) -> Option<String> {
+    let (rel, root) = tsconfig_target(inside, Path::new(""), "./tsconfig.json")?;
+    let mut chosen = tsconfig_chain(inside, &rel, &root, 0);
+    let solution = root
+        .get("files")
+        .and_then(|f| f.as_array())
+        .is_some_and(|f| f.is_empty())
+        || root.get("compilerOptions").is_none();
+    if solution {
+        let referenced: Vec<TsOptions> = root
+            .get("references")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("path")?.as_str())
+            .map(|path| match path.starts_with(['.', '/']) {
+                true => path.to_string(),
+                false => format!("./{path}"),
+            })
+            .filter_map(|path| tsconfig_target(inside, Path::new(""), &path))
+            .map(|(rel, config)| tsconfig_chain(inside, &rel, &config, 1))
+            .collect();
+        let at = referenced.iter().position(|r| governs_the_app(&r.options)).unwrap_or(0);
+        if let Some(project) = referenced.into_iter().nth(at) {
+            chosen = project;
+        }
+    }
+    let TsOptions { mut options, paths_dir } = chosen;
+    let base_url = options.get("baseUrl").and_then(|u| u.as_str()).map(PathBuf::from);
+    if let Some(serde_json::Value::Object(paths)) = options.get_mut("paths") {
+        for targets in paths.values_mut() {
+            let kept: Vec<serde_json::Value> = targets
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str())
+                .filter_map(|t| match &base_url {
+                    Some(base) => below(base, t).map(|_| t.to_string()),
+                    None => below(&paths_dir, t),
+                })
+                .map(Into::into)
+                .collect();
+            *targets = kept.into();
+        }
+    }
+    Some(serde_json::json!({ "compilerOptions": options }).to_string())
+}
+
 fn read_inside(inside: &Inside, path: &Path) -> Result<Vec<u8>> {
     inside.read(path).map_err(|_| {
         anyhow!(
@@ -258,19 +451,29 @@ impl Plugin for LazyInstallPlugin {
     }
 
     async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        let inside = &self.lazy.inside;
         if args.specifier.starts_with('/') && !args.specifier.starts_with("//") {
             let clean = args.specifier.split(['?', '#']).next().unwrap_or(args.specifier);
             let rel = clean.trim_start_matches('/');
-            if self.lazy.root.join("public").join(rel).is_file() {
+            if inside.open_file(&self.lazy.root.join("public").join(rel)).is_ok() {
                 return Ok(Some(HookResolveIdOutput::from_id(format!(
                     "{PUBLIC_PREFIX}{clean}#public"
                 ))));
             }
-            let p = self.lazy.root.join(rel);
-            if p.is_file() {
-                return Ok(Some(HookResolveIdOutput::from_id(p.to_string_lossy().into_owned())));
+            for p in [self.lazy.root.join(rel), PathBuf::from(clean)] {
+                if inside.open_file(&p).is_ok() {
+                    return Ok(Some(HookResolveIdOutput::from_id(p.to_string_lossy().into_owned())));
+                }
             }
-            return Ok(None);
+            return Err(self.refuse(args.specifier));
+        }
+        if args.specifier.starts_with("./") || args.specifier.starts_with("../") {
+            let from = args.importer.map(|i| Path::new(i.split('?').next().unwrap_or(i)));
+            let dir = from.and_then(Path::parent).unwrap_or(&self.lazy.root);
+            let relative = args.specifier.split(['?', '#']).next().unwrap_or(args.specifier);
+            if inside.holds(dir) && !inside.holds(&plain(&dir.join(relative))) {
+                return Err(self.refuse(args.specifier));
+            }
         }
         let require = matches!(args.kind, rolldown_common::ImportKind::Require);
         let conditions: &[&str] = if require {
@@ -364,6 +567,12 @@ impl Plugin for LazyInstallPlugin {
 }
 
 impl LazyInstallPlugin {
+    fn refuse(&self, specifier: &str) -> anyhow::Error {
+        let refused = not_in_the_app(specifier);
+        self.refused.lock().unwrap().push(format!("{refused:#}"));
+        refused
+    }
+
     fn load_module(&self, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if let Some(url) = args.id.strip_prefix(PUBLIC_PREFIX) {
             let url = url.trim_end_matches("#public");
@@ -597,7 +806,18 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
             .join(",")
     );
     defines.push(("import.meta.env".into(), obj));
+    let tsconfig = match app_tsconfig(&lazy.inside) {
+        Some(flat) => {
+            lazy.inside
+                .top()
+                .write(TSCONFIG_FILE, flat, 0o644)
+                .with_context(|| format!("writing {TSCONFIG_FILE}"))?;
+            TsConfig::Manual(input.root.join(TSCONFIG_FILE))
+        }
+        None => TsConfig::Auto(false),
+    };
     let options = BundlerOptions {
+        tsconfig: Some(tsconfig),
         input: Some(
             entries
                 .iter()
@@ -707,7 +927,8 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
     write_out(&out, "index.html", out_html.as_bytes())?;
     let public = input.root.join("public");
     if public.is_dir() {
-        copy_dir(&lazy.inside, &public, &out, 0)?;
+        let mut left = MAX_PUBLIC_ENTRIES;
+        copy_dir(&lazy.inside, &public, &out, 0, &mut left)?;
     }
     let stats = lazy.stats.lock().unwrap().clone();
     Ok(SpaOutput {
@@ -816,19 +1037,28 @@ fn process_css(
     Ok(format!("{prefix}{code}"))
 }
 
-fn copy_dir(inside: &Inside, from: &Path, to: &Dir, depth: usize) -> Result<()> {
+const MAX_PUBLIC_ENTRIES: usize = 100_000;
+
+fn copy_dir(inside: &Inside, from: &Path, to: &Dir, depth: usize, left: &mut usize) -> Result<()> {
     if depth > 32 {
         bail!("{} is nested too deep (symlink loop?)", from.display());
     }
     let broken = |p: &Path| anyhow!("{} is a broken link or points outside the app directory", p.display());
     let dir = inside.existing_dir(from).map_err(|_| broken(from))?;
     for name in dir.entries()? {
+        if *left == 0 {
+            bail!(
+                "{} holds too many entries to copy (links that point back into it?)",
+                from.display()
+            );
+        }
+        *left -= 1;
         let p = from.join(&name);
         if p.is_dir() {
             let below = to
                 .create_dir_all(&name)
                 .with_context(|| format!("creating {} in the output directory", p.display()))?;
-            copy_dir(inside, &p, &below, depth + 1)?;
+            copy_dir(inside, &p, &below, depth + 1, left)?;
         } else {
             let mut file = inside.open_file(&p).map_err(|_| broken(&p))?;
             let mode = file.metadata()?.permissions().mode() & 0o777;
@@ -926,7 +1156,7 @@ mod tests {
         let out_path = root.join("dist");
         let out = Dir::create(&out_path).unwrap();
         out.create_dir_all("assets").unwrap();
-        assert!(copy_dir(&inside, &root.join("public"), &out, 0).is_err());
+        assert!(copy_dir(&inside, &root.join("public"), &out, 0, &mut 1000).is_err());
         assert!(!out_path.join("x.png").exists());
         let mut copied = HashMap::new();
         assert!(
@@ -955,7 +1185,7 @@ mod tests {
         );
         std::fs::remove_file(root.join("public/x.png")).unwrap();
         std::os::unix::fs::symlink(&root, root.join("public/loop")).unwrap();
-        assert!(copy_dir(&inside, &root.join("public"), &out, 0).is_err());
+        assert!(copy_dir(&inside, &root.join("public"), &out, 0, &mut 1000).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1052,6 +1282,151 @@ mod tests {
         .unwrap();
         build(&a).await.unwrap();
         assert!(output(&a.root.join("dist")).contains("one"));
+    }
+
+    const JSX_INDEX: &str =
+        r#"<html><head><script type="module" src="/src/main.jsx"></script></head><body></body></html>"#;
+    const JSX_MAIN: &str = "import { label } from '@/lib';\ndocument.body.append(<b>{label}</b>);\n";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tsconfig_is_read_inside_the_app_and_nothing_it_names_outside_is_opened() {
+        use std::os::unix::fs::symlink;
+        let a = app(&[
+            ("index.html", JSX_INDEX),
+            ("src/main.jsx", JSX_MAIN),
+            ("src/lib.js", "export const label = 'ALIASED-LABEL';\n"),
+            (
+                "config/base.json",
+                r#"{ // comments are fine
+                  "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "inner-jsx", "paths": { "@/*": ["../src/*"] }, },
+                }"#,
+            ),
+            ("tsconfig.json", r#"{ "extends": "./config/base" }"#),
+        ]);
+        std::fs::write(
+            a.outside.join("outside.json"),
+            r#"{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"hunter2-jsx","paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        build(&a).await.unwrap();
+        let built = output(&a.root.join("dist"));
+        assert!(
+            built.contains("inner-jsx/jsx-runtime") && built.contains("ALIASED-LABEL"),
+            "{built}"
+        );
+
+        let solution =
+            r#"{ "files": [], "references": [{ "path": "./tsconfig.node.json" }, { "path": "tsconfig.app.json" }] }"#;
+        std::fs::write(a.root.join("tsconfig.json"), solution).unwrap();
+        std::fs::write(
+            a.root.join("tsconfig.node.json"),
+            r#"{"compilerOptions":{"module":"esnext"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.root.join("tsconfig.app.json"),
+            r#"{"compilerOptions":{"jsxImportSource":"app-jsx","baseUrl":".","paths":{"@/*":["src/*"]}},"include":["src"]}"#,
+        )
+        .unwrap();
+        build(&a).await.unwrap();
+        let built = output(&a.root.join("dist"));
+        assert!(
+            built.contains("app-jsx/jsx-runtime") && built.contains("ALIASED-LABEL"),
+            "{built}"
+        );
+
+        let outside = a.outside.join("outside.json");
+        let escapes = [
+            format!(r#"{{"extends":"{}","compilerOptions":{{"paths":{{"@/*":["./src/*"]}}}}}}"#, outside.display()),
+            r#"{"extends":"../outside/outside.json","compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#.to_string(),
+            r#"{"extends":["./linked.json"],"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#.to_string(),
+            r#"{"files":[],"references":[{"path":"../outside/outside.json"}],"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#
+                .to_string(),
+        ];
+        symlink(&outside, a.root.join("linked.json")).unwrap();
+        for tsconfig in &escapes {
+            std::fs::write(a.root.join("tsconfig.json"), tsconfig).unwrap();
+            build(&a).await.unwrap();
+            let built = output(&a.root.join("dist"));
+            assert!(!built.contains("hunter2-jsx"), "{tsconfig}: {built}");
+            assert!(built.contains("ALIASED-LABEL"), "{tsconfig}");
+        }
+        std::fs::remove_file(a.root.join("tsconfig.json")).unwrap();
+        symlink(&outside, a.root.join("tsconfig.json")).unwrap();
+        std::fs::remove_dir_all(a.root.join("dist")).unwrap();
+        let _ = build(&a).await;
+        let built = output(&a.root.join("dist"));
+        assert!(
+            !built.contains("hunter2-jsx") && !built.contains("ALIASED-LABEL"),
+            "{built}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_file_and_a_file_outside_the_app_are_refused_alike() {
+        let a = app(&[("index.html", INDEX), ("src/a.js", "export default 'one';\n")]);
+        std::fs::create_dir_all(a.root.join("public")).unwrap();
+        let outside = a.outside.display().to_string();
+        let mut answers = Vec::new();
+        for file in ["secret.txt", "missing.txt"] {
+            for specifier in [
+                format!("/../outside/{file}"),
+                format!("{outside}/{file}"),
+                format!("../../outside/{file}"),
+                format!("./../../outside/{file}"),
+            ] {
+                let main = format!("import leak from '{specifier}';\ndocument.title = leak;\n");
+                std::fs::write(a.root.join("src/main.js"), main).unwrap();
+                let err = format!("{:#}", build(&a).await.err().expect("the build must fail"));
+                assert!(
+                    err.contains("it is missing or resolves outside the app directory"),
+                    "{specifier}: {err}"
+                );
+                assert!(!output(&a.root.join("dist")).contains("TOP-SECRET-TOKEN"));
+                answers.push(err.replace(file, "FILE"));
+            }
+        }
+        let (exists, missing) = answers.split_at(answers.len() / 2);
+        assert_eq!(exists, missing);
+        std::fs::write(a.root.join("public/logo.txt"), "logo").unwrap();
+        std::fs::write(
+            a.root.join("src/main.js"),
+            "import logo from '/logo.txt';\nimport one from '/src/a.js';\ndocument.title = logo + one;\n",
+        )
+        .unwrap();
+        build(&a).await.unwrap();
+        assert!(output(&a.root.join("dist")).contains("/logo.txt"));
+    }
+
+    #[test]
+    fn a_public_directory_that_links_back_into_itself_stops_being_copied() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        for level in 0..24 {
+            let dir = root.join(format!("public/level-{level}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["a", "b"] {
+                symlink(format!("../level-{}", level + 1), dir.join(name)).unwrap();
+            }
+        }
+        std::fs::create_dir_all(root.join("public/level-24")).unwrap();
+        std::fs::write(root.join("public/level-24/file"), "x").unwrap();
+        let inside = Inside::new(&root).unwrap();
+        let out = Dir::create(&tmp.path().join("dist")).unwrap();
+        let mut left = 5000;
+        let err = copy_dir(&inside, &root.join("public"), &out, 0, &mut left).unwrap_err();
+        assert!(format!("{err:#}").contains("too many entries to copy"), "{err:#}");
+        assert_eq!(left, 0);
+        let flat = tmp.path().join("flat/public");
+        std::fs::create_dir_all(flat.join("img")).unwrap();
+        std::fs::write(flat.join("img/logo.svg"), "x").unwrap();
+        symlink("img", flat.join("images")).unwrap();
+        let inside = Inside::new(flat.parent().unwrap()).unwrap();
+        let mut left = 4;
+        copy_dir(&inside, &flat, &out, 0, &mut left).unwrap();
+        assert_eq!(left, 0);
+        assert!(tmp.path().join("dist/images/logo.svg").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

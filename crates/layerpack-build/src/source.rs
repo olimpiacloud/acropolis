@@ -252,6 +252,24 @@ pub fn dir_layer(
     b.finish()
 }
 
+pub fn drop_links_leaving(root: &Path) -> Result<usize> {
+    let real = std::fs::canonicalize(root)?;
+    let (mut stack, mut dropped) = (vec![real.clone()], 0);
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_symlink() && !std::fs::canonicalize(entry.path()).is_ok_and(|to| to.starts_with(&real)) {
+                std::fs::remove_file(entry.path())?;
+                dropped += 1;
+            }
+        }
+    }
+    Ok(dropped)
+}
+
 pub fn copy_tree(src: &Path, dst: &Path, ignore: &Ignore) -> Result<u64> {
     let entries = walk(src, ignore)?;
     std::fs::create_dir_all(dst)?;
@@ -546,6 +564,29 @@ mod hardlink_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_that_leave_a_copy_are_dropped_and_the_rest_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("copy"), tmp.path().join("outside"));
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("src/real.ts"), "x").unwrap();
+        let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, root.join(at)).unwrap();
+        link(outside.join("tsconfig.json").to_str().unwrap(), "tsconfig.json");
+        link("../../../outside/tsconfig.json", "src/sub/package.json");
+        link(outside.to_str().unwrap(), "src/host");
+        link("missing", "src/dangling");
+        link("../real.ts", "src/sub/inner.ts");
+        link("sub", "src/alias");
+        assert_eq!(drop_links_leaving(&root).unwrap(), 4);
+        for gone in ["tsconfig.json", "src/sub/package.json", "src/host", "src/dangling"] {
+            assert!(std::fs::symlink_metadata(root.join(gone)).is_err(), "{gone}");
+        }
+        assert_eq!(std::fs::read(root.join("src/alias/inner.ts")).unwrap(), b"x");
+        assert!(outside.join("tsconfig.json").exists());
+    }
 
     #[test]
     fn a_file_swapped_after_the_walk_is_not_read() {

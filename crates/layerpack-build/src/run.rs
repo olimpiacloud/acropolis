@@ -1526,7 +1526,8 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     &app,
                     &r2,
                     &Ignore::load(&app, &["**/node_modules".to_string(), "dist".to_string()]),
-                )
+                )?;
+                source::drop_links_leaving(&r2)
             })
             .await??;
             let out_dir = root.join(&out);
