@@ -1903,8 +1903,9 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
     yenv.insert("YARN_ENABLE_INLINE_BUILDS".to_string(), "1".to_string());
     let linker = yarn_linker(&app.root);
     if linker == "pnpm" {
-        // Its index is hardlinked into node_modules, and the app cache is another mount inside a step.
-        yenv.insert("YARN_GLOBAL_FOLDER".to_string(), "{work}/yarn".to_string());
+        // Its index is hardlinked into node_modules, and every directory a step writes is its own mount: only a
+        // folder of the source copy is on the same one.
+        yenv.insert("YARN_GLOBAL_FOLDER".to_string(), format!("{{src}}/{YARN_PNPM_INDEX}"));
     }
     let install_deps: Vec<&str> = if yarn_path.is_some() {
         vec!["node", "source"]
@@ -2011,7 +2012,11 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
                     dest: "app".into(),
                     from: LayerFrom::WorkDir {
                         path: ".".into(),
-                        exclude: vec![],
+                        exclude: if linker == "pnpm" {
+                            vec![YARN_PNPM_INDEX.into()]
+                        } else {
+                            vec![]
+                        },
                     },
                 },
                 &[&last],
@@ -2201,6 +2206,8 @@ fn native_bundle_eligible(app: &NodeApp, env: &Env, build_cmd: &str, lockfile: &
     }
     if saw_vite { Some(checks) } else { None }
 }
+
+const YARN_PNPM_INDEX: &str = ".yarn/layerpack-global";
 
 fn typecheck_command(part: &str) -> bool {
     let mut words = part.split(' ').filter(|w| !w.is_empty());

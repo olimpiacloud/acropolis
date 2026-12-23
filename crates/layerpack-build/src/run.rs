@@ -598,10 +598,6 @@ fn step_dirs(plan: &Plan, cache: &Option<AppCache>, work: &Path, src: &Path) -> 
             .iter()
             .any(|s| matches!(&s.action, Action::Toolchain { tool, .. } if tool == name))
     };
-    let yarn = plan
-        .steps
-        .iter()
-        .any(|s| matches!(&s.action, Action::Run { env, .. } if env.values().any(|v| v.starts_with("{work}/yarn"))));
     let mut out = vec![
         cache_or_work(cache, work, "home"),
         work.join("home"),
@@ -619,9 +615,6 @@ fn step_dirs(plan: &Plan, cache: &Option<AppCache>, work: &Path, src: &Path) -> 
     if tool("node") && cache.is_some() {
         out.push(cache_or_work(cache, work, "node-compile"));
     }
-    if yarn {
-        out.push(work.join("yarn"));
-    }
     out.sort();
     out.dedup();
     for dir in out.iter().map(PathBuf::as_path).chain([src]) {
@@ -631,7 +624,7 @@ fn step_dirs(plan: &Plan, cache: &Option<AppCache>, work: &Path, src: &Path) -> 
 }
 
 fn work_tree(work: &Path, target: &str) -> Result<PathBuf> {
-    const TAKEN: &[&str] = &["src", "home", "tmp", "out", "step-tmp", "bundle", "gopath", "yarn"];
+    const TAKEN: &[&str] = &["src", "home", "tmp", "out", "step-tmp", "bundle", "gopath"];
     let plain = !target.is_empty()
         && target
             .chars()
