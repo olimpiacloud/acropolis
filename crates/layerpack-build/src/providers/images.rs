@@ -281,10 +281,26 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
         Some(_) if sdk.split('.').count() > 1 => sdk.split('.').take(2).collect::<Vec<_>>().join("."),
         _ => runtime_version,
     };
-    let web = text.contains("Microsoft.NET.Sdk.Web") || text.contains("Microsoft.AspNetCore.App");
+    // These bring ASP.NET with them.
+    let web = ["Microsoft.NET.Sdk.Web", "AspNetCore", "Giraffe", "Saturn", "Falco"]
+        .iter()
+        .any(|w| text.contains(w));
     let runtime = if web { "aspnet" } else { "runtime" };
     let project = proj.rsplit_once('.').map_or(proj.as_str(), |(name, _)| name);
     let assembly = assembly_name(&text, project).unwrap_or_else(|| project.to_string());
+    let mut image_env = vec![
+        ("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into()),
+        ("DOTNET_ROLL_FORWARD".into(), "Major".into()),
+    ];
+    // Images before .NET 8 set it to port 80, which would win over PORT.
+    if runtime_version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .is_some_and(|m: u32| m < 8)
+    {
+        image_env.push(("ASPNETCORE_URLS".into(), String::new()));
+    }
     let mut e = BTreeMap::new();
     e.insert("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into());
     e.insert("DOTNET_NOLOGO".into(), "1".into());
@@ -305,10 +321,7 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
             "cd out && ASPNETCORE_URLS=\"${{ASPNETCORE_URLS:-http://0.0.0.0:${{PORT:-3000}}}}\" exec dotnet {}",
             super::sh_quote(&format!("{assembly}.dll"))
         ),
-        image_env: vec![
-            ("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into()),
-            ("DOTNET_ROLL_FORWARD".into(), "Major".into()),
-        ],
+        image_env,
         facts: vec![("sdk".into(), sdk), ("framework".into(), tfm)],
     })
 }
@@ -320,6 +333,7 @@ fn gradle_java(dir: &Path) -> Option<String> {
         .collect::<String>();
     for pat in [
         "JavaLanguageVersion.of(",
+        "jvmToolchain(",
         "JavaVersion.VERSION_",
         "sourceCompatibility = '",
         "sourceCompatibility = \"",

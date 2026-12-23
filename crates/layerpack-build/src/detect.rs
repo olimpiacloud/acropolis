@@ -692,7 +692,7 @@ pub fn detect_go(dir: &Path, env: &Env) -> Result<GoApp> {
         ".".to_string()
     } else if let Some(cmd) = first_main_dir(&dir.join("cmd")) {
         format!("./cmd/{cmd}")
-    } else if let Some(m) = workspace_main(dir) {
+    } else if let Some(m) = workspace_main(dir).or_else(|| only_main_dir(dir)) {
         format!("./{m}")
     } else {
         ".".to_string()
@@ -817,6 +817,18 @@ fn go_constraint(expr: &str) -> bool {
     any(&mut spaced.split_whitespace().peekable())
 }
 
+/// The program of a module that has it in a folder of its own, when there is no doubt which one.
+fn only_main_dir(dir: &Path) -> Option<String> {
+    let mut found = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir() && has_main_package(&e.path()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with(['.', '_']) && !["vendor", "testdata", "examples", "tools"].contains(&n.as_str()));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn first_main_dir(dir: &Path) -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .ok()?
@@ -839,6 +851,23 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_program_in_its_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("go.mod", "module demo\n\ngo 1.26\n");
+        write("server/main.go", "package main\n\nfunc main() {}\n");
+        write("lib/lib.go", "package lib\n");
+        let package = || detect_go(tmp.path(), &Env::default()).unwrap().package;
+        assert_eq!(package(), "./server");
+        write("other/main.go", "package main\n\nfunc main() {}\n");
+        assert_eq!(package(), ".");
+    }
 
     #[test]
     fn version_files_cannot_point_outside_the_app() {

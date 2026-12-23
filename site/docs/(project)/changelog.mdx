@@ -28,7 +28,7 @@ The tests that other builders publish now run on every change, at their current 
 
 - **Java:** projects with the Maven wrapper build again. With several jars, the one with the dependencies inside is started. Gradle projects without a wrapper, Maven projects with several modules and executable `.war` files work.
 - **Python:** a package without a prebuilt version is compiled instead of failing. Flask and FastAPI start from `app.py` and other names, not only `main.py`. Django runs `collectstatic` when it has a `STATIC_ROOT`. An outdated `pdm.lock` is a warning.
-- **Go:** libraries, tests and helper scripts at the root are no longer taken for the program. `LAYERPACK_GO_WORKSPACE_MODULE` picks a module of a `go.work`.
+- **Go:** libraries, tests and helper scripts at the root are no longer taken for the program, and a program in a folder of its own is found. `LAYERPACK_GO_WORKSPACE_MODULE` picks a module of a `go.work`.
 - **PHP:** Symfony is supported. Apps with `public/index.php` are served from `public`. Errors are not shown to visitors.
 - **Ruby:** apps on Rack 3 start with puma, unicorn or thin when `rackup` is not there. `~> 3.4.0` uses the latest 3.4. ExecJS works with recent Node versions.
 - **.NET:** what a project sets only for `Release` applies to the restore too. The app listens on `PORT`, reads its `appsettings.json` and honors `AssemblyName` and `LAYERPACK_DOTNET_VERSION`.

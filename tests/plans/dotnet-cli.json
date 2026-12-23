@@ -19,6 +19,10 @@
    [
     "DOTNET_ROLL_FORWARD",
     "Major"
+   ],
+   [
+    "ASPNETCORE_URLS",
+    ""
    ]
   ],
   "layers": [
