@@ -1335,7 +1335,7 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
             );
             let mut push_deps = vec!["base", "copy-base", "layer-deps", "layer-app"];
             let mut layers = vec!["layer-deps".to_string(), "layer-app".to_string()];
-            if uses_bun(&start) {
+            if start_uses_bun(app, &start) {
                 add_bun_layer(&mut b, app, env);
                 push_deps.push("layer-bun");
                 layers.insert(0, "layer-bun".into());
@@ -1751,7 +1751,7 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                         layers.push(PRISMA.into());
                         push_deps.push(PRISMA);
                     }
-                    if uses_bun(&start) {
+                    if start_uses_bun(app, &start) {
                         add_bun_layer(&mut b, app, env);
                         push_deps.push("layer-bun");
                         layers.insert(0, "layer-bun".into());
@@ -2491,6 +2491,21 @@ fn spa_fallback(app: &NodeApp, env: &Env) -> bool {
     true
 }
 
+/// `uses_bun` for the start command, looking inside the shell script it runs, such as `sh docker-entrypoint.sh`.
+fn start_uses_bun(app: &NodeApp, start: &str) -> bool {
+    let in_script = |word: &str| {
+        let path = word.trim_matches(['"', '\'']).trim_start_matches("./");
+        path.ends_with(".sh")
+            && crate::detect::read_app_file(&app.dir, path).is_some_and(|text| {
+                text.lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.starts_with('#'))
+                    .any(uses_bun)
+            })
+    };
+    uses_bun(start) || start.split_whitespace().any(in_script)
+}
+
 fn uses_bun(cmd: &str) -> bool {
     cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
         .any(|w| w == "bun" || w == "bunx")
@@ -2893,6 +2908,19 @@ mod tests {
                 .any(|w| scripts.contains(w))
         );
         assert!(own_install_scripts(&app, false).unwrap().contains("patch-package"));
+    }
+
+    #[test]
+    fn bun_inside_the_start_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("a.sh"), "set -e\nexec bun server.js\n").unwrap();
+        std::fs::write(tmp.path().join("b.sh"), "# not bun\nexec node server.js\n").unwrap();
+        let app = crate::detect::detect_node(tmp.path(), &Env::default()).unwrap();
+        assert!(start_uses_bun(&app, "./a.sh"));
+        assert!(start_uses_bun(&app, "sh a.sh"));
+        assert!(!start_uses_bun(&app, "sh b.sh"));
+        assert!(!start_uses_bun(&app, "sh ../a.sh"));
     }
 
     #[test]

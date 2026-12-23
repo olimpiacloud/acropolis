@@ -20,6 +20,7 @@ The tests that other builders publish now run on every change, at their current 
 - **The app's own install scripts run**, as `npm install` does: `postinstall`, `install` and `prepare` of the root, the workspace members and the local packages. An app with `"postinstall": "prisma generate"` needed a build command before. `LAYERPACK_INSTALL_SCRIPTS=none` skips them.
 - Prisma's generated client reaches the image with pnpm and in workspaces.
 - `patch-package` patches reach the image, not only the build.
+- Bun is in the image when only the start script needs it, as in `sh docker-entrypoint.sh`.
 - `file:` and `link:` packages are installed without a lockfile too, and the native ones are compiled.
 
 ### Other languages
