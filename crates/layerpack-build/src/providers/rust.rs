@@ -61,7 +61,7 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
         }
     };
     let rust = VersionSpec {
-        spec: normalize_channel(&rust.spec),
+        spec: rust.spec.trim().to_string(),
         source: rust.source,
     };
     let (bin, package) = if let Some((b, _)) = env.config("CARGO_BIN") {
@@ -131,15 +131,6 @@ fn raise_in_image() -> String {
          echo \"the locked crates need rustc $need: using it instead of $have\" && \
          CARGO_HOME=/usr/local/cargo rustup toolchain install \"$need\" --profile minimal && export RUSTUP_TOOLCHAIN=\"$need\"; fi"
     )
-}
-
-fn normalize_channel(spec: &str) -> String {
-    let s = spec.trim();
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() == 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-        return format!("{s}.0");
-    }
-    s.to_string()
 }
 
 const SYSTEM_SYS_CRATES: &[&str] = &[
