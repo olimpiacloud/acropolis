@@ -80,32 +80,70 @@ pub fn export(home: &Path, key: &str, out: &Path) -> Result<u64> {
     Ok(std::fs::metadata(out)?.len())
 }
 
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn leaves_the_cache(target: &Path) -> bool {
+    target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn drop_escaping_links(dir: &Path) -> Result<()> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else if kind.is_symlink() && std::fs::read_link(e.path()).is_ok_and(|t| leaves_the_cache(&t)) {
+                std::fs::remove_file(e.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn import(home: &Path, key: &str, input: &Path) -> Result<u64> {
     let dir = key_dir(home, key)?;
     let _lock = lock(&dir)?;
-    let staging = dir.with_extension(format!("import-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
+    let stem = format!("{}.import-", dir.file_name().unwrap_or_default().to_string_lossy());
+    if let Some(parent) = dir.parent() {
+        for e in std::fs::read_dir(parent)?.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&stem) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let staging = Staging(dir.with_extension(format!("import-{}", std::process::id())));
     let reader = zstd::stream::read::Decoder::new(BufReader::with_capacity(
         1 << 20,
         File::open(input).with_context(|| format!("opening {}", input.display()))?,
     ))?;
-    let n = layerpack_oci::unpack::unpack_plain(reader, &staging)?;
-    for e in std::fs::read_dir(&staging)? {
+    let n = layerpack_oci::unpack::unpack_plain(reader, &staging.0)?;
+    drop_escaping_links(&staging.0)?;
+    for e in std::fs::read_dir(&staging.0)? {
         let e = e?;
         let target = dir.join(e.file_name());
-        if target.file_name().is_some_and(|n| n == ".lock") {
+        let kind = e.file_type()?;
+        if target.file_name().is_some_and(|n| n == ".lock") || !(kind.is_dir() || kind.is_file()) {
             continue;
         }
-        if std::fs::symlink_metadata(&target).is_ok() {
-            if target.is_dir() {
-                std::fs::remove_dir_all(&target)?;
-            } else {
-                std::fs::remove_file(&target)?;
-            }
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&target)?,
+            Ok(_) => std::fs::remove_file(&target)?,
+            Err(_) => {}
         }
         std::fs::rename(e.path(), &target)?;
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    drop(staging);
     crate::gc::touch(&dir.join(".lock"));
     Ok(n)
 }
@@ -142,5 +180,62 @@ mod tests {
         assert!(!app_dir(&b, " \t ").exists());
         assert!(import(&b, " tenant/app ", &file).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_imported_cache_brings_no_links_out_of_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let dir = app_dir(&a, "app");
+        std::fs::create_dir_all(dir.join("home/deep")).unwrap();
+        std::fs::write(dir.join("home/file"), b"x").unwrap();
+        std::fs::write(dir.join("nm.key"), b"k").unwrap();
+        let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, dir.join(at)).unwrap();
+        link("/", "root-cache");
+        link("home", "m2");
+        link("/etc/passwd", "home/absolute");
+        link("../../../outside", "home/deep/parent");
+        link("deep/../../../outside", "home/inner-parent");
+        link("file", "home/kept");
+        link("deep/missing", "home/dangling");
+        let file = tmp.path().join("cache.tar.zst");
+        export(&a, "app", &file).unwrap();
+        let got = app_dir(&b, "app");
+        std::fs::create_dir_all(got.join("root-cache")).unwrap();
+        std::fs::write(got.join("root-cache/earlier"), b"x").unwrap();
+        import(&b, "app", &file).unwrap();
+        assert!(got.join("root-cache/earlier").exists());
+        for gone in ["m2", "home/absolute", "home/deep/parent", "home/inner-parent"] {
+            assert!(std::fs::symlink_metadata(got.join(gone)).is_err(), "{gone}");
+        }
+        assert_eq!(
+            std::fs::read_link(got.join("home/kept")).unwrap(),
+            PathBuf::from("file")
+        );
+        assert!(std::fs::symlink_metadata(got.join("home/dangling")).is_ok());
+        assert_eq!(std::fs::read(got.join("nm.key")).unwrap(), b"k");
+    }
+
+    #[test]
+    fn a_failed_import_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("cache/apps");
+        std::fs::create_dir_all(apps.join("app.import-1/old")).unwrap();
+        let broken = tmp.path().join("broken.tar.zst");
+        let mut enc = zstd::stream::write::Encoder::new(File::create(&broken).unwrap(), 3).unwrap();
+        let mut tar = layerpack_oci::tar::TarWriter::new(Vec::new());
+        tar.dir("home", 0o755).unwrap();
+        tar.file_bytes("home/file", 0o644, &[7u8; 4096]).unwrap();
+        let bytes = tar.finish().unwrap();
+        enc.write_all(&bytes[..1024]).unwrap();
+        enc.finish().unwrap();
+        assert!(import(tmp.path(), "app", &broken).is_err());
+        let left: Vec<_> = std::fs::read_dir(&apps)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["app"]);
+        assert!(!apps.join("app/home").exists());
     }
 }
