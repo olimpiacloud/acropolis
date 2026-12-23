@@ -8,12 +8,15 @@ const exe = fs.readdirSync(process.env.HOME + "/.cache/ms-playwright").filter((d
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 
 // Only the regular files that are in the folder from the start: nothing in a request becomes a path.
-function serve(root) {
+function serve(folder) {
+  const root = fs.realpathSync(folder);
   const files = new Map(
     fs
       .readdirSync(root, { recursive: true, withFileTypes: true })
       .filter((e) => e.isFile())
       .map((e) => path.join(e.parentPath, e.name))
+      // readdir goes into linked folders.
+      .filter((file) => fs.realpathSync(file) === file)
       .map((file) => ["/" + path.relative(root, file).split(path.sep).join("/"), file]),
   );
   return new Promise((resolve) => {
