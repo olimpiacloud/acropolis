@@ -2295,7 +2295,7 @@ async fn run_lifecycle(
         .ok_or_else(|| anyhow!("install scripts need the node toolchain"))?;
     let npm_dir = node.root.join("lib/node_modules/npm");
     let home = ctx.work.join("home");
-    let tree = Dir::open(root)?;
+    let tree = layerpack_store::nofollow::Root::open(root)?;
     for job in jobs {
         let pkg_dir = root.join(&job.path);
         let version = tree
@@ -2363,18 +2363,23 @@ async fn run_lifecycle(
             env.insert("NODE_ENV".to_string(), "production".to_string());
             layerpack_events::log(&step.id, format!("{} {stage}: {command}", job.name));
             let _pass = ctx.gates.enter(root, Party::Steps).await;
-            if !tree.is_dir(&job.path).unwrap_or(false) {
+            let Some(cwd) = tree
+                .resolve(&job.path)
+                .ok()
+                .filter(|real| tree.dir().is_dir(real).unwrap_or(false))
+                .map(|real| tree.path().join(real))
+            else {
                 bail!(
                     "{stage} script of {}: {} is not a directory of the install tree any more",
                     job.name,
                     job.path
                 );
-            }
+            };
             ctx.exec
                 .run(Cmd {
                     step: step.id.clone(),
                     argv: vec!["/bin/sh".into(), "-c".into(), command.clone()],
-                    cwd: pkg_dir.clone(),
+                    cwd,
                     env,
                     network: true,
                     writable: ctx.step_writable(Some(root)),
@@ -3812,11 +3817,11 @@ mod tests {
         ];
         for target in &targets {
             std::fs::create_dir_all(target).unwrap();
-            let target = target.clone();
+            let link_to = target.clone();
             let (exec, seen) = Recorder::new(move |cmd| {
                 if cmd.env["npm_lifecycle_event"] == "preinstall" {
                     std::fs::rename(&cmd.cwd, cmd.cwd.with_extension("real")).unwrap();
-                    std::os::unix::fs::symlink(&target, &cmd.cwd).unwrap();
+                    std::os::unix::fs::symlink(&link_to, &cmd.cwd).unwrap();
                 }
             });
             let ctx = test_ctx(&app, &home, exec);
@@ -3853,9 +3858,22 @@ mod tests {
             let parent = pkg.parent().unwrap();
             std::fs::rename(parent, parent.with_extension("real")).unwrap();
             std::os::unix::fs::symlink(parent.with_extension("real"), parent).unwrap();
-            let through = run_lifecycle(&ctx, &step, &ctx.src, &[job(&["install"])]).await;
-            assert!(through.is_err(), "a link above the package was followed");
-            assert_eq!(seen.lock().unwrap().len(), 1);
+            run_lifecycle(&ctx, &step, &ctx.src, &[job(&["install"])])
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.lock().unwrap().last().unwrap().cwd,
+                parent.with_extension("real").join("b")
+            );
+            std::fs::remove_file(parent).unwrap();
+            std::os::unix::fs::symlink(target.parent().unwrap(), parent).unwrap();
+            let name = target.file_name().unwrap().to_str().unwrap();
+            let through = layerpack_npm::scripts::ScriptJob {
+                path: format!("vendor/xnode_modules/{name}"),
+                ..job(&["install"])
+            };
+            assert!(run_lifecycle(&ctx, &step, &ctx.src, &[through]).await.is_err());
+            assert_eq!(seen.lock().unwrap().len(), 2);
             std::fs::remove_file(parent).unwrap();
             std::fs::remove_dir_all(parent.with_extension("real")).unwrap();
         }
