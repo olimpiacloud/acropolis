@@ -23,12 +23,41 @@ Layerpack is at 0.x: only the latest published version receives security fixes. 
 
 ## Threat model
 
-Layerpack is designed to build third-party repos inside a PaaS (see [Production](https://layerpack.olimpia.dev/production) and decisions D18, D19 and D22 in [`docs/decisions.md`](docs/decisions.md)):
+Layerpack is designed to build third-party repos inside a PaaS (see [Production](https://layerpack.olimpia.dev/production) and decisions D18, D19, D22 and D28 in [`docs/decisions.md`](docs/decisions.md)):
 
 - **Untrusted:** all content of the app repo (code, lockfiles, `railpack.json`/`layerpack.json`, patches, build scripts) and the app variables (`-e`).
 - **Trusted:** whoever operates the builder and the environment of the `layerpack` process (operator `LAYERPACK_*` variables, registry credentials).
-- **Semi-trusted:** registries, CDNs and mirrors; everything downloaded is verified by digest or checksum.
+- **Semi-trusted:** registries, CDNs and mirrors. Everything downloaded is verified by digest or checksum. The exception is the digest a tag stands for: whichever of the registry or its mirror answers decides it.
 
 Within that model we are especially interested in: writes or reads outside the app tree or the app cache while processing lockfiles, layers or config paths; escapes from the build step sandbox to the store, the toolchains or the host; bypassing checksum verification; one app using or poisoning another app's cache; an app's config changing operator settings.
 
-Out of scope: what a build script can do *inside* its own step (it is the customer's code and runs as such), and isolating builds from different customers that share a container. Layerpack is not a VM boundary: run one build per throwaway container.
+### What a build step sees and writes
+
+A build step is the app's code. As root, and unless `--hermetic off` is passed, Layerpack runs it in its own mount and PID namespaces (and its own network namespace when the step needs no network), under a supervisor that dies with Layerpack, with a reduced capability set and a seccomp filter. Steps of Node, Go, Rust and other relocatable toolchains run on the builder's own filesystem ("host steps"):
+
+- **Read-only:** the whole filesystem of the builder. A step can read what is not hidden: `/etc`, `/usr`, `/root`, `/home` and anything else the builder container holds. Don't keep secrets there, or list them in `LAYERPACK_MASK_PATHS`.
+- **Hidden:**
+  - the builder's `/tmp` and `/var/tmp`: a step gets a `/tmp` and a `/var/tmp` that belong to its build;
+  - `/run` and `/var/run`, where the sockets of Docker and other daemons live. The file `/etc/resolv.conf` points to stays readable. `LAYERPACK_ALLOW_HOST_RUN=1` in the environment of `layerpack` shows them again;
+  - `$DOCKER_CONFIG`, `$HOME/.docker` and `/root/.docker`;
+  - every path in `LAYERPACK_MASK_PATHS` (absolute paths separated by `:`, read from the environment of `layerpack` only);
+  - the Layerpack home (`LAYERPACK_HOME`) and `LAYERPACK_ROOTFS`, except what the step is given below.
+- **Given back, read-only:** the toolchains, the work directory of its own build, the app directory, and the Go module cache and vendored crates of its app.
+- **Writable:** only the directories of the step: the copy of the source when the step runs in it, the `HOME` of the app's cache, the caches of its toolchain (Go build cache, Cargo home and target, Node compile cache), the `tmp`, `out`, `home` and `gopath` directories of its build, and its `/tmp`. Never the root of the app's cache, the root of the work directory, the store or the toolchains.
+- A step whose working directory resolves into a hidden place does not start.
+
+Steps of Python, Ruby, PHP, Java, .NET, Elixir and apt run inside the root filesystem of an official image, entered with `pivot_root`: they see that image, the copy of the app and their own caches, and nothing else of the builder besides its DNS configuration and a read-only `/sys`.
+
+What the sandbox does not do:
+
+- A step with network shares the network of the builder: it reaches loopback services, abstract unix sockets and everything the builder can route to. Names that resolve to private addresses are not filtered. The network policy of the builder is the control.
+- CPU, memory and disk are not limited per step.
+- Hardened steps need `mount_setattr` (Linux 5.12). Without it the build fails instead of running with a weaker view.
+
+### A home shared by several apps
+
+With one `LAYERPACK_HOME` for several apps, a step of one app cannot read or write the cache of another app, the store, the layer cache, the unpacked image layers, the image cache or the work directory of another build. The toolchains are shared read-only.
+
+That is all a shared home promises. Builds still share the kernel, the builder's filesystem outside the home, its network and its resources, and they all run as root: one kernel bug or one readable secret reaches every app. Apps that use the same `LAYERPACK_CACHE_KEY` share everything in that cache, and a cache tarball given to `layerpack cache import` is trusted as the app's own. Layerpack is not a VM boundary: **run one build per throwaway container.**
+
+Out of scope: what a build script can do *inside* its own step (it is the customer's code and runs as such), and isolating builds from different customers that share a container.

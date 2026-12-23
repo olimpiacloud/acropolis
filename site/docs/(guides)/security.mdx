@@ -31,9 +31,12 @@ Layerpack refuses `http://` and private addresses for its own downloads. It does
 
 Each step runs with its own processes and mounts. It has:
 
-- the system in read-only mode, except its working folder, its app's cache and the temporary folders;
+- the system in read-only mode. A step writes only its own folders: the copy of the app it builds, the caches of its tools, and a `/tmp` and a `/var/tmp` that belong to the build, not to the machine;
+- from Layerpack's own folder, only the tools, its working folder and its app's cache. It does not see the downloads, the caches of other apps or other builds;
 - the permissions of an ordinary container, and a system call filter based on Docker's;
 - no network, unless it is needed to install or to build.
+
+`/run` is hidden from steps, because the sockets of services such as Docker are there. `LAYERPACK_ALLOW_HOST_RUN=1` shows it again, and `LAYERPACK_MASK_PATHS` hides more folders or files of the machine: see [Settings of the machine](/configuration#settings-of-the-machine).
 
 A step that does have network can reach anything the container reaches. `--hermetic off` removes this isolation: use it only with your own code.
 
