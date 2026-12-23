@@ -40,6 +40,8 @@ docker run --cap-add SYS_ADMIN \
 
 `/var/lib/layerpack/work` tiene que ser un volumen: overlayfs no funciona sobre el disco del propio contenedor. En Kubernetes, usa un `emptyDir`.
 
+El volumen con nombre del ejemplo lo comparten todos los contenedores que arrancas así. Eso es seguro en un disco local: cada build crea ahí una carpeta propia y mantiene un bloqueo sobre ella, y Layerpack solo limpia una carpeta cuyo build ya terminó. Un paso del build nunca ve la carpeta de otro build.
+
 ## Construir solo cuando hace falta
 
 `info.json` tiene `watchPaths`: las carpetas del repositorio que pueden cambiar la imagen. En un monorepo, un push que no toca ninguna no necesita un build.
