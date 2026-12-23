@@ -211,11 +211,12 @@ fn plain(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                _ => out.push(".."),
+            },
             std::path::Component::CurDir => {}
             other => out.push(other),
         }
@@ -259,11 +260,12 @@ type CompilerOptions = serde_json::Map<String, serde_json::Value>;
 struct TsOptions {
     options: CompilerOptions,
     paths_dir: PathBuf,
+    config_dir: PathBuf,
 }
 
-fn below(dir: &Path, value: &str) -> Option<String> {
+fn below(dir: &Path, config_dir: &Path, value: &str) -> Option<String> {
     let (dir, value) = match value.strip_prefix(CONFIG_DIR) {
-        Some(rest) => (Path::new(""), rest.trim_start_matches('/')),
+        Some(rest) => (config_dir, rest.trim_start_matches('/')),
         None => (dir, value),
     };
     if value.to_ascii_lowercase().contains("${configdir}") {
@@ -274,6 +276,20 @@ fn below(dir: &Path, value: &str) -> Option<String> {
         return None;
     }
     Some(format!("./{}", at.display()))
+}
+
+fn below_or_later(dir: &Path, value: &str) -> Option<String> {
+    match value.starts_with(CONFIG_DIR) {
+        true => Some(value.to_string()),
+        false => below(dir, dir, value),
+    }
+}
+
+fn relative_specifier(path: &str) -> String {
+    match path.starts_with("./") || path.starts_with("../") || path.starts_with('/') || path == "." || path == ".." {
+        true => path.to_string(),
+        false => format!("./{path}"),
+    }
 }
 
 enum Visit {
@@ -336,6 +352,7 @@ impl TsConfigs<'_> {
         let mut merged = TsOptions {
             options: CompilerOptions::new(),
             paths_dir: dir.clone(),
+            config_dir: dir.clone(),
         };
         let extends: Vec<&str> = match config.get("extends") {
             Some(serde_json::Value::String(one)) => vec![one.as_str()],
@@ -357,7 +374,7 @@ impl TsConfigs<'_> {
                 continue;
             }
             let value = match (key.as_str(), value) {
-                ("baseUrl", serde_json::Value::String(url)) => match below(&dir, url) {
+                ("baseUrl", serde_json::Value::String(url)) => match below_or_later(&dir, url) {
                     Some(url) => url.into(),
                     None => {
                         merged.options.remove(key);
@@ -366,7 +383,7 @@ impl TsConfigs<'_> {
                 },
                 ("rootDirs", serde_json::Value::Array(dirs)) => dirs
                     .iter()
-                    .filter_map(|d| below(&dir, d.as_str()?))
+                    .filter_map(|d| below_or_later(&dir, d.as_str()?))
                     .collect::<Vec<_>>()
                     .into(),
                 ("baseUrl" | "rootDirs", _) => {
@@ -413,18 +430,27 @@ fn app_tsconfig(inside: &Inside) -> Option<String> {
             .into_iter()
             .flatten()
             .filter_map(|r| r.get("path")?.as_str())
-            .map(|path| match path.starts_with(['.', '/']) {
-                true => path.to_string(),
-                false => format!("./{path}"),
-            })
-            .filter_map(|path| configs.named(Path::new(""), &path))
+            .filter_map(|path| configs.named(Path::new(""), &relative_specifier(path)))
             .collect();
         let at = referenced.iter().position(|r| governs_the_app(&r.options)).unwrap_or(0);
         if let Some(project) = referenced.into_iter().nth(at) {
             chosen = project;
         }
     }
-    let TsOptions { mut options, paths_dir } = chosen;
+    let TsOptions {
+        mut options,
+        paths_dir,
+        config_dir,
+    } = chosen;
+    let settled = |value: &serde_json::Value| below(Path::new(""), &config_dir, value.as_str()?);
+    if let Some(url) = options.remove("baseUrl")
+        && let Some(url) = settled(&url)
+    {
+        options.insert("baseUrl".into(), url.into());
+    }
+    if let Some(serde_json::Value::Array(dirs)) = options.get_mut("rootDirs") {
+        *dirs = dirs.iter().filter_map(settled).map(Into::into).collect();
+    }
     let base_url = options.get("baseUrl").and_then(|u| u.as_str()).map(PathBuf::from);
     if let Some(serde_json::Value::Object(paths)) = options.get_mut("paths") {
         for targets in paths.values_mut() {
@@ -434,7 +460,7 @@ fn app_tsconfig(inside: &Inside) -> Option<String> {
                 .flatten()
                 .filter_map(|t| t.as_str())
                 .filter_map(|t| {
-                    let at = below(base_url.as_deref().unwrap_or(&paths_dir), t)?;
+                    let at = below(base_url.as_deref().unwrap_or(&paths_dir), &config_dir, t)?;
                     Some(match base_url {
                         Some(_) => format!("{CONFIG_DIR}/{}", at.trim_start_matches("./")),
                         None => at,
@@ -1583,24 +1609,37 @@ mod tests {
         assert!(output(&a.root.join("dist")).contains("one"));
         std::fs::remove_file(a.root.join("tsconfig.json")).unwrap();
 
+        let real_outside = std::fs::canonicalize(&a.outside).unwrap();
+        let modules = std::fs::canonicalize(&a.root).unwrap().join("node_modules");
+        let to_root = modules.components().count() - 1;
+        let climbing = |surplus: usize| {
+            let up = "../".repeat(1 + surplus);
+            format!("{up}{}", real_outside.strip_prefix("/").unwrap().display())
+        };
+        let even = to_root + to_root % 2;
+        let link = |name: &str, target: String| layerpack_npm::install::Link {
+            path: format!("node_modules/{name}"),
+            target,
+        };
         let linked = || InstallPlan {
             links: vec![
-                layerpack_npm::install::Link {
-                    path: "node_modules/evil".into(),
-                    target: "../../outside".into(),
-                },
-                layerpack_npm::install::Link {
-                    path: "node_modules/worse".into(),
-                    target: outside.clone(),
-                },
-                layerpack_npm::install::Link {
-                    path: "node_modules/local".into(),
-                    target: "../src".into(),
-                },
+                link("evil", "../../outside".into()),
+                link("worse", outside.clone()),
+                link("two-up", "../../../outside".into()),
+                link("four-up", "../../../../../outside".into()),
+                link("even", climbing(even)),
+                link("more", climbing(even + 2)),
+                link("odd", climbing(even + 1)),
+                link("local", "../src".into()),
             ],
             ..Default::default()
         };
-        for package in ["evil", "worse"] {
+        std::fs::create_dir_all(&modules).unwrap();
+        for surplus in [even, even + 1, even + 2] {
+            let through = modules.join(climbing(surplus)).join("secret.txt");
+            assert_eq!(std::fs::read_to_string(through).unwrap(), "TOP-SECRET-TOKEN");
+        }
+        for package in ["evil", "worse", "two-up", "four-up", "even", "more", "odd"] {
             let exists = answer(&a, linked(), &import(&format!("{package}/secret.txt"))).await;
             let missing = answer(&a, linked(), &import(&format!("{package}/missing.txt"))).await;
             assert_eq!(exists, missing, "{package}");
@@ -1644,10 +1683,126 @@ mod tests {
     fn tsconfig_app(files: &[(String, String)]) -> (tempfile::TempDir, Inside) {
         let tmp = tempfile::tempdir().unwrap();
         for (name, text) in files {
-            std::fs::write(tmp.path().join(name), text).unwrap();
+            let path = tmp.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         let inside = Inside::new(tmp.path()).unwrap();
         (tmp, inside)
+    }
+
+    fn flattened(files: &[(&str, &str)]) -> serde_json::Value {
+        let files: Vec<(String, String)> = files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+        let (_tmp, inside) = tsconfig_app(&files);
+        let flat: serde_json::Value = serde_json::from_str(&app_tsconfig(&inside).unwrap()).unwrap();
+        flat["compilerOptions"].clone()
+    }
+
+    #[test]
+    fn parent_segments_that_leave_the_app_never_fold_back_into_it() {
+        for (path, normalised) in [
+            ("node_modules/../../outside", "../outside"),
+            ("node_modules/../../../outside", "../../outside"),
+            ("node_modules/../../../../../outside", "../../../../outside"),
+            ("../../x.json", "../../x.json"),
+            ("a/./b/../../c", "c"),
+            ("/a/../../x", "/../x"),
+        ] {
+            assert_eq!(plain(Path::new(path)), Path::new(normalised), "{path}");
+        }
+        let base = ("base.json", r#"{"compilerOptions":{"jsxImportSource":"folded-back"}}"#);
+        let options = flattened(&[
+            base,
+            (
+                "tsconfig.json",
+                r#"{"extends":["../../base.json","./x/../../../base.json","../../../../base.json"],
+                "compilerOptions":{"jsx":"react-jsx","baseUrl":"../../src",
+                "rootDirs":["../../gen","a/../../../gen","../../../../gen","./kept"],
+                "paths":{"@two/*":["../../src/*"],"@four/*":["x/../../../../../src/*"],"@in/*":["./src/*"]}}}"#,
+            ),
+        ]);
+        assert_eq!(
+            options,
+            serde_json::json!({
+                "jsx": "react-jsx",
+                "rootDirs": ["./kept"],
+                "paths": {"@two/*": [], "@four/*": [], "@in/*": ["./src/*"]},
+            })
+        );
+        let options = flattened(&[
+            base,
+            (
+                "tsconfig.json",
+                r#"{"extends":"./up.json","compilerOptions":{"baseUrl":".",
+                "paths":{"@two/*":["../../src/*"],"@four/*":["../../../../src/*"],"@in/*":["src/*"]}}}"#,
+            ),
+            (
+                "up.json",
+                r#"{"extends":"../../base.json","compilerOptions":{"jsx":"react-jsx"}}"#,
+            ),
+        ]);
+        assert_eq!(
+            options,
+            serde_json::json!({
+                "jsx": "react-jsx",
+                "baseUrl": "./",
+                "paths": {"@two/*": [], "@four/*": [], "@in/*": ["${configDir}/src/*"]},
+            })
+        );
+    }
+
+    #[test]
+    fn config_dir_is_the_directory_of_the_referenced_project_and_a_dot_folder_is_read() {
+        let options = flattened(&[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./packages/web/tsconfig.json"}]}"#,
+            ),
+            (
+                "packages/web/tsconfig.json",
+                r#"{"extends":"../base.json","compilerOptions":{"jsx":"react-jsx",
+                "rootDirs":["${configDir}/gen","${configDir}/../../../outside","${configDir}/../../../../outside"],
+                "paths":{"@/*":["${configDir}/src/*"],"@up/*":["${configDir}/../shared/*"],
+                "@out/*":["${configDir}/../../../outside/*","${configDir}/../../../../outside/*"]}}}"#,
+            ),
+            (
+                "packages/base.json",
+                r#"{"compilerOptions":{"baseUrl":"${configDir}/app"}}"#,
+            ),
+        ]);
+        assert_eq!(
+            options,
+            serde_json::json!({
+                "baseUrl": "./packages/web/app",
+                "jsx": "react-jsx",
+                "rootDirs": ["./packages/web/gen"],
+                "paths": {
+                    "@/*": ["${configDir}/packages/web/src/*"],
+                    "@up/*": ["${configDir}/packages/shared/*"],
+                    "@out/*": [],
+                },
+            })
+        );
+        let options = flattened(&[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":".config/tsconfig.json"}]}"#,
+            ),
+            (
+                ".config/tsconfig.json",
+                r#"{"compilerOptions":{"jsxImportSource":"dot-config","baseUrl":"${configDir}/../../outside",
+                "paths":{"@/*":["${configDir}/../src/*"]}}}"#,
+            ),
+        ]);
+        assert_eq!(
+            options,
+            serde_json::json!({"jsxImportSource": "dot-config", "paths": {"@/*": ["./src/*"]}})
+        );
+        let options = flattened(&[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"${configDir}/src","rootDirs":["${configDir}/gen"]}}"#,
+        )]);
+        assert_eq!(options, serde_json::json!({"baseUrl": "./src", "rootDirs": ["./gen"]}));
     }
 
     #[test]
