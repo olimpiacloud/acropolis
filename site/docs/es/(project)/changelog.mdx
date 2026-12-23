@@ -9,6 +9,44 @@ sidebar:
 
 El original está en [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), en inglés. Hasta la 0.3.1 Layerpack se llamó Acropolis.
 
+## [0.5.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.1) - 2026-12-23
+
+Versión de seguridad. Una revisión de lo que Layerpack hace como root con código que no escribió encontró formas en que un build llegaba más allá de sus propias carpetas. Actualiza antes de construir código de otros. Los detalles están en la decisión D28 y en `SECURITY.md`.
+
+### Pasos del build
+
+- **Un paso escribe solo en sus carpetas:** la copia de la app, su home, las cachés de sus herramientas y su carpeta temporal. Antes podía escribir toda la carpeta de trabajo del build y toda la caché de la app, y Layerpack seguía después los enlaces que un paso dejaba ahí.
+- **Cada paso tiene su propio `/tmp`.** Antes compartía el de la máquina y podía leer lo que otros programas guardaban ahí.
+- **`/run` y el home de Layerpack quedan ocultos para los pasos.** Un paso ya no puede usar el socket de Docker ni leer el almacén y las cachés de otras apps. `LAYERPACK_MASK_PATHS` oculta más carpetas y `LAYERPACK_ALLOW_HOST_RUN=1` vuelve a mostrar `/run`.
+- **Un paso termina con su build.** Un proceso que salía de su sesión, o que sobrevivía a un tiempo límite, seguía corriendo después de que `layerpack build` volvía.
+- Un paso no puede usar `io_uring`, escribir en la terminal que lanzó el build ni abrir sockets de máquinas virtuales.
+- Un paso nunca arranca en una carpeta que tiene oculta.
+
+### Lo que Layerpack hace por su cuenta
+
+- Los archivos de las carpetas que los pasos pueden escribir se crean y se leen sin seguir enlaces: módulos de Go, crates, `node_modules`, parches, la salida del bundler y los archivos de cada capa.
+- El bundler lee cada módulo por su cuenta, desde dentro de la app. Un import con `?` en la ruta podía meter en la imagen cualquier archivo de la máquina.
+- La versión de `uv` y el canal de Rust se revisan antes de formar parte de una URL. Una versión armada a propósito instalaba otro paquete como `uv`.
+- Una imagen que la app nombra en `deploy.inputs` se descarga sin las contraseñas de registro de la máquina, y solo de hosts públicos.
+- Una caché importada no trae enlaces que salgan de ella, ni nada que una exportación deje fuera.
+- Los builds que corren a la vez nunca comparten carpeta de trabajo, tampoco cuando varios contenedores comparten el volumen `work`.
+- `uv`, Python y Go, cuando Layerpack los ejecuta por su cuenta, reciben un entorno limpio y una carpeta neutra.
+- La clase de un error sale de su tipo, no del texto que la app puede imprimir. Una app podía hacer pasar sus fallos por problemas de red y construirse dos veces.
+
+### Límites
+
+- Las descargas se detienen en 32 GiB, los paquetes de npm en 1 GiB, un archivo comprimido en 2.000.000 de entradas y un archivo de la app que Layerpack lee en 32 MiB.
+- Un paquete verificado solo con SHA-1 se descarga en cada build en vez de guardarse.
+
+### Cambios que puedes notar
+
+- Un paso que habla con el socket de Docker falla. Pon `LAYERPACK_ALLOW_HOST_RUN=1` en la máquina si lo necesitas.
+- Go imprime `go: writing stat cache: read-only file system` cuando la app es un checkout de git. El build funciona.
+- Junto al bundler nativo solo corre `tsc` o `vue-tsc` con opciones. Cualquier otro comando antes de `vite build` corre en el paso de build.
+- El bundler nativo no lee un `tsconfig.json` de una subcarpeta ni un `extends` que nombra un paquete.
+- Con `nodeLinker: pnpm`, yarn guarda su carpeta dentro de la copia de la app.
+- Las versiones se construyen solo desde commits de `main`, y una versión publicada nunca se reemplaza.
+
 ## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
 
 Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su versión actual. Esta versión arregla lo que encontraron.

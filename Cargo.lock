@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-build"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-bundle"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-cargo"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-events"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "serde",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-exec"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-fetch"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-gomod"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-npm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-oci"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1478,14 +1478,14 @@ dependencies = [
 
 [[package]]
 name = "layerpack-semver"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "semver",
 ]
 
 [[package]]
 name = "layerpack-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "hex",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "layerpack-toolchain"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "flate2",
