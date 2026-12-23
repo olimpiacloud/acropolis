@@ -71,7 +71,7 @@ Why it is built this way, with each measurement and what was discarded, is in [`
 
 ## Security
 
-What Layerpack downloads is checked against a checksum, a lockfile hash or a digest. Build steps run isolated, without access to credentials. It is not a virtual machine: to build code from different owners, use a separate container or machine for each build. [Security](https://layerpack.olimpia.dev/security) explains the limits, and [`SECURITY.md`](SECURITY.md) how to report a problem in private.
+What Layerpack downloads is checked against a checksum, a lockfile hash or a digest. When Layerpack runs as root, build steps run isolated, without access to registry credentials; without root they are not isolated. It is not a virtual machine: to build code from different owners, use a separate container or machine for each build. [Security](https://layerpack.olimpia.dev/security) explains the limits, and [`SECURITY.md`](SECURITY.md) how to report a problem in private.
 
 ## Contributing
 

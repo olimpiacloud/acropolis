@@ -10,7 +10,7 @@ Layerpack está hecho para construir código que no escribiste tú. Esta página
 ## En resumen
 
 - Todo lo que descarga se comprueba antes de usarlo.
-- Cuando Layerpack se ejecuta como root, un paso del build no puede leer tus credenciales ni escribir fuera de sus carpetas. Sin root, los pasos del build no quedan aislados.
+- Cuando Layerpack se ejecuta como root, un paso del build no puede leer tus credenciales de registry ni las variables con las que se inició Layerpack, y no puede escribir fuera de sus carpetas. Sí puede leer los demás archivos de la máquina, incluidos los de `/root` y `/home`. Sin root, los pasos del build no quedan aislados.
 - **No es una máquina virtual.** El código de dueños distintos necesita un contenedor o una máquina aparte en cada build.
 
 ## Descargas

@@ -35,12 +35,12 @@ Layerpack aísla cada paso con funciones del kernel que los contenedores bloquea
 docker run --cap-add SYS_ADMIN \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v layerpack-work:/var/lib/layerpack/work \
-  ghcr.io/olimpiacloud/layerpack-builder:0.5.0 ...
+  ghcr.io/olimpiacloud/layerpack-builder:0.5.1 ...
 ```
 
 `/var/lib/layerpack/work` tiene que ser un volumen: overlayfs no funciona sobre el disco del propio contenedor. En Kubernetes, usa un `emptyDir`.
 
-El volumen con nombre del ejemplo lo comparten todos los contenedores que arrancas así. Eso es seguro en un disco local: cada build crea ahí una carpeta propia y mantiene un bloqueo sobre ella, y Layerpack solo limpia una carpeta cuyo build ya terminó. Un paso del build nunca ve la carpeta de otro build.
+El volumen con nombre del ejemplo lo comparten todos los contenedores que arrancas así. Eso es seguro desde la versión 0.5.1, en un disco local y cuando todos los contenedores que usan el volumen ejecutan la 0.5.1 o una posterior: cada build crea ahí una carpeta propia y mantiene un bloqueo sobre ella, y Layerpack solo limpia una carpeta cuyo build ya terminó. La versión 0.5.0 no mira ese bloqueo, así que no compartas el volumen con ella. Un paso del build nunca ve la carpeta de otro build.
 
 ## Construir solo cuando hace falta
 

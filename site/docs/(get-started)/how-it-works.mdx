@@ -21,7 +21,7 @@ The order in which it looks for providers is Railpack's. An app with a `go.mod` 
 
 **Languages tied to an operating system run inside their official image.** Python, Ruby, PHP, Java, .NET and Elixir build on top of the files of `python`, `ruby` and so on, without starting a container.
 
-**Each step is isolated.** It sees its own processes, writes only in its folder and its cache, and has no network when it doesn't need it. [Security](/security#build-steps) has the details.
+**Each step is isolated when Layerpack runs as root.** It sees its own processes, writes only in its folder and its cache, and has no network when it doesn't need it. Without root, steps are not isolated. [Security](/security#build-steps) has the details.
 
 ## The image
 

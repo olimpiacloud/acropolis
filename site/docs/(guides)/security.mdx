@@ -10,7 +10,7 @@ Layerpack is made to build code that you didn't write. This page says how far th
 ## In short
 
 - Everything it downloads is checked before it is used.
-- When Layerpack runs as root, a build step can't read your credentials or write outside its folders. Without root, build steps are not isolated.
+- When Layerpack runs as root, a build step can't read your registry credentials or the variables Layerpack was started with, and it can't write outside its folders. It can still read the other files of the machine, those under `/root` and `/home` included. Without root, build steps are not isolated.
 - **It is not a virtual machine.** Code from different owners needs a separate container or machine per build.
 
 ## Downloads

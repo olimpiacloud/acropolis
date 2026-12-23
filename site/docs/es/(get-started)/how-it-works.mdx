@@ -21,7 +21,7 @@ Busca los providers en el mismo orden que Railpack. Una app con `go.mod` y `pack
 
 **Los lenguajes atados a un sistema operativo se ejecutan dentro de su imagen oficial.** Python, Ruby, PHP, Java, .NET y Elixir se construyen sobre los archivos de `python`, `ruby`, etcétera, sin iniciar un contenedor.
 
-**Cada paso está aislado.** Ve solo sus procesos, escribe solo en su carpeta y en su caché, y no tiene red cuando no la necesita. El detalle está en [Seguridad](/es/security#build-steps).
+**Cada paso está aislado cuando Layerpack se ejecuta como root.** Ve solo sus procesos, escribe solo en su carpeta y en su caché, y no tiene red cuando no la necesita. Sin root, los pasos no quedan aislados. El detalle está en [Seguridad](/es/security#build-steps).
 
 ## La imagen
 
