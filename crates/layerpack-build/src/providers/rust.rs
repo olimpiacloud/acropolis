@@ -24,8 +24,12 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
         Some("2024") => Some("1.85.1"),
         _ => None,
     }
-    // Without a lockfile cargo takes the newest crates, which need a recent compiler.
-    .filter(|_| dir.join("Cargo.lock").exists());
+    // Without a lockfile cargo takes the newest crates, which need a recent compiler. Cargo reads version 4 of the
+    // lockfile since 1.78, whatever the edition.
+    .filter(|v| {
+        std::fs::read_to_string(dir.join("Cargo.lock"))
+            .is_ok_and(|lock| !lock.contains("\nversion = 4\n") || !matches!(*v, "1.30.0" | "1.55.0"))
+    });
     let rust = if let Some(v) = crate::detect::tool_version(dir, "rust") {
         v
     } else if let Some(c) = layerpack_cargo::toolchain_file(dir) {

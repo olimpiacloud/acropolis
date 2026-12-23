@@ -22,7 +22,9 @@ for path in files:
                 r = json.loads(line)
                 last[f"{r['example']}#{r['case']}"] = r
 by = {s: sorted(k for k, r in last.items() if r["status"] == s) for s in ("pass", "fail", "skip")}
-new = [k for k in by["fail"] if k not in known]
+# The registry did not answer, even on the retry: says nothing about the builder.
+infra = [k for k in by["fail"] if k not in known and "error class: infra" in last[k]["detail"]]
+new = [k for k in by["fail"] if k not in known and k not in infra]
 fixed = [k for k in by["pass"] if k in known]
 
 
@@ -38,6 +40,8 @@ if new:
     print("| new failure | detail |\n| --- | --- |")
     for k in new:
         print(f"| {k} | `{cell(last[k]['detail'])}` |")
+if infra:
+    print("\nA package registry did not answer: " + ", ".join(infra))
 if fixed:
     print("\nKnown failures that pass now: " + ", ".join(fixed))
 if any(k in known for k in by["fail"]):

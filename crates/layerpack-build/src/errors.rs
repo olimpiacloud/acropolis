@@ -99,7 +99,10 @@ pub fn classify(err: &anyhow::Error) -> ErrorClass {
         // A package registry that throttles the build is not the app's fault, and trying again later works.
         let throttled = cf.tail.iter().any(|l| {
             let l = l.to_ascii_lowercase();
-            l.contains("429 too many requests") || l.contains("http status: 429") || l.contains("status code 429")
+            l.contains("429 too many requests")
+                || l.contains("status: 429")
+                || l.contains("status code 429")
+                || l.contains("status code: 429")
         });
         return if cf.killed() || throttled {
             ErrorClass::Infra
@@ -175,6 +178,12 @@ mod tests {
             ErrorClass::User
         );
         assert_eq!(classify(&failed(137, "")), ErrorClass::Infra);
+        for line in [
+            "status code: 429, reason phrase: Too Many Requests (429)",
+            "maven-clean-plugin-2.5.pom, status: 429",
+        ] {
+            assert_eq!(classify(&failed(1, line)), ErrorClass::Infra);
+        }
         // A duplicate layer path is a Layerpack bug (exit 70), even when the path reads like a config error.
         let dup = anyhow::Error::new(std::io::Error::other(layerpack_oci::tar::DuplicatePath(
             "app/not found in/x".into(),
