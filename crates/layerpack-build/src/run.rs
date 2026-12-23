@@ -50,6 +50,7 @@ pub struct BuildResult {
 pub struct NpmState {
     pub plan: InstallPlan,
     pub tarballs: Tarballs,
+    pub unlocked: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1307,6 +1308,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     .await??,
                 )
             };
+            let mut unlocked = None;
             let plan = match locked {
                 Some(Some(plan)) => plan,
                 out_of_sync => {
@@ -1333,6 +1335,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         }
                         ws.push((dir, local));
                     }
+                    if out_of_sync.is_some() {
+                        unlocked = Some(manifests_hash(&pj, &ws));
+                    }
                     layerpack_npm::resolve::plan_without_lockfile(&ctx.fetcher, &pj, &ws, &opts).await?
                 }
             };
@@ -1353,7 +1358,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 &step.id,
                 format!("{} packages ({} tarballs)", plan.packages.len(), tarballs.len()),
             );
-            Ok(Out::Npm(Arc::new(NpmState { plan, tarballs })))
+            Ok(Out::Npm(Arc::new(NpmState {
+                plan,
+                tarballs,
+                unlocked,
+            })))
         }
         Action::CopySource { exclude } => {
             let app = ctx.opts.app_dir.clone();
@@ -1414,7 +1423,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             versions.sort();
             // The release salts the key: a newer install plan (more links, other paths) must not reuse the tree an
             // older Layerpack materialized from the same lockfile.
-            let key = format!("{} {} {}", env!("CARGO_PKG_VERSION"), step.hash, versions.join(" "));
+            let key = nm_reuse_key(&step.hash, &versions, state.unlocked.as_deref());
             if let Some(cache) = reuse {
                 if restore_node_modules(&cache.root, &key) {
                     cache.root.write("nm.key", &key, 0o644)?;
@@ -2800,11 +2809,38 @@ async fn write_oci_layout(
 
 const NFT_CACHE_HOOK: &str = include_str!("nft-cache.js");
 
+fn manifests_hash(root: &serde_json::Value, workspaces: &[(String, serde_json::Value)]) -> String {
+    let mut text = root.to_string();
+    for (dir, manifest) in workspaces {
+        text.push('\0');
+        text.push_str(dir);
+        text.push('\0');
+        text.push_str(&manifest.to_string());
+    }
+    layerpack_store::sha256_bytes(text.as_bytes()).hex()
+}
+
+fn nm_reuse_key(step_hash: &str, versions: &[String], unlocked: Option<&str>) -> String {
+    let key = format!("{} {step_hash} {}", env!("CARGO_PKG_VERSION"), versions.join(" "));
+    match unlocked {
+        Some(manifests) => format!("{key} manifests:{manifests}"),
+        None => key,
+    }
+}
+
+fn shared_layer(from: &LayerFrom, deps: &[Out]) -> bool {
+    let unlocked = deps
+        .iter()
+        .any(|o| matches!(o, Out::Npm(state) if state.unlocked.is_some()));
+    match from {
+        LayerFrom::NodeModules { .. } => !unlocked,
+        LayerFrom::Tool { .. } | LayerFrom::ToolTree { .. } | LayerFrom::Inline { .. } => true,
+        _ => false,
+    }
+}
+
 fn layer_cache_key(ctx: &Arc<Ctx>, step: &Step, from: &LayerFrom) -> Option<String> {
-    if !matches!(
-        from,
-        LayerFrom::Tool { .. } | LayerFrom::ToolTree { .. } | LayerFrom::NodeModules { .. } | LayerFrom::Inline { .. }
-    ) {
+    if !shared_layer(from, &ctx.dep_outputs(step)) {
         return None;
     }
     let mut versions: Vec<String> = ctx
@@ -3943,6 +3979,35 @@ mod tests {
         twice.extend_from_slice(&good);
         let err = check_kept_layer(&kept_layer(&store, &twice, MT_OCI_LAYER_ZSTD)).unwrap_err();
         assert!(format!("{err:#}").contains("twice"), "{err:#}");
+    }
+
+    #[test]
+    fn packages_resolved_from_the_manifests_are_not_keyed_by_the_lockfile() {
+        let state = |unlocked: Option<&str>| {
+            Out::Npm(Arc::new(NpmState {
+                plan: InstallPlan::default(),
+                tarballs: Tarballs::default(),
+                unlocked: unlocked.map(String::from),
+            }))
+        };
+        let modules = LayerFrom::NodeModules { dev: false };
+        assert!(shared_layer(&modules, &[state(None)]));
+        assert!(!shared_layer(&modules, &[state(Some("abc"))]));
+        assert!(shared_layer(&LayerFrom::Inline { files: BTreeMap::new() }, &[]));
+        let pj = |range: &str| serde_json::json!({ "dependencies": { "left-pad": range } });
+        assert_ne!(manifests_hash(&pj("^1.0.0"), &[]), manifests_hash(&pj("^1.3.0"), &[]));
+        assert_ne!(
+            manifests_hash(&pj("^1.0.0"), &[]),
+            manifests_hash(&pj("^1.0.0"), &[("web".into(), pj("^1.0.0"))])
+        );
+        let versions = ["node=22.1.0".to_string()];
+        let locked = nm_reuse_key("hash", &versions, None);
+        assert_ne!(locked, nm_reuse_key("hash", &versions, Some("abc")));
+        assert_ne!(
+            nm_reuse_key("hash", &versions, Some("abc")),
+            nm_reuse_key("hash", &versions, Some("abd"))
+        );
+        assert!(locked.contains("hash") && locked.contains("node=22.1.0"));
     }
 
     struct Sleeper;
