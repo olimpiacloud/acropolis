@@ -1616,6 +1616,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     env: full_env,
                     network: *network,
                     writable: ctx.step_writable(),
+                    tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await;
             if let Some(c) = &node_cache {
@@ -2251,6 +2252,7 @@ async fn run_lifecycle(
                     env,
                     network: true,
                     writable: ctx.step_writable(),
+                    tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await
                 .with_context(|| format!("{stage} script of {}", job.name))?;
