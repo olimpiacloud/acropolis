@@ -95,7 +95,8 @@ pub fn load(dir: &Path, env: &Env) -> Result<Option<Config>> {
         anyhow::bail!("config file {} resolves outside the app directory", path.display());
     }
     let text = crate::detect::app_text(dir, &path).with_context(|| format!("reading config {}", path.display()))?;
-    let value: Value = json5::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let value: Value =
+        crate::detect::from_json5(&text).with_context(|| format!("{} is not valid JSON", path.display()))?;
     let cfg: Config = serde_json::from_value(value)
         .with_context(|| format!("{} does not match the config schema", path.display()))?;
     Ok(Some(cfg))
@@ -251,5 +252,35 @@ mod tests {
         let err = load(&app, &Env::default()).unwrap_err();
         assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
         assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+    }
+
+    #[test]
+    fn a_deeply_nested_file_of_the_app_is_refused_and_not_parsed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let deep = format!(r#"{{"deploy":{}"#, "[".repeat(300_000));
+        std::fs::write(app.join("layerpack.json"), &deep).unwrap();
+        let err = load(app, &Env::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("levels deep"), "{err:#}");
+        assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+        std::fs::write(app.join("package.json"), &deep).unwrap();
+        assert!(crate::detect::read_package_json(app).is_err());
+        std::fs::write(app.join("tsconfig.json"), "[".repeat(300_000)).unwrap();
+        std::fs::write(
+            app.join("tsconfig.app.json"),
+            r#"{ "extends": "../base.json", /* read */ }"#,
+        )
+        .unwrap();
+        assert_eq!(crate::watch::tsconfig_refs(app), [("../base.json".to_string(), false)]);
+        std::fs::write(
+            app.join("layerpack.json"),
+            format!("{}{}", "[".repeat(64), "]".repeat(64)),
+        )
+        .unwrap();
+        let shallow = load(app, &Env::default()).unwrap_err();
+        assert!(
+            format!("{shallow:#}").contains("does not match the config schema"),
+            "{shallow:#}"
+        );
     }
 }

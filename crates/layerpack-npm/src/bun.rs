@@ -83,6 +83,9 @@ fn key_segments(key: &str) -> Vec<String> {
 
 impl BunLock {
     pub fn parse(text: &str) -> Result<Self> {
+        if !layerpack_store::nofollow::nesting_within(text, layerpack_store::nofollow::MAX_NESTING) {
+            anyhow::bail!("parsing bun.lock: it nests arrays and objects too deep");
+        }
         let root: Value = json5::from_str(text).context("parsing bun.lock")?;
         let mut workspaces = Vec::new();
         if let Some(ws) = root.get("workspaces").and_then(|w| w.as_object()) {

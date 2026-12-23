@@ -346,6 +346,14 @@ pub fn has_package_json(dir: &Path) -> bool {
     dir.join("package.json").exists() || dir.join("package.json5").exists() || dir.join("package.yaml").exists()
 }
 
+pub(crate) fn from_json5<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    use layerpack_store::nofollow::{MAX_NESTING, nesting_within};
+    if !nesting_within(text, MAX_NESTING) {
+        bail!("it nests arrays and objects more than {MAX_NESTING} levels deep");
+    }
+    Ok(json5::from_str(text)?)
+}
+
 pub fn read_package_json(dir: &Path) -> Result<Value> {
     let file = ["package.json", "package.json5"]
         .into_iter()
@@ -363,7 +371,7 @@ pub fn read_package_json(dir: &Path) -> Result<Value> {
     }
     match serde_json::from_str(&text) {
         Ok(v) => Ok(v),
-        Err(_) => json5::from_str(&text).with_context(|| format!("parsing {file}")),
+        Err(_) => from_json5(&text).with_context(|| format!("parsing {file}")),
     }
 }
 

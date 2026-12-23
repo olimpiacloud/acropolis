@@ -222,7 +222,7 @@ fn inside(root: &Path, from: &Path, path: &str) -> Option<String> {
 }
 
 /// `extends` and `references` of the dir's top-level tsconfig files: (target, is a package name).
-fn tsconfig_refs(dir: &Path) -> Vec<(String, bool)> {
+pub(crate) fn tsconfig_refs(dir: &Path) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return out;
@@ -239,7 +239,7 @@ fn tsconfig_refs(dir: &Path) -> Vec<(String, bool)> {
     files.sort();
     for f in files {
         let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let Some(v) = read_app_file(dir, name).and_then(|t| json5::from_str::<Value>(&t).ok()) else {
+        let Some(v) = read_app_file(dir, name).and_then(|t| crate::detect::from_json5::<Value>(&t).ok()) else {
             continue;
         };
         let mut targets: Vec<String> = match v.get("extends") {

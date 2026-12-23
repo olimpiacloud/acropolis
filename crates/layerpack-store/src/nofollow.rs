@@ -7,6 +7,58 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const MAX_FILE: u64 = 32 << 20;
+pub const MAX_NESTING: usize = 64;
+
+pub fn nesting_within(json: &str, max: usize) -> bool {
+    enum At {
+        Value,
+        Text(char),
+        LineComment,
+        BlockComment,
+    }
+    let mut at = At::Value;
+    let mut depth = 0usize;
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        match at {
+            At::Value => match c {
+                '"' | '\'' => at = At::Text(c),
+                '/' if chars.peek() == Some(&'/') => at = At::LineComment,
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    at = At::BlockComment;
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    if depth > max {
+                        return false;
+                    }
+                }
+                ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+            At::Text(quote) => match c {
+                '\\' => {
+                    chars.next();
+                }
+                c if c == quote => at = At::Value,
+                _ => {}
+            },
+            At::LineComment => {
+                if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    at = At::Value;
+                }
+            }
+            At::BlockComment => {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    at = At::Value;
+                }
+            }
+        }
+    }
+    true
+}
 
 const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 const CREATE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
@@ -638,6 +690,53 @@ impl<'a> DirCache<'a> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn nesting_is_counted_the_way_the_json5_reader_nests() {
+        assert!(nesting_within(r#"{"a":[{"b":[1,2,{"c":[]}]}]}"#, 6));
+        assert!(!nesting_within(r#"{"a":[{"b":[1,2,{"c":[]}]}]}"#, 5));
+        assert!(nesting_within(&"[1],".repeat(100_000), 1));
+        assert!(!nesting_within(&"[".repeat(300_000), MAX_NESTING));
+        assert!(!nesting_within(&"{a:".repeat(65), MAX_NESTING));
+        assert!(nesting_within(
+            &format!("{}{}", "[".repeat(64), "]".repeat(64)),
+            MAX_NESTING
+        ));
+        let quiet = [
+            r#"["[[[[", '{{{{', "a\"[[[", 'b\'{{{', "c\\"]"#,
+            "[ // [[[[ {{{{\n /* [[[[ \n {{{{ */ 1]",
+            "[/**/1, /*/ [[[[ */ 2, /***/ 3]",
+        ];
+        for text in quiet {
+            assert!(nesting_within(text, 1), "{text}");
+        }
+        let closers_that_do_not_count = [
+            r#"["]","#,
+            "['}',",
+            "[/*]*/",
+            "[//]\n",
+            "[//]\r",
+            "[//]\u{2028}",
+            "[//]\u{2029}",
+            r#"["\"]","#,
+            r#"["\\\"]","#,
+        ];
+        for step in closers_that_do_not_count {
+            assert!(!nesting_within(&step.repeat(65), MAX_NESTING), "{step:?}");
+        }
+        let openers_that_count = [
+            "//\n[",
+            "//\r[",
+            "//\u{2028}[",
+            "//\u{2029}[",
+            "/**/[",
+            r#""\\"["#,
+            "'\\\\'{a:",
+        ];
+        for step in openers_that_count {
+            assert!(!nesting_within(&step.repeat(65), MAX_NESTING), "{step:?}");
+        }
+    }
 
     fn both(test: impl Fn()) {
         assert!(has_openat2(), "this kernel has no openat2: only the fallback is tested");
