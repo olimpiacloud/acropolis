@@ -2887,17 +2887,50 @@ async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer>
         return None;
     }
     let mut layer = layer_from_json(&v, PathBuf::new())?;
-    let (store, digest) = (ctx.store.clone(), layer.digest.clone());
+    layer.comment = id.to_string();
+    let store = ctx.store.clone();
     let blob = dir.join(format!("system-{id}.blob"));
-    let stored = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+    let checked = tokio::task::spawn_blocking(move || -> Result<Layer> {
         let mut file = open_in_cache(&blob)?;
         // The store checks the digest while it takes the file.
-        Ok(store.put_reader("system layer", &mut file, Some(digest))?.path)
+        layer.path = store
+            .put_reader("system layer", &mut file, Some(layer.digest.clone()))?
+            .path;
+        check_kept_layer(&layer)?;
+        Ok(layer)
     })
     .await
     .ok()?;
-    layer.path = stored.ok()?;
-    Some(layer)
+    match checked {
+        Ok(layer) => Some(layer),
+        Err(e) => {
+            layerpack_events::log(id, format!("not reusing the layer of the previous build: {e:#}"));
+            None
+        }
+    }
+}
+
+fn check_kept_layer(layer: &Layer) -> Result<()> {
+    use layerpack_oci::layer::{MT_OCI_LAYER_GZIP, MT_OCI_LAYER_TAR, MT_OCI_LAYER_ZSTD};
+    let file = std::fs::File::open(&layer.path)?;
+    if file.metadata()?.len() != layer.size {
+        bail!("its size is not the recorded one");
+    }
+    let file = std::io::BufReader::with_capacity(1 << 20, file);
+    let plain: Box<dyn std::io::Read> = match layer.media_type.as_str() {
+        MT_OCI_LAYER_ZSTD => Box::new(zstd::stream::read::Decoder::new(file)?),
+        MT_OCI_LAYER_GZIP => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        MT_OCI_LAYER_TAR => Box::new(file),
+        other => bail!("unknown layer type {other:?}"),
+    };
+    let mut hashed = layerpack_store::HashingReader::new(plain, layerpack_store::Algo::Sha256);
+    layerpack_oci::layer::verify_unique_paths(MT_OCI_LAYER_TAR, &mut hashed)?;
+    std::io::copy(&mut hashed, &mut std::io::sink())?;
+    let (diff_id, size, _) = hashed.finish();
+    if diff_id != layer.diff_id || size != layer.uncompressed_size {
+        bail!("its content is not the recorded one");
+    }
+    Ok(())
 }
 
 fn save_system_layer(ctx: &Ctx, id: &str, key: &str, layer: &Layer) {
@@ -3862,6 +3895,54 @@ mod tests {
         let linked = tmp.path().join("linked");
         std::os::unix::fs::symlink(&secret, &linked).unwrap();
         assert!(open_work_file(std::slice::from_ref(&linked), &linked.join("app")).is_err());
+    }
+
+    fn kept_layer(store: &Store, tar: &[u8], media_type: &str) -> Layer {
+        let blob = match media_type {
+            layerpack_oci::layer::MT_OCI_LAYER_ZSTD => zstd::bulk::compress(tar, 3).unwrap(),
+            _ => tar.to_vec(),
+        };
+        let stored = store.put_bytes("layer", &blob, None).unwrap();
+        Layer {
+            digest: layerpack_store::sha256_bytes(&blob),
+            diff_id: layerpack_store::sha256_bytes(tar),
+            size: blob.len() as u64,
+            uncompressed_size: tar.len() as u64,
+            media_type: media_type.to_string(),
+            path: stored.path,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_kept_system_layer_is_checked_again_before_use() {
+        use layerpack_oci::layer::{MT_OCI_LAYER_TAR, MT_OCI_LAYER_ZSTD};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let mut tar = TarWriter::new(Vec::new());
+        tar.dir("usr", 0o755).unwrap();
+        tar.file_bytes("usr/tool", 0o755, b"elf").unwrap();
+        let good = tar.finish().unwrap();
+        for media_type in [MT_OCI_LAYER_ZSTD, MT_OCI_LAYER_TAR] {
+            let layer = kept_layer(&store, &good, media_type);
+            check_kept_layer(&layer).unwrap();
+            let mut other = layer.clone();
+            other.diff_id = layerpack_store::sha256_bytes(b"another layer");
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.uncompressed_size += 1;
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.size += 1;
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.media_type = "application/x-anything".into();
+            assert!(check_kept_layer(&other).is_err());
+        }
+        let mut twice = good[..good.len() - 1024].to_vec();
+        twice.extend_from_slice(&good);
+        let err = check_kept_layer(&kept_layer(&store, &twice, MT_OCI_LAYER_ZSTD)).unwrap_err();
+        assert!(format!("{err:#}").contains("twice"), "{err:#}");
     }
 
     struct Sleeper;
