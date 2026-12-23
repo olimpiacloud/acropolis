@@ -311,6 +311,27 @@ fn save_node_caches(cache: &Path, cwd: &Path) {
     }
 }
 
+/// V8's bytecode of the modules that builds load (bundlers, tsc). Node never deletes entries, and a build that runs
+/// its own output adds new ones every time.
+fn trim_compile_cache(dir: &Path) {
+    const MAX: u64 = 64 << 20;
+    let size = |dir: &Path| -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_dir(e.path()).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    };
+    if size(dir) > MAX {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn find_node_modules(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
@@ -1239,9 +1260,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let app = ctx.opts.app_dir.clone();
             let src = ctx.src.clone();
             let ex = with_config_excludes(ctx, exclude);
+            // Only cargo looks at them.
+            let rust = ctx.plan.facts.contains_key("rust");
+            let times = ctx.cache.as_ref().filter(|_| rust).map(|c| c.dir.join("src.times"));
             let n = tokio::task::spawn_blocking(move || {
                 let ig = Ignore::load(&app, &ex);
-                source::copy_tree(&app, &src, &ig)
+                let n = source::copy_tree(&app, &src, &ig)?;
+                if let Some(times) = times {
+                    source::keep_times(&src, &times)?;
+                }
+                Ok::<_, anyhow::Error>(n)
             })
             .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB", n as f64 / 1e6));
@@ -1548,6 +1576,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     node.bin_dir.join("node").to_string_lossy().into_owned(),
                 );
                 full_env.insert("INIT_CWD".into(), cwd_path.to_string_lossy().into_owned());
+                if ctx.cache.is_some() {
+                    let compiled = ctx.cache_path("node-compile");
+                    trim_compile_cache(&compiled);
+                    full_env.insert("NODE_COMPILE_CACHE".into(), compiled.to_string_lossy().into_owned());
+                }
             }
             for (k, v) in env {
                 full_env.insert(k.clone(), ctx.subst(v));
@@ -1679,6 +1712,8 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         ("nuget", "/root/.nuget"),
                         ("hex", "/root/.hex"),
                         ("mix", "/root/.mix"),
+                        ("image-cargo-home", "/root/.cargo"),
+                        ("image-cargo-target", "/root/.cargo-target"),
                         ("gem-cache", "/usr/local/bundle/cache"),
                     ] {
                         let host = c.dir.join(name);
@@ -1689,6 +1724,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                             readonly: false,
                         });
                     }
+                    trim_compile_cache(&c.dir.join("root-cache/node-compile"));
+                    full_env
+                        .entry("NODE_COMPILE_CACHE".into())
+                        .or_insert_with(|| "/root/.cache/node-compile".into());
                     if full_env.contains_key("UV_CACHE_DIR") {
                         full_env.insert("UV_CACHE_DIR".into(), "/root/.cache/uv".into());
                     }

@@ -238,8 +238,14 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) ->
         run.push(raise_in_image());
     }
     run.push(cmd.clone());
+    // Both live in the app's cache, outside the tree that becomes the image.
+    let bin = super::sh_quote(&format!("release/{}", app.bin));
+    run.push(format!(
+        "mkdir -p target/release && cp \"$CARGO_TARGET_DIR\"/{bin} target/{bin}"
+    ));
     let mut run_env = BTreeMap::new();
-    run_env.insert("CARGO_HOME".to_string(), "/app/.layerpack-cargo".to_string());
+    run_env.insert("CARGO_HOME".to_string(), "/root/.cargo".to_string());
+    run_env.insert("CARGO_TARGET_DIR".to_string(), "/root/.cargo-target".to_string());
     run_env.extend(crate::user_env(env));
     b.step(
         "build",

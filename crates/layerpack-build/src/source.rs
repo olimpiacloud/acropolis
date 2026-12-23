@@ -6,6 +6,7 @@ use layerpack_store::Store;
 use rayon::prelude::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub enum EntryKind {
@@ -288,6 +289,38 @@ pub fn copy_tree(src: &Path, dst: &Path, ignore: &Ignore) -> Result<u64> {
     Ok(bytes)
 }
 
+/// Gives each file that is the same as in the previous build the time it had then. Cargo compares times, so without
+/// this every crate of a workspace is compiled again. A file that changed keeps the time of its copy, now.
+pub fn keep_times(root: &Path, list: &Path) -> Result<()> {
+    let before: std::collections::HashMap<String, (String, u64)> = std::fs::read(list)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let entries = walk(root, &Ignore::new(&[]))?;
+    let after: std::collections::HashMap<String, (String, u64)> = entries
+        .par_iter()
+        .filter(|e| matches!(e.kind, EntryKind::File { .. }))
+        .map(|e| {
+            let path = root.join(&e.rel);
+            let hash = layerpack_store::sha256_bytes(&std::fs::read(&path)?).hex();
+            let nanos = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+            let time = match before.get(&e.rel) {
+                Some((h, time)) if *h == hash => {
+                    let file = std::fs::File::options().write(true).open(&path);
+                    match file.and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_nanos(*time))) {
+                        Ok(()) => *time,
+                        Err(_) => nanos(std::fs::metadata(&path)?.modified()?),
+                    }
+                }
+                _ => nanos(std::fs::metadata(&path)?.modified()?),
+            };
+            Ok((e.rel.clone(), (hash, time)))
+        })
+        .collect::<Result<_>>()?;
+    std::fs::write(list, serde_json::to_vec(&after)?)?;
+    Ok(())
+}
+
 pub fn stream_upper<W: std::io::Write>(
     upper: &Path,
     prefix: &str,
@@ -412,6 +445,32 @@ pub fn stream_upper<W: std::io::Write>(
 mod hardlink_tests {
     use super::*;
     use layerpack_oci::tar::{Kind, TarReader};
+
+    #[test]
+    fn times_change_only_with_the_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, list) = (tmp.path().join("app"), tmp.path().join("times"));
+        std::fs::create_dir(&app).unwrap();
+        for f in ["same.rs", "changed.rs"] {
+            std::fs::write(app.join(f), "fn a() {}").unwrap();
+        }
+        let build = |name: &str| {
+            let src = tmp.path().join(name);
+            copy_tree(&app, &src, &Ignore::new(&[])).unwrap();
+            keep_times(&src, &list).unwrap();
+            let time = |f: &str| std::fs::metadata(src.join(f)).unwrap().modified().unwrap();
+            (time("same.rs"), time("changed.rs"))
+        };
+        let first = build("1");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(app.join("changed.rs"), "fn b() {}").unwrap();
+        // Older than the last compilation, as in a checkout of a previous commit.
+        let old = std::fs::File::options().write(true).open(app.join("changed.rs"));
+        old.unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        let second = build("2");
+        assert_eq!(second.0, first.0);
+        assert!(second.1 > first.1);
+    }
 
     #[test]
     fn hardlinks_are_stored_once() {
