@@ -6,6 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+pub const MAX_FILE: u64 = 32 << 20;
+
 const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 const CREATE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
 
@@ -201,11 +203,44 @@ fn remove_entry(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
+fn spelled_plainly(path: &Path) -> PathBuf {
+    let mut plain: PathBuf = path.components().collect();
+    if plain.as_os_str().is_empty() {
+        plain.push(".");
+    }
+    plain
+}
+
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Dir> {
-        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid(path))?;
+        let plain = spelled_plainly(path);
+        let c = CString::new(plain.as_os_str().as_bytes()).map_err(|_| invalid(path))?;
         let cwd = unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) };
         openat(cwd, &c, DIR_FLAGS, 0).map(Dir)
+    }
+
+    pub fn open_canonical(path: &Path) -> io::Result<(PathBuf, Dir)> {
+        let real = std::fs::canonicalize(path)?;
+        let dir = Dir::open_resolved(&real)?;
+        dir.expect_at(&real)?;
+        Ok((real, dir))
+    }
+
+    fn open_resolved(real: &Path) -> io::Result<Dir> {
+        let below = real.strip_prefix("/").map_err(|_| invalid(real))?;
+        Dir::open(Path::new("/"))?.open_dir(below)
+    }
+
+    fn expect_at(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let (named, held) = (std::fs::metadata(path)?, File::from(self.0.try_clone()?).metadata()?);
+        if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{path:?} changed while it was being opened"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn create(path: &Path) -> io::Result<Dir> {
@@ -336,14 +371,33 @@ impl Dir {
     }
 
     pub fn read(&self, rel: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        let mut file = self.open_file(rel)?;
-        let mut out = Vec::with_capacity(file.metadata().map(|m| m.len() as usize).unwrap_or(0));
-        file.read_to_end(&mut out)?;
+        self.read_capped(rel, u64::MAX)
+    }
+
+    pub fn read_capped(&self, rel: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+        let file = self.open_file(&rel)?;
+        let size = file.metadata()?.len();
+        let too_large = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{:?} is larger than the {max} byte limit", rel.as_ref()),
+            )
+        };
+        if size > max {
+            return Err(too_large());
+        }
+        let mut out = Vec::new();
+        out.try_reserve(usize::try_from(size).map_err(|_| too_large())?)
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+        if out.len() as u64 > max {
+            return Err(too_large());
+        }
         Ok(out)
     }
 
     pub fn read_to_string(&self, rel: impl AsRef<Path>) -> io::Result<String> {
-        String::from_utf8(self.read(rel)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        String::from_utf8(self.read_capped(rel, MAX_FILE)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     pub fn kind(&self, rel: impl AsRef<Path>) -> io::Result<Option<Kind>> {
@@ -465,8 +519,7 @@ pub struct Root {
 
 impl Root {
     pub fn open(path: &Path) -> io::Result<Root> {
-        let path = std::fs::canonicalize(path)?;
-        let dir = Dir::open(&path)?;
+        let (path, dir) = Dir::open_canonical(path)?;
         Ok(Root { path, dir })
     }
 
@@ -499,6 +552,10 @@ impl Root {
 
     pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         self.dir.read(self.resolve(path)?)
+    }
+
+    pub fn read_capped(&self, path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+        self.dir.read_capped(self.resolve(path)?, max)
     }
 
     pub fn read_to_string(&self, path: impl AsRef<Path>) -> io::Result<String> {
@@ -590,6 +647,72 @@ mod tests {
         assert!(Dir::create(&dangling).is_err());
         assert!(!f.outside.join("new").exists());
         assert!(Dir::create(&f.root.join("made/deeper")).is_ok());
+    }
+
+    #[test]
+    fn a_trailing_slash_or_dot_does_not_make_the_root_follow_a_link() {
+        let f = fixture();
+        let link = f.root.join("link");
+        symlink(&f.outside, &link).unwrap();
+        for spelling in ["link/", "link//", "link/.", "link/./"] {
+            let path = std::path::PathBuf::from(format!("{}/{spelling}", f.root.display()));
+            assert!(Dir::open(&path).is_err(), "{spelling}");
+            assert!(Dir::create(&path).is_err(), "{spelling}");
+        }
+        for spelling in ["real/", "real/.", "real/sub//"] {
+            let path = std::path::PathBuf::from(format!("{}/{spelling}", f.root.display()));
+            assert!(Dir::open(&path).is_ok(), "{spelling}");
+            assert!(Dir::create(&path).is_ok(), "{spelling}");
+        }
+        assert!(Dir::open(Path::new("/")).is_ok() && Dir::open(Path::new(".")).is_ok());
+        assert_eq!(std::fs::read_dir(&f.outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_root_is_opened_where_its_canonical_path_says() {
+        both(|| {
+            let f = fixture();
+            symlink(&f.root, f.outside.join("to-root")).unwrap();
+            let real = std::fs::canonicalize(&f.root).unwrap();
+            let (path, dir) = Dir::open_canonical(&f.outside.join("to-root")).unwrap();
+            assert_eq!(path, real);
+            assert_eq!(dir.read("real/file").unwrap(), b"data");
+            assert_eq!(Root::open(&f.outside.join("to-root")).unwrap().path(), real);
+            let outside = std::fs::canonicalize(&f.outside).unwrap();
+            symlink(&outside, real.join("swapped")).unwrap();
+            std::fs::create_dir(outside.join("inner")).unwrap();
+            assert!(Dir::open(&real.join("swapped/inner")).is_ok());
+            assert!(Dir::open_resolved(&real.join("swapped/inner")).is_err());
+            assert!(Dir::open_resolved(&outside.join("inner")).is_ok());
+            assert!(dir.expect_at(&real).is_ok());
+            assert!(dir.expect_at(&outside).is_err());
+        });
+    }
+
+    #[test]
+    fn reads_stop_at_their_limit_and_never_reserve_what_a_file_claims() {
+        both(|| {
+            let f = fixture();
+            let root = Dir::open(&f.root).unwrap();
+            root.write("exact", [7u8; 64], 0o644).unwrap();
+            root.write("over", [7u8; 65], 0o644).unwrap();
+            assert_eq!(root.read_capped("exact", 64).unwrap().len(), 64);
+            assert!(root.read_capped("over", 64).is_err());
+            assert_eq!(root.read("over").unwrap().len(), 65);
+            let sparse = root.create_file("sparse", 0o644).unwrap();
+            sparse.set_len(1 << 50).unwrap();
+            let refused = root.read("sparse").unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
+            assert!(root.read_capped("sparse", MAX_FILE).is_err());
+            assert!(root.read_to_string("sparse").is_err());
+            let big = root.create_file("config", 0o644).unwrap();
+            big.set_len(MAX_FILE + 1).unwrap();
+            assert!(root.read_to_string("config").is_err());
+            big.set_len(MAX_FILE).unwrap();
+            assert_eq!(root.read_to_string("config").unwrap().len() as u64, MAX_FILE);
+            let app = Root::open(&f.root).unwrap();
+            assert!(app.read_capped("over", 64).is_err() && app.read_capped("exact", 64).is_ok());
+        });
     }
 
     #[test]
