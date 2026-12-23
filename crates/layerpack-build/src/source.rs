@@ -211,8 +211,7 @@ fn stream_tree(
                             tw.hardlink_mode(&dest, &to, if *exec { 0o755 } else { 0o644 })?
                         }
                         EntryKind::File { size, exec } => {
-                            let mut f = std::fs::File::open(root.join(&e.rel))
-                                .with_context(|| format!("opening {}", root.join(&e.rel).display()))?;
+                            let mut f = open_as_walked(&root.join(&e.rel), *size)?;
                             tw.file_reader(&dest, if *exec { 0o755 } else { 0o644 }, *size, &mut f)?;
                         }
                     }
@@ -225,6 +224,14 @@ fn stream_tree(
         }
     }
     Ok(())
+}
+
+fn open_as_walked(path: &Path, size: u64) -> Result<std::fs::File> {
+    let file = crate::dirs::open_regular(path, false).with_context(|| format!("opening {}", path.display()))?;
+    if file.metadata()?.len() != size {
+        anyhow::bail!("{} changed while its layer was being built", path.display());
+    }
+    Ok(file)
 }
 
 fn take(mut tw: TarWriter<Vec<u8>>) -> Vec<u8> {
@@ -533,5 +540,36 @@ mod hardlink_tests {
         assert!(format!("{err:#}").contains("symlink target of"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(dir.with_extension("copy"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_swapped_after_the_walk_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, secret) = (tmp.path().join("root"), tmp.path().join("secret"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a"), "12345").unwrap();
+        std::fs::write(&secret, "token").unwrap();
+        let entries = walk(&root, &Ignore::new(&[])).unwrap();
+        let mut out = Vec::new();
+        stream_tree_into(&root, &entries, "app", true, &mut out).unwrap();
+        assert!(out.windows(5).any(|w| w == b"12345"));
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("a")).unwrap();
+        let mut out = Vec::new();
+        assert!(stream_tree_into(&root, &entries, "app", true, &mut out).is_err());
+        assert!(!out.windows(5).any(|w| w == b"token"));
+        std::fs::remove_file(root.join("a")).unwrap();
+        let pipe = std::ffi::CString::new(root.join("a").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(stream_tree_into(&root, &entries, "app", true, &mut Vec::new()).is_err());
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::fs::write(root.join("a"), "1234567").unwrap();
+        let err = stream_tree_into(&root, &entries, "app", true, &mut Vec::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("changed while"), "{err:#}");
     }
 }

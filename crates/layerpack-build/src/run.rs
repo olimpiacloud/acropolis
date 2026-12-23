@@ -1954,6 +1954,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
 }
 
 fn contained(base: &Path, path: &Path) -> Result<()> {
+    if !std::fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+        bail!("{} is not a directory, outside of the build", base.display());
+    }
     let real = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
     let root = std::fs::canonicalize(base).with_context(|| format!("resolving {}", base.display()))?;
     if !real.starts_with(&root) {
@@ -1965,6 +1968,29 @@ fn contained(base: &Path, path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn open_work_file(bases: &[PathBuf], file: &Path) -> Result<std::fs::File> {
+    for base in bases {
+        let Ok(rel) = file.strip_prefix(base) else { continue };
+        if !std::fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        return Dir::open(base)
+            .and_then(|dir| dir.open_file(rel))
+            .with_context(|| format!("opening {}", file.display()));
+    }
+    bail!("{} is outside the build directories", file.display())
+}
+
+fn gate_tree(ctx: &Ctx, path: &Path) -> PathBuf {
+    match path.strip_prefix(&ctx.work) {
+        Ok(rel) if !path.starts_with(&ctx.src) => match rel.components().next() {
+            Some(first) => ctx.work.join(first),
+            None => ctx.work.clone(),
+        },
+        _ => ctx.src.clone(),
+    }
 }
 
 fn read_app_file(app_dir: &Path, rel: &str) -> Result<Vec<u8>> {
@@ -2985,6 +3011,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             } else {
                 (ctx.src.clone(), ctx.src.join(clean_relative(path)?))
             };
+            let _pass = ctx.gates.enter(&gate_tree(ctx, &root), Party::Layerpack).await;
             if !root.exists() {
                 bail!("build output {} does not exist", root.display());
             }
@@ -2999,7 +3026,10 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
         LayerFrom::Paths { items } => {
             let src = ctx.src.clone();
             let items = items.clone();
+            let _pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
             tokio::task::spawn_blocking(move || {
+                let tree = layerpack_store::nofollow::Root::open(&src)
+                    .with_context(|| format!("opening {}", src.display()))?;
                 let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
                 let mut head = TarWriter::new(Vec::new());
                 for d in source::ancestors(&dest) {
@@ -3007,11 +3037,14 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                 }
                 std::io::Write::write_all(&mut b, head.get_mut())?;
                 for (from, to) in &items {
-                    let root = src.join(clean_relative(from)?);
-                    if !root.exists() {
+                    let from = clean_relative(from)?;
+                    if !src.join(from).exists() {
                         continue;
                     }
-                    contained(&src, &root)?;
+                    let inside = tree
+                        .resolve(from)
+                        .with_context(|| format!("{from} must stay inside the build directory"))?;
+                    let root = src.join(&inside);
                     if root.is_file() {
                         let prefix = if dest.is_empty() {
                             to.clone()
@@ -3029,7 +3062,10 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                         {
                             tw.dir(&d, 0o755)?;
                         }
-                        let mut f = std::fs::File::open(&root)?;
+                        let mut f = tree
+                            .dir()
+                            .open_file(&inside)
+                            .with_context(|| format!("opening {}", root.display()))?;
                         let meta = f.metadata()?;
                         use std::os::unix::fs::PermissionsExt;
                         tw.file_reader(
@@ -3072,9 +3108,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             if let Some(c) = &ctx.cache {
                 bases.push(c.dir.clone());
             }
-            if !bases.iter().any(|b| contained(b, &file).is_ok()) {
-                bail!("{} is outside the build directories", file.display());
-            }
+            let mut f = open_work_file(&bases, &file)?;
             let mode = *mode;
             tokio::task::spawn_blocking(move || {
                 let mut tw = TarWriter::new(layer::LayerBuilder::new(&store, &comment, opts)?);
@@ -3085,7 +3119,6 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                 for d in source::ancestors(&parent) {
                     tw.dir(&d, 0o755)?;
                 }
-                let mut f = std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
                 let size = f.metadata()?.len();
                 tw.file_reader(&dest, mode, size, &mut f)?;
                 tw.into_inner().finish()
@@ -3790,6 +3823,45 @@ mod tests {
         ] {
             assert!(work_tree(tmp.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_base_that_became_a_link_contains_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (real, src) = (tmp.path().join("real"), tmp.path().join("src"));
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        assert!(contained(&real, &real.join("sub")).is_ok());
+        std::os::unix::fs::symlink(&real, &src).unwrap();
+        assert!(contained(&src, &src).is_err());
+        assert!(contained(&src, &src.join("sub")).is_err());
+        assert!(contained(&tmp.path().join("missing"), &real).is_err());
+    }
+
+    #[test]
+    fn step_outputs_are_opened_without_following_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, secret) = (tmp.path().join("work"), tmp.path().join("secret"));
+        std::fs::create_dir_all(work.join("out")).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(work.join("out/app"), "binary").unwrap();
+        std::fs::write(secret.join("app"), "credentials").unwrap();
+        let bases = [work.clone()];
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut open_work_file(&bases, &work.join("out/app")).unwrap(), &mut text).unwrap();
+        assert_eq!(text, "binary");
+        std::fs::remove_file(work.join("out/app")).unwrap();
+        std::os::unix::fs::symlink(secret.join("app"), work.join("out/app")).unwrap();
+        assert!(open_work_file(&bases, &work.join("out/app")).is_err());
+        std::fs::remove_dir_all(work.join("out")).unwrap();
+        std::os::unix::fs::symlink(&secret, work.join("out")).unwrap();
+        assert!(open_work_file(&bases, &work.join("out/app")).is_err());
+        assert!(open_work_file(&bases, &secret.join("app")).is_err());
+        let pipe = std::ffi::CString::new(work.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(open_work_file(&bases, &work.join("pipe")).is_err());
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&secret, &linked).unwrap();
+        assert!(open_work_file(std::slice::from_ref(&linked), &linked.join("app")).is_err());
     }
 
     struct Sleeper;
