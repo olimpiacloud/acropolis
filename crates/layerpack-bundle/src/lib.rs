@@ -898,7 +898,13 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
     for l in &input.plan.links {
         let (parent, name) = l.path.rsplit_once('/').unwrap_or(("", &l.path));
         let target = plain(&Path::new(parent).join(&l.target));
-        if target.is_absolute() || target.starts_with("..") {
+        let mut after_a_name = Path::new(&l.target)
+            .components()
+            .skip_while(|c| !matches!(c, std::path::Component::Normal(_)));
+        if target.is_absolute()
+            || target.starts_with("..")
+            || after_a_name.any(|c| c == std::path::Component::ParentDir)
+        {
             continue;
         }
         let _ = lazy.inside.dir(Path::new(parent))?.symlink(&l.target, name);
@@ -1630,6 +1636,8 @@ mod tests {
                 link("even", climbing(even)),
                 link("more", climbing(even + 2)),
                 link("odd", climbing(even + 1)),
+                link("here", ".".into()),
+                link("through", "here/../../outside".into()),
                 link("local", "../src".into()),
             ],
             ..Default::default()
@@ -1639,12 +1647,16 @@ mod tests {
             let through = modules.join(climbing(surplus)).join("secret.txt");
             assert_eq!(std::fs::read_to_string(through).unwrap(), "TOP-SECRET-TOKEN");
         }
-        for package in ["evil", "worse", "two-up", "four-up", "even", "more", "odd"] {
+        for package in ["evil", "worse", "two-up", "four-up", "even", "more", "odd", "through"] {
             let exists = answer(&a, linked(), &import(&format!("{package}/secret.txt"))).await;
             let missing = answer(&a, linked(), &import(&format!("{package}/missing.txt"))).await;
             assert_eq!(exists, missing, "{package}");
             assert!(std::fs::symlink_metadata(a.root.join("node_modules").join(package)).is_err());
         }
+        assert_eq!(
+            std::fs::read_to_string(modules.join("here/../../outside/secret.txt")).unwrap(),
+            "TOP-SECRET-TOKEN"
+        );
         assert_eq!(answer(&a, linked(), &import("local/a.js")).await, "built");
 
         for (maps, specifier) in [
