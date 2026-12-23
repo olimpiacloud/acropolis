@@ -551,10 +551,18 @@ pub fn private_host(host: &str) -> bool {
     let h = as_sent.as_deref().unwrap_or(host);
     let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let h = h.strip_suffix('.').unwrap_or(&h);
-    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".internal") {
+    if h.ends_with(".localhost") || h.ends_with(".internal") || hosts_file_loopback(h) {
         return true;
     }
     h.parse::<std::net::IpAddr>().is_ok_and(private_ip)
+}
+
+fn hosts_file_loopback(name: &str) -> bool {
+    let (first, domain) = name.split_once('.').unwrap_or((name, ""));
+    matches!(
+        first,
+        "localhost" | "localhost4" | "localhost6" | "ip6-localhost" | "ip6-loopback"
+    ) && matches!(domain, "" | "localdomain" | "localdomain4" | "localdomain6")
 }
 
 const MAX_REDIRECTS: usize = 10;
@@ -814,10 +822,26 @@ mod tests {
             "LocalHost.",
             "app.localhost.",
             "metadata.google.internal.",
+            "ip6-localhost",
+            "ip6-loopback",
+            "IP6-Localhost.",
+            "localhost6",
+            "localhost4",
+            "localhost.localdomain",
+            "localhost6.localdomain6.",
+            "localhost4.localdomain4",
         ] {
             assert!(private_host(spelled), "{spelled}");
         }
-        for public in ["registry.npmjs.org.", "8.8.8.8.", "134744072", "ghcr.io"] {
+        for public in [
+            "registry.npmjs.org.",
+            "8.8.8.8.",
+            "134744072",
+            "ghcr.io",
+            "localhost6.example.com",
+            "ip6-localhost.io",
+            "mylocalhost6",
+        ] {
             assert!(!private_host(public), "{public}");
         }
     }
