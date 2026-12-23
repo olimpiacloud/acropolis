@@ -998,7 +998,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     let marker = dest.join(".layerpack-complete");
                     if marker.exists() {
                         if ctx.opts.env.flag("PREWARM") {
-                            precompile_go_std(ctx, step, &dest).await?;
+                            precompile_go_std(step, &dest).await?;
                         }
                         return Ok(Out::Tool(Installed {
                             name: "go".into(),
@@ -1013,7 +1013,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     publish(&tmp, &dest)?;
                     layerpack_events::log(&step.id, format!("go {version}"));
                     if ctx.opts.env.flag("PREWARM") {
-                        precompile_go_std(ctx, step, &dest).await?;
+                        precompile_go_std(step, &dest).await?;
                     }
                     Ok(Out::Tool(Installed {
                         name: "go".into(),
@@ -1191,17 +1191,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         let tmp = staging(&dest);
                         let install_dir = PathBuf::from(format!("{}.uv", tmp.display()));
                         let _ = std::fs::remove_dir_all(&install_dir);
-                        let mut cmd = tokio::process::Command::new(uv_dest.join("bin/uv"));
-                        cmd.arg("python").arg("install").arg("--install-dir").arg(&install_dir);
-                        if !spec.is_empty() {
-                            cmd.arg("--").arg(spec);
-                        }
-                        let out = cmd
-                            .env("UV_CACHE_DIR", ctx.work.join("uv-cache"))
-                            .env("UV_PYTHON_BIN_DIR", install_dir.join(".bin"))
-                            .env_remove("UV_PYTHON")
-                            .output()
-                            .await?;
+                        let neutral = ctx.work.join("uv-home");
+                        dirs::real_dir(&neutral)?;
+                        let out = uv_python_install(
+                            &uv_dest.join("bin/uv"),
+                            &install_dir,
+                            spec,
+                            &ctx.work.join("uv-cache"),
+                            &neutral,
+                        )
+                        .output()
+                        .await?;
                         if !out.status.success() {
                             bail!("uv python install {key}: {}", String::from_utf8_lossy(&out.stderr));
                         }
@@ -1223,9 +1223,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         }
                         publish(&tmp, &dest)?;
                     }
-                    let version = tokio::process::Command::new(dest.join("bin/python3"))
-                        .arg("-c")
-                        .arg("import platform; print(platform.python_version())")
+                    let version = python_version_probe(&dest)
                         .output()
                         .await
                         .ok()
@@ -2548,7 +2546,7 @@ fn staging(dest: &Path) -> PathBuf {
 
 const GO_STD_CACHE: &str = ".layerpack-std-cgo0";
 
-async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<()> {
+async fn precompile_go_std(step: &Step, root: &Path) -> Result<()> {
     let done = root.join(GO_STD_CACHE).join(".complete");
     if done.exists() {
         return Ok(());
@@ -2556,22 +2554,13 @@ async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<(
     let staged = staging(&root.join(GO_STD_CACHE));
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(&staged)?;
-    let home = ctx.work.join("prewarm-home");
+    let home = PathBuf::from(format!("{}.home", staged.display()));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home)?;
     let started = Instant::now();
-    let out = tokio::process::Command::new(root.join("bin/go"))
-        .args(["build", "-trimpath", "std"])
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
-        .env("HOME", &home)
-        .env("GOCACHE", &staged)
-        .env("GOROOT", root)
-        .env("CGO_ENABLED", "0")
-        .env("GOTOOLCHAIN", "local")
-        .env("GOFLAGS", "")
-        .current_dir(&home)
-        .output()
-        .await?;
+    let out = go_std_build(root, &home, &staged).output().await;
+    let _ = std::fs::remove_dir_all(&home);
+    let out = out?;
     if !out.status.success() {
         bail!(
             "precompiling the Go standard library failed: {}",
@@ -2590,6 +2579,74 @@ async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<(
         ),
     );
     Ok(())
+}
+
+const PASSED_TO_HELPERS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn helper(program: &Path, cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+fn uv_python_install(
+    uv: &Path,
+    install_dir: &Path,
+    spec: &str,
+    cache: &Path,
+    neutral: &Path,
+) -> tokio::process::Command {
+    let mut cmd = helper(uv, neutral);
+    cmd.args(["--no-config", "python", "install", "--install-dir"])
+        .arg(install_dir);
+    if !spec.is_empty() {
+        cmd.arg("--").arg(spec);
+    }
+    for name in PASSED_TO_HELPERS.iter().chain(&["UV_PYTHON_INSTALL_MIRROR"]) {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd.env("HOME", neutral)
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_CACHE_DIR", cache)
+        .env("UV_PYTHON_BIN_DIR", install_dir.join(".bin"));
+    cmd
+}
+
+fn python_version_probe(python_root: &Path) -> tokio::process::Command {
+    let mut cmd = helper(&python_root.join("bin/python3"), python_root);
+    cmd.args(["-I", "-c", "import platform; print(platform.python_version())"]);
+    cmd
+}
+
+fn go_std_build(go_root: &Path, home: &Path, gocache: &Path) -> tokio::process::Command {
+    let mut cmd = helper(&go_root.join("bin/go"), home);
+    cmd.args(["build", "-trimpath", "std"])
+        .env("PATH", format!("{}:/usr/bin:/bin", go_root.join("bin").display()))
+        .env("HOME", home)
+        .env("GOENV", "off")
+        .env("GOCACHE", gocache)
+        .env("GOROOT", go_root)
+        .env("CGO_ENABLED", "0")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOFLAGS", "");
+    cmd
 }
 
 fn seed_go_cache(go_root: &Path, gocache: &Path) {
@@ -4008,6 +4065,52 @@ mod tests {
             nm_reuse_key("hash", &versions, Some("abd"))
         );
         assert!(locked.contains("hash") && locked.contains("node=22.1.0"));
+    }
+
+    fn fake_program(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\necho \"args: $*\"\necho \"cwd: $(pwd)\"\nenv\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn helper_programs_get_a_clean_environment_and_a_neutral_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let neutral = base.join("neutral");
+        std::fs::create_dir_all(&neutral).unwrap();
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let text = |out: std::process::Output| String::from_utf8(out.stdout).unwrap();
+        let uv = fake_program(&base, "uv/bin/uv");
+        let mut cmd = uv_python_install(&uv, &base.join("install"), "3.12", &base.join("cache"), &neutral);
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("args: --no-config python install --install-dir"), "{out}");
+        assert!(out.contains("-- 3.12"), "{out}");
+        assert!(out.contains(&format!("cwd: {}", neutral.display())), "{out}");
+        assert!(out.contains("UV_NO_CONFIG=1"), "{out}");
+        assert!(!out.contains("CARGO_"), "{out}");
+        assert!(out.contains(&format!("HOME={}", neutral.display())), "{out}");
+        let python = base.join("python");
+        fake_program(&python, "bin/python3");
+        let mut cmd = python_version_probe(&python);
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("args: -I -c import platform"), "{out}");
+        assert!(out.contains(&format!("cwd: {}", python.display())), "{out}");
+        assert!(!out.contains("CARGO_") && !out.contains("HOME="), "{out}");
+        let go = base.join("go");
+        fake_program(&go, "bin/go");
+        let mut cmd = go_std_build(&go, &neutral, &base.join("gocache"));
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("GOENV=off"), "{out}");
+        assert!(out.contains(&format!("HOME={}", neutral.display())), "{out}");
+        assert!(out.contains(&format!("cwd: {}", neutral.display())), "{out}");
+        assert!(!out.contains("CARGO_"), "{out}");
     }
 
     struct Sleeper;
