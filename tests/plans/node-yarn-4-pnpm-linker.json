@@ -87,7 +87,7 @@
      "YARN_ENABLE_GLOBAL_CACHE": "0",
      "YARN_ENABLE_INLINE_BUILDS": "1",
      "YARN_ENABLE_TELEMETRY": "0",
-     "YARN_GLOBAL_FOLDER": "{work}/yarn"
+     "YARN_GLOBAL_FOLDER": "{src}/.yarn/layerpack-global"
     },
     "kind": "run",
     "network": true
@@ -114,7 +114,7 @@
      "YARN_ENABLE_GLOBAL_CACHE": "0",
      "YARN_ENABLE_INLINE_BUILDS": "1",
      "YARN_ENABLE_TELEMETRY": "0",
-     "YARN_GLOBAL_FOLDER": "{work}/yarn"
+     "YARN_GLOBAL_FOLDER": "{src}/.yarn/layerpack-global"
     },
     "kind": "run",
     "network": false
@@ -148,7 +148,9 @@
    "action": {
     "dest": "app",
     "from": {
-     "exclude": [],
+     "exclude": [
+      ".yarn/layerpack-global"
+     ],
      "path": ".",
      "type": "work-dir"
     },
