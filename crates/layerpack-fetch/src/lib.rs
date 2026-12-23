@@ -14,6 +14,7 @@ pub mod segmented;
 const MAX_ATTEMPTS: u32 = 5;
 const STALL: Duration = Duration::from_secs(6);
 const MAX_BUFFERED: u64 = 512 << 20;
+pub const MAX_STREAMED: u64 = 32 << 30;
 const HEDGE_AFTER: Duration = Duration::from_millis(1500);
 
 enum Probe {
@@ -32,6 +33,19 @@ impl std::fmt::Display for Fatal {
 }
 
 impl std::error::Error for Fatal {}
+
+#[derive(Debug)]
+pub struct TooLarge {
+    pub limit: u64,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "response is larger than {} MB", self.limit >> 20)
+    }
+}
+
+impl std::error::Error for TooLarge {}
 
 #[derive(Debug)]
 struct Retryable;
@@ -115,25 +129,33 @@ impl Fetcher {
     }
 
     pub async fn bytes_with(&self, url: &str, headers: &HeaderMap) -> Result<Bytes> {
+        self.bytes_limited(url, headers, MAX_BUFFERED).await
+    }
+
+    pub async fn bytes_capped(&self, url: &str, max: u64) -> Result<Bytes> {
+        self.bytes_limited(url, &HeaderMap::new(), max.min(MAX_BUFFERED)).await
+    }
+
+    async fn bytes_limited(&self, url: &str, headers: &HeaderMap, max: u64) -> Result<Bytes> {
         let _permit = self.limit.acquire().await?;
         let start = Instant::now();
         let mut out = bytes::BytesMut::new();
-        struct Collect<'a>(&'a mut bytes::BytesMut);
+        struct Collect<'a>(&'a mut bytes::BytesMut, u64);
         impl AsyncSink for Collect<'_> {
             fn reserve(&mut self, len: u64) {
-                if len <= MAX_BUFFERED {
+                if len <= self.1 {
                     self.0.reserve(len as usize);
                 }
             }
             async fn push(&mut self, b: Bytes) -> Result<()> {
-                if (self.0.len() + b.len()) as u64 > MAX_BUFFERED {
-                    bail!("response is larger than {} MB", MAX_BUFFERED >> 20);
+                if (self.0.len() + b.len()) as u64 > self.1 {
+                    return Err(anyhow!(TooLarge { limit: self.1 }));
                 }
                 self.0.extend_from_slice(&b);
                 Ok(())
             }
         }
-        let n = self.stream_chunks(url, headers, Collect(&mut out)).await?;
+        let n = self.stream_chunks(url, headers, max, Collect(&mut out, max)).await?;
         layerpack_events::emit(layerpack_events::Event::Downloaded {
             what: url.to_string(),
             bytes: n,
@@ -149,7 +171,7 @@ impl Fetcher {
         serde_json::from_slice(&b).with_context(|| format!("parsing JSON from {url}"))
     }
 
-    async fn attempt(&self, client: &Client, url: &str, headers: &HeaderMap, segment: bool) -> Result<Probe> {
+    async fn attempt(&self, client: &Client, url: &str, headers: &HeaderMap, segment: bool, max: u64) -> Result<Probe> {
         layerpack_events::add_request();
         let r = match tokio::time::timeout(STALL * 2, client.get(url).headers(headers.clone()).send()).await {
             Err(_) => return Err(anyhow!(Stalled)),
@@ -175,6 +197,9 @@ impl Fetcher {
             });
         }
         let len = r.content_length().unwrap_or(0);
+        if len > max {
+            return Err(anyhow!(TooLarge { limit: max }).context(Fatal));
+        }
         let ranges = r
             .headers()
             .get(reqwest::header::ACCEPT_RANGES)
@@ -199,11 +224,10 @@ impl Fetcher {
             let Some(chunk) = chunk else { break };
             layerpack_events::add_downloaded(chunk.len() as u64);
             buf.extend_from_slice(&chunk);
-            if buf.len() as u64 > MAX_BUFFERED {
-                return Err(anyhow!(
-                    "GET {url}: response without a length grew past {} MB",
-                    MAX_BUFFERED >> 20
-                )
+            if buf.len() as u64 > max.min(MAX_BUFFERED) {
+                return Err(anyhow!(TooLarge {
+                    limit: max.min(MAX_BUFFERED)
+                })
                 .context(Fatal));
             }
         }
@@ -213,11 +237,11 @@ impl Fetcher {
         Ok(Probe::Small(buf.freeze()))
     }
 
-    async fn race(&self, url: &str, headers: &HeaderMap, segment: bool) -> Result<Probe> {
-        let primary = self.attempt(&self.client, url, headers, segment);
+    async fn race(&self, url: &str, headers: &HeaderMap, segment: bool, max: u64) -> Result<Probe> {
+        let primary = self.attempt(&self.client, url, headers, segment, max);
         let hedge = async {
             tokio::time::sleep(HEDGE_AFTER).await;
-            self.attempt(&self.seg_client, url, headers, segment).await
+            self.attempt(&self.seg_client, url, headers, segment, max).await
         };
         tokio::pin!(primary);
         tokio::pin!(hedge);
@@ -252,14 +276,14 @@ impl Fetcher {
         Err(last.unwrap_or_else(|| anyhow!("request failed")))
     }
 
-    async fn stream_chunks<F>(&self, url: &str, headers: &HeaderMap, mut sink: F) -> Result<u64>
+    async fn stream_chunks<F>(&self, url: &str, headers: &HeaderMap, max: u64, mut sink: F) -> Result<u64>
     where
         F: AsyncSink,
     {
         let mut failures = 0;
         let mut segment = true;
         loop {
-            let probe = match self.race(url, headers, segment).await {
+            let probe = match self.race(url, headers, segment, max).await {
                 Ok(p) => p,
                 Err(e) if e.downcast_ref::<Fatal>().is_none() && failures < MAX_ATTEMPTS => {
                     failures += 1;
@@ -313,6 +337,9 @@ impl Fetcher {
                         let Some(chunk) = chunk else { break };
                         layerpack_events::add_downloaded(chunk.len() as u64);
                         offset += chunk.len() as u64;
+                        if offset > max {
+                            return Err(anyhow!(TooLarge { limit: max }).context(format!("GET {url}")));
+                        }
                         sink.push(chunk).await?;
                     }
                     return Ok(offset);
@@ -331,6 +358,28 @@ impl Fetcher {
         url: &str,
         headers: &HeaderMap,
         expected: Option<Integrity>,
+    ) -> Result<StoredBlob> {
+        self.blob_limited(what, url, headers, expected, MAX_STREAMED).await
+    }
+
+    pub async fn blob_capped(
+        &self,
+        what: &str,
+        url: &str,
+        expected: Option<Integrity>,
+        max: u64,
+    ) -> Result<StoredBlob> {
+        self.blob_limited(what, url, &HeaderMap::new(), expected, max.min(MAX_STREAMED))
+            .await
+    }
+
+    async fn blob_limited(
+        &self,
+        what: &str,
+        url: &str,
+        headers: &HeaderMap,
+        expected: Option<Integrity>,
+        max: u64,
     ) -> Result<StoredBlob> {
         if let Some(exp) = &expected
             && let Some(b) = self.store.get(exp)
@@ -355,7 +404,7 @@ impl Fetcher {
                 Ok(())
             }
         }
-        let n = self.stream_chunks(url, headers, FileSink(&mut w)).await?;
+        let n = self.stream_chunks(url, headers, max, FileSink(&mut w)).await?;
         let blob = w.commit()?;
         layerpack_events::emit(layerpack_events::Event::Downloaded {
             what: what.to_string(),
@@ -418,7 +467,7 @@ impl Fetcher {
             file: &mut w,
             tx: Some(tx),
         };
-        let res = self.stream_chunks(url, headers, &mut sink).await;
+        let res = self.stream_chunks(url, headers, MAX_STREAMED, &mut sink).await;
         drop(sink);
         let n = match res {
             Ok(n) => n,
@@ -636,6 +685,80 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let url = serve(large_body(), true);
         assert!(fetcher(dir.path()).bytes(&url).await.is_err());
+    }
+
+    fn serve_raw(head: &'static str, body: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if conn.read(&mut b).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    req.push(b[0]);
+                }
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(&body);
+            }
+        });
+        format!("http://{addr}/blob")
+    }
+
+    fn too_large(e: &anyhow::Error) -> Option<u64> {
+        e.downcast_ref::<TooLarge>().map(|t| t.limit)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downloads_to_the_store_have_a_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fetcher(dir.path());
+        let endless = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 68719476736\r\nConnection: close\r\n\r\n",
+            vec![0u8; 1 << 16],
+        );
+        let err = f.blob("endless", &endless, None).await.unwrap_err();
+        assert_eq!(too_large(&err), Some(MAX_STREAMED), "{err:#}");
+        let consumed = f
+            .blob_streaming("endless", &endless, &HeaderMap::new(), None, |r| {
+                Ok(std::io::copy(r, &mut std::io::sink())?)
+            })
+            .await;
+        assert_eq!(too_large(&consumed.unwrap_err()), Some(MAX_STREAMED));
+        let body = large_body();
+        let declared: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let url = serve_raw(declared, body.clone());
+        let err = f.blob_capped("big", &url, None, 1 << 20).await.unwrap_err();
+        assert_eq!(too_large(&err), Some(1 << 20), "{err:#}");
+        assert_eq!(std::fs::read_dir(f.store().tmp_dir()).unwrap().count(), 0);
+        let blob = f.blob_capped("fits", &url, None, body.len() as u64).await.unwrap();
+        assert_eq!(blob.size, body.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn buffered_downloads_stop_at_the_callers_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fetcher(dir.path());
+        let unsized_body = serve_raw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", vec![7u8; 3 << 20]);
+        let err = f.bytes_capped(&unsized_body, 1 << 20).await.unwrap_err();
+        assert_eq!(too_large(&err), Some(1 << 20), "{err:#}");
+        assert_eq!(f.bytes_capped(&unsized_body, 4 << 20).await.unwrap().len(), 3 << 20);
+        let sized = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3145728\r\nConnection: close\r\n\r\n",
+            vec![7u8; 3 << 20],
+        );
+        let err = f.bytes_capped(&sized, 1 << 20).await.unwrap_err();
+        assert_eq!(too_large(&err), Some(1 << 20), "{err:#}");
+        assert_eq!(f.bytes(&sized).await.unwrap().len(), 3 << 20);
     }
 
     #[test]
