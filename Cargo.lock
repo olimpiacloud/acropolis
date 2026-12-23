@@ -1341,12 +1341,14 @@ dependencies = [
  "flate2",
  "futures",
  "layerpack-fetch",
+ "layerpack-oci",
  "layerpack-store",
  "layerpack-toolchain",
  "liblzma",
  "reqwest",
  "serde",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

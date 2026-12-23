@@ -23,6 +23,8 @@ reqwest.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
+layerpack-oci.workspace = true
 
 [lints]
 workspace = true
