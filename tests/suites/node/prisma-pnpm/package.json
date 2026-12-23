@@ -1,1 +1,26 @@
-{"name": "prisma-pnpm", "private": true, "scripts": {"postinstall": "prisma generate", "start": "node index.js"}, "dependencies": {"@prisma/client": "6.19.0"}, "devDependencies": {"prisma": "6.19.0"}, "packageManager": "pnpm@10.24.0", "pnpm": {"onlyBuiltDependencies": ["prisma", "@prisma/client", "@prisma/engines"]}}
+{
+  "name": "prisma-pnpm",
+  "private": true,
+  "scripts": {
+    "postinstall": "prisma generate",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.0"
+  },
+  "devDependencies": {
+    "prisma": "6.19.0"
+  },
+  "packageManager": "pnpm@10.24.0",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "prisma",
+      "@prisma/client",
+      "@prisma/engines"
+    ],
+    "overrides": {
+      "effect": "^3.22.1",
+      "deepmerge-ts": "^8.0.0"
+    }
+  }
+}

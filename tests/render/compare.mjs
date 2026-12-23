@@ -7,13 +7,20 @@ const [, , dirA, dirB, outDir] = process.argv;
 const exe = fs.readdirSync(process.env.HOME + "/.cache/ms-playwright").filter((d) => d.startsWith("chromium-")).map((d) => process.env.HOME + "/.cache/ms-playwright/" + d + "/chrome-linux64/chrome").find((p) => fs.existsSync(p));
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 
+// Only the regular files that are in the folder from the start: nothing in a request becomes a path.
 function serve(root) {
+  const files = new Map(
+    fs
+      .readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => path.join(e.parentPath, e.name))
+      .map((file) => ["/" + path.relative(root, file).split(path.sep).join("/"), file]),
+  );
   return new Promise((resolve) => {
     const s = http.createServer((req, res) => {
-      let p = path.join(root, decodeURIComponent(req.url.split("?")[0]));
-      if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(root, "index.html");
-      res.writeHead(200, { "content-type": types[path.extname(p)] || "application/octet-stream" });
-      fs.createReadStream(p).pipe(res);
+      const file = files.get(decodeURIComponent(req.url.split("?")[0])) ?? files.get("/index.html");
+      res.writeHead(200, { "content-type": types[path.extname(file)] || "application/octet-stream" });
+      fs.createReadStream(file).pipe(res);
     });
     s.listen(0, "127.0.0.1", () => resolve(s));
   });
