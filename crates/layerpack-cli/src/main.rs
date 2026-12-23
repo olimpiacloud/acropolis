@@ -230,6 +230,25 @@ fn adopt_former_env() {
     }
 }
 
+fn masked_with_other_caches(current: Option<std::ffi::OsString>, home: &std::path::Path) -> std::ffi::OsString {
+    let mut list = current.unwrap_or_default();
+    if !list.is_empty() {
+        list.push(":");
+    }
+    list.push(
+        std::path::absolute(home)
+            .unwrap_or_else(|_| home.to_path_buf())
+            .join("cache")
+            .join("apps"),
+    );
+    list
+}
+
+fn hide_other_caches(home: &std::path::Path) {
+    let list = masked_with_other_caches(std::env::var_os("LAYERPACK_MASK_PATHS"), home);
+    unsafe { std::env::set_var("LAYERPACK_MASK_PATHS", list) };
+}
+
 fn mirrors(list: &[String]) -> Result<Vec<(String, String)>> {
     list.iter()
         .map(|m| m.trim())
@@ -427,6 +446,9 @@ fn main() {
             format!("panic: {info}"),
         ));
     }));
+    if matches!(cli.cmd, Command::Build { .. }) {
+        hide_other_caches(&cli.home.clone().unwrap_or_else(default_home));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -480,6 +502,7 @@ async fn run(cli: Cli) -> Result<()> {
                 // The whole home (store, toolchains, rootfs, other apps' caches) and the app are read-only for
                 // steps; the build re-opens the directories of its work dir and app cache that steps write.
                 let mut readonly = vec![abs_home.clone(), app_dir.clone()];
+                readonly.extend(layerpack_build::run::step_readonly(&abs_home, &app_dir, &env));
                 if let Some(rootfs) = std::env::var_os("LAYERPACK_ROOTFS") {
                     readonly.push(PathBuf::from(rootfs));
                 }
@@ -665,6 +688,16 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caches_of_all_apps_join_the_hidden_paths() {
+        let home = std::path::Path::new("/var/lib/layerpack");
+        assert_eq!(masked_with_other_caches(None, home), "/var/lib/layerpack/cache/apps");
+        assert_eq!(
+            masked_with_other_caches(Some("/run/secrets:/root/.aws".into()), home),
+            "/run/secrets:/root/.aws:/var/lib/layerpack/cache/apps"
+        );
+    }
 
     #[test]
     fn empty_cache_key_rejected() {
