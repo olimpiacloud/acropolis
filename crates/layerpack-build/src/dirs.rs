@@ -112,6 +112,24 @@ struct Gate {
 
 pub(crate) struct Pass(Arc<Gate>);
 
+impl Pass {
+    pub(crate) fn share(&self) -> Pass {
+        self.0.state.lock().unwrap().1 += 1;
+        Pass(self.0.clone())
+    }
+
+    pub(crate) async fn hold<T: Send + 'static>(
+        self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> std::result::Result<T, tokio::task::JoinError> {
+        tokio::task::spawn_blocking(move || {
+            let _held = self;
+            job()
+        })
+        .await
+    }
+}
+
 impl Drop for Pass {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
@@ -242,5 +260,36 @@ mod tests {
         drop(other);
         let _steps = gates.enter(tree, Party::Steps).await;
         let _more = gates.enter(tree, Party::Steps).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tree_stays_held_while_its_blocking_job_runs_after_the_future_is_gone() {
+        let gates = Arc::new(Gates::default());
+        let tree = Path::new("/tree");
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let pass = gates.enter(tree, Party::Layerpack).await;
+        let shared = pass.share();
+        let copy = tokio::spawn(shared.hold(move || {
+            started.send(()).unwrap();
+            may_finish.recv().unwrap();
+        }));
+        tokio::task::spawn_blocking(move || has_started.recv().unwrap())
+            .await
+            .unwrap();
+        copy.abort();
+        assert!(copy.await.unwrap_err().is_cancelled());
+        drop(pass);
+        let g2 = gates.clone();
+        let step = tokio::spawn(async move {
+            let _pass = g2.enter(Path::new("/tree"), Party::Steps).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!step.is_finished(), "a step got the tree under a running job");
+        finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), step)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

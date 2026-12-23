@@ -1363,16 +1363,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             // Only cargo looks at them.
             let rust = ctx.plan.facts.contains_key("rust");
             let times = ctx.cache.as_ref().filter(|_| rust).map(|c| c.dir.join("src.times"));
-            let _pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
-            let n = tokio::task::spawn_blocking(move || {
-                let ig = Ignore::load(&app, &ex);
-                let n = source::copy_tree(&app, &src, &ig)?;
-                if let Some(times) = times {
-                    source::keep_times(&src, &times)?;
-                }
-                Ok::<_, anyhow::Error>(n)
-            })
-            .await??;
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            let n = pass
+                .hold(move || {
+                    let ig = Ignore::load(&app, &ex);
+                    let n = source::copy_tree(&app, &src, &ig)?;
+                    if let Some(times) = times {
+                        source::keep_times(&src, &times)?;
+                    }
+                    Ok::<_, anyhow::Error>(n)
+                })
+                .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB", n as f64 / 1e6));
             Ok(Out::None)
         }
@@ -1445,10 +1446,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let r2 = root.clone();
             let s2 = state.clone();
             let types = *types_only;
-            let n = tokio::task::spawn_blocking(move || {
-                layerpack_npm::install::materialize_with(&s2.plan, &s2.tarballs, &r2, types)
-            })
-            .await??;
+            let n = pass
+                .share()
+                .hold(move || layerpack_npm::install::materialize_with(&s2.plan, &s2.tarballs, &r2, types))
+                .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB written", n as f64 / 1e6));
             for line in apply_patched_dependencies(&ctx.opts.app_dir, &state.plan, &root)? {
                 layerpack_events::log(&step.id, line);
@@ -3135,13 +3136,13 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             } else {
                 (ctx.src.clone(), ctx.src.join(clean_relative(path)?))
             };
-            let _pass = ctx.gates.enter(&gate_tree(ctx, &root), Party::Layerpack).await;
+            let pass = ctx.gates.enter(&gate_tree(ctx, &root), Party::Layerpack).await;
             if !root.exists() {
                 bail!("build output {} does not exist", root.display());
             }
             contained(&base, &root)?;
             let ex = exclude.clone();
-            tokio::task::spawn_blocking(move || {
+            pass.hold(move || {
                 let ig = Ignore::new(&ex);
                 source::dir_layer(&store, &root, &ig, &dest, &comment, opts)
             })
@@ -3150,8 +3151,8 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
         LayerFrom::Paths { items } => {
             let src = ctx.src.clone();
             let items = items.clone();
-            let _pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
-            tokio::task::spawn_blocking(move || {
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            pass.hold(move || {
                 let tree = layerpack_store::nofollow::Root::open(&src)
                     .with_context(|| format!("opening {}", src.display()))?;
                 let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
