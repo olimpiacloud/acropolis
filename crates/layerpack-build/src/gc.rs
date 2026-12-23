@@ -10,6 +10,8 @@ pub fn touch(path: &Path) {
     }
 }
 
+pub(crate) const SHARED_LEFTOVER_AGE: Duration = Duration::from_secs(6 * 3600);
+
 pub struct HomeLock {
     _file: File,
 }
@@ -161,10 +163,10 @@ fn remove(path: &Path) {
 fn sweep_leftovers(home: &Path, older_than: Duration) {
     let now = SystemTime::now();
     let old = |p: &Path| now.duration_since(mtime(p)).map(|d| d > older_than).unwrap_or(false);
-    for p in entries(&home.join("work"))
-        .into_iter()
-        .chain(entries(&home.join("store").join("tmp")))
-    {
+    for work in crate::dirs::ownerless_work(&home.join("work"), older_than) {
+        work.remove();
+    }
+    for p in entries(&home.join("store").join("tmp")) {
         if old(&p) {
             remove(&p);
         }
@@ -235,7 +237,7 @@ pub fn collect(home: &Path, rootfs: &Path, max_size: u64) -> Result<GcReport> {
     let leftover_age = if exclusive {
         Duration::from_secs(600)
     } else {
-        Duration::from_secs(6 * 3600)
+        SHARED_LEFTOVER_AGE
     };
     sweep_leftovers(home, leftover_age);
     let mut all = units(home, rootfs);
@@ -322,6 +324,26 @@ mod tests {
         assert!(!old.exists());
         assert!(new.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_work_directory_of_a_running_build_outlives_a_collection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join("left-behind/src")).unwrap();
+        let running = crate::dirs::WorkDir::create(&work, "abc", false).unwrap();
+        std::fs::create_dir(running.path.join("src")).unwrap();
+        for dir in [&running.path, &work.join("left-behind")] {
+            File::open(dir)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+        let report = collect(home, &home.join("rootfs"), u64::MAX).unwrap();
+        assert!(report.exclusive);
+        assert!(running.path.join("src").is_dir());
+        assert!(!work.join("left-behind").exists());
     }
 
     #[test]

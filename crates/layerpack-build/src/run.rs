@@ -653,14 +653,13 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
     let store = Arc::new(Store::open(opts.home.join("store"))?);
     let fetcher = Fetcher::new(store.clone(), opts.concurrency)?;
     let registry = Arc::new(make_registry(fetcher.client().clone(), &opts.mirrors));
-    let work =
-        dirs::canonical_dir(&opts.home.join("work"))?.join(format!("{}-{}", &plan.hash[..12], std::process::id()));
-    match std::fs::symlink_metadata(&work) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&work)?,
-        Ok(_) => std::fs::remove_file(&work)?,
-        Err(_) => {}
+    let work_root = dirs::canonical_dir(&opts.home.join("work"))?;
+    let ownerless = dirs::ownerless_work(&work_root, crate::gc::SHARED_LEFTOVER_AGE);
+    if !ownerless.is_empty() {
+        std::thread::spawn(move || ownerless.into_iter().for_each(dirs::Ownerless::remove));
     }
-    std::fs::create_dir(&work)?;
+    let work_dir = dirs::WorkDir::create(&work_root, &plan.hash[..12], opts.keep_work)?;
+    let work = work_dir.path.clone();
 
     layerpack_events::emit(layerpack_events::Event::PlanReady {
         hash: plan.hash.clone(),
@@ -852,9 +851,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
             }
         }
     }
-    if !opts.keep_work {
-        let _ = std::fs::remove_dir_all(&work);
-    }
+    drop(work_dir);
     drop(home_lock);
     if let Some(max) = opts
         .env
@@ -3762,6 +3759,18 @@ mod tests {
         }
     }
 
+    fn kept_work(home: &Path, plan: &Plan) -> PathBuf {
+        let mut kept: Vec<PathBuf> = std::fs::read_dir(home.join("work"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let work = kept.remove(0);
+        let name = work.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{}-", &plan.hash[..12])), "{name}");
+        work
+    }
+
     fn run_in(cwd: &str) -> Action {
         Action::Run {
             argv: vec!["true".into()],
@@ -3969,9 +3978,7 @@ mod tests {
         execute(plan.clone(), test_options(&app, &home, Some("app")), exec)
             .await
             .unwrap();
-        let work = home
-            .join("work")
-            .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
+        let work = kept_work(&home, &plan);
         let seen = seen.lock().unwrap();
         let of = |step: &str| seen.iter().find(|c| c.step == step).unwrap();
         for cmd in seen.iter() {
@@ -4028,9 +4035,7 @@ mod tests {
         execute(plan.clone(), test_options(&app, &home, None), exec)
             .await
             .unwrap();
-        let work = home
-            .join("work")
-            .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
+        let work = kept_work(&home, &plan);
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].cwd, work.join("src"));
         assert!(!seen[0].writable.contains(&work));
@@ -4038,6 +4043,88 @@ mod tests {
             assert_eq!(dir.parent(), Some(work.as_path()));
             assert!(real_directory(dir));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_builds_of_one_plan_work_in_directories_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let plan = b.finish();
+        let inside = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let i2 = inside.clone();
+        let (exec, seen) = Recorder::new(move |cmd| {
+            let (count, both) = &*i2;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            let mine = *count;
+            both.notify_all();
+            drop(
+                both.wait_timeout_while(count, std::time::Duration::from_secs(20), |n| *n < 2)
+                    .unwrap(),
+            );
+            let work = &cmd.readonly[0];
+            std::fs::write(work.join("out").join(mine.to_string()), "mine").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let build = |exec: Arc<Recorder>| {
+            let (plan, opts) = (plan.clone(), test_options(&app, &home, None));
+            tokio::spawn(async move { execute(plan, opts, exec).await })
+        };
+        let (first, second) = (build(exec.clone()), build(exec));
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].readonly, seen[1].readonly);
+        assert_ne!(seen[0].cwd, seen[1].cwd);
+        for cmd in seen.iter() {
+            let work = &cmd.readonly[0];
+            assert_eq!(cmd.cwd, work.join("src"));
+            assert_eq!(
+                std::fs::read_dir(work.join("out")).unwrap().count(),
+                1,
+                "{}",
+                work.display()
+            );
+        }
+        assert_eq!(std::fs::read_dir(home.join("work")).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_build_removes_the_work_directory_a_killed_one_left_and_no_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let work = home.join("work");
+        let killed = work.join("0123456789ab-1");
+        std::fs::create_dir_all(killed.join("src/node_modules")).unwrap();
+        std::fs::write(killed.join(".lock"), "").unwrap();
+        let running = dirs::WorkDir::create(&work, "0123456789ab", false).unwrap();
+        std::fs::create_dir(running.path.join("src")).unwrap();
+        let unlocked = work.join("0123456789ab-7");
+        std::fs::create_dir_all(unlocked.join("src")).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("build", "build", run_in("@app"), &[]);
+        let (exec, _) = Recorder::new(|_| {});
+        let mut opts = test_options(&app, &home, None);
+        opts.keep_work = false;
+        execute(b.finish(), opts, exec).await.unwrap();
+        for _ in 0..100 {
+            if !killed.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!killed.exists());
+        assert!(running.path.join("src").is_dir());
+        assert!(unlocked.join("src").is_dir());
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 2);
     }
 
     #[tokio::test]

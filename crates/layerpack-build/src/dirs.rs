@@ -82,6 +82,142 @@ pub(crate) fn open_lock(dir: &Path) -> std::io::Result<File> {
     open_regular(&path, true)
 }
 
+fn lock_now(file: &File) -> bool {
+    unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+fn new_lock(dir: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(WORK_LOCK))
+}
+
+const WORK_LOCK: &str = ".lock";
+
+pub(crate) struct WorkDir {
+    pub(crate) path: PathBuf,
+    keep: bool,
+    _lock: File,
+}
+
+impl WorkDir {
+    pub(crate) fn create(root: &Path, prefix: &str, keep: bool) -> Result<WorkDir> {
+        use std::hash::{BuildHasher, Hasher};
+        Self::create_named(root, keep, || {
+            let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            format!("{prefix}-{nonce:016x}")
+        })
+    }
+
+    fn create_named(root: &Path, keep: bool, mut name: impl FnMut() -> String) -> Result<WorkDir> {
+        for _ in 0..32 {
+            let path = root.join(name());
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+            match new_lock(&path) {
+                Ok(lock) if lock_now(&lock) => {
+                    return Ok(WorkDir {
+                        path,
+                        keep,
+                        _lock: lock,
+                    });
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+                    ) => {}
+                Err(e) => {
+                    let _ = std::fs::remove_dir(&path);
+                    return Err(e).with_context(|| format!("locking {}", path.display()));
+                }
+            }
+        }
+        bail!("could not create a work directory of its own in {}", root.display())
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if self.keep {
+            let _ = std::fs::remove_file(self.path.join(WORK_LOCK));
+        } else {
+            remove_work(&self.path);
+        }
+    }
+}
+
+pub(crate) struct Ownerless {
+    path: PathBuf,
+    _lock: Option<File>,
+}
+
+impl Ownerless {
+    pub(crate) fn remove(self) {
+        remove_work(&self.path);
+    }
+}
+
+fn remove_work(path: &Path) {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        if entry.file_name() == WORK_LOCK {
+            continue;
+        }
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(entry.path()),
+            _ => std::fs::remove_file(entry.path()),
+        };
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+pub(crate) fn ownerless_work(root: &Path, unlocked_for: std::time::Duration) -> Vec<Ownerless> {
+    let now = std::time::SystemTime::now();
+    let old = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age > unlocked_for)
+    };
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let lock = if !meta.is_dir() {
+            if !old(&meta) {
+                continue;
+            }
+            None
+        } else {
+            match open_regular(&path.join(WORK_LOCK), true) {
+                Ok(lock) if lock_now(&lock) => Some(lock),
+                Ok(_) => continue,
+                Err(_) if !old(&meta) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match new_lock(&path) {
+                    Ok(lock) if lock_now(&lock) => Some(lock),
+                    _ => continue,
+                },
+                Err(_) => None,
+            }
+        };
+        out.push(Ownerless { path, _lock: lock });
+    }
+    out
+}
+
 pub(crate) fn rename_below(base: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
     let outside = |p: &Path| {
         std::io::Error::new(
@@ -183,6 +319,87 @@ mod tests {
         std::fs::write(home.join("kept"), "x").unwrap();
         real_dir(&home).unwrap();
         assert!(home.join("kept").exists());
+    }
+
+    fn aged(path: &Path, secs: u64) {
+        File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_work_directory_is_created_once_and_never_taken_from_another_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let first = WorkDir::create_named(root, false, || "abc-7".into()).unwrap();
+        std::fs::write(first.path.join("mine"), "first").unwrap();
+        let mut names = ["abc-7", "abc-7", "abc-8"].into_iter();
+        let second = WorkDir::create_named(root, false, || names.next().unwrap().into()).unwrap();
+        assert_eq!(second.path, root.join("abc-8"));
+        assert_eq!(std::fs::read_to_string(first.path.join("mine")).unwrap(), "first");
+        assert!(
+            std::fs::read_dir(&second.path)
+                .unwrap()
+                .all(|e| e.unwrap().file_name() == WORK_LOCK)
+        );
+        assert!(WorkDir::create_named(root, false, || "abc-7".into()).is_err());
+        assert_eq!(std::fs::read_to_string(first.path.join("mine")).unwrap(), "first");
+        std::fs::create_dir_all(root.join("abc-9/src")).unwrap();
+        let mut names = ["abc-9", "abc-10"].into_iter();
+        let third = WorkDir::create_named(root, true, || names.next().unwrap().into()).unwrap();
+        assert_eq!(third.path, root.join("abc-10"));
+        assert!(root.join("abc-9/src").is_dir());
+        let (gone, kept) = (first.path.clone(), third.path.clone());
+        drop(first);
+        drop(third);
+        assert!(!gone.exists());
+        assert!(kept.is_dir() && !kept.join(WORK_LOCK).exists());
+        assert!(second.path.join(WORK_LOCK).is_file());
+    }
+
+    #[test]
+    fn only_a_work_directory_whose_owner_is_gone_is_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let hours = |n: u64| std::time::Duration::from_secs(n * 3600);
+        let running = WorkDir::create_named(root, false, || "running".into()).unwrap();
+        std::fs::create_dir_all(running.path.join("src/a")).unwrap();
+        aged(&running.path, 7 * 3600);
+        let killed = root.join("killed");
+        std::fs::create_dir_all(killed.join("src/a")).unwrap();
+        std::fs::write(killed.join("src/a/file"), "x").unwrap();
+        std::fs::write(killed.join(WORK_LOCK), "").unwrap();
+        let (recent, old) = (root.join("unlocked-recent"), root.join("unlocked-old"));
+        for dir in [&recent, &old] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+        }
+        aged(&old, 7 * 3600);
+        let linked = root.join("linked-lock-old");
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(root.join("victim"), "kept").unwrap();
+        std::os::unix::fs::symlink(root.join("victim"), linked.join(WORK_LOCK)).unwrap();
+        aged(&linked, 7 * 3600);
+        let found = ownerless_work(root, hours(6));
+        let mut names: Vec<String> = found
+            .iter()
+            .map(|w| w.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["killed", "linked-lock-old", "unlocked-old"]);
+        found.into_iter().for_each(Ownerless::remove);
+        assert!(!killed.exists() && !old.exists() && !linked.exists());
+        assert!(recent.join("src").is_dir());
+        assert!(running.path.join("src/a").is_dir());
+        assert_eq!(std::fs::read_to_string(root.join("victim")).unwrap(), "kept");
+        aged(&root.join("victim"), 7 * 3600);
+        let found = ownerless_work(root, hours(6));
+        assert_eq!(found.len(), 1);
+        found.into_iter().for_each(Ownerless::remove);
+        assert!(!root.join("victim").exists());
+        let was = running.path.clone();
+        drop(running);
+        assert!(!was.exists());
     }
 
     #[test]
