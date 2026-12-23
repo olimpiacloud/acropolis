@@ -230,22 +230,30 @@ fn adopt_former_env() {
     }
 }
 
-fn masked_with_other_caches(current: Option<std::ffi::OsString>, home: &std::path::Path) -> std::ffi::OsString {
+fn masked_with_the_home(
+    current: Option<std::ffi::OsString>,
+    home: &std::path::Path,
+    rootfs: Option<std::ffi::OsString>,
+) -> std::ffi::OsString {
     let mut list = current.unwrap_or_default();
-    if !list.is_empty() {
-        list.push(":");
+    for hidden in [Some(home.to_path_buf()), rootfs.map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+    {
+        if !list.is_empty() {
+            list.push(":");
+        }
+        list.push(std::path::absolute(&hidden).unwrap_or(hidden));
     }
-    list.push(
-        std::path::absolute(home)
-            .unwrap_or_else(|_| home.to_path_buf())
-            .join("cache")
-            .join("apps"),
-    );
     list
 }
 
-fn hide_other_caches(home: &std::path::Path) {
-    let list = masked_with_other_caches(std::env::var_os("LAYERPACK_MASK_PATHS"), home);
+fn hide_the_home(home: &std::path::Path) {
+    let list = masked_with_the_home(
+        std::env::var_os("LAYERPACK_MASK_PATHS"),
+        home,
+        std::env::var_os("LAYERPACK_ROOTFS"),
+    );
     unsafe { std::env::set_var("LAYERPACK_MASK_PATHS", list) };
 }
 
@@ -447,7 +455,7 @@ fn main() {
         ));
     }));
     if matches!(cli.cmd, Command::Build { .. }) {
-        hide_other_caches(&cli.home.clone().unwrap_or_else(default_home));
+        hide_the_home(&cli.home.clone().unwrap_or_else(default_home));
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -499,13 +507,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let target = tag.as_deref().map(Reference::parse).transpose()?;
                 let abs_home = std::path::absolute(&home)?;
                 let app_dir = std::fs::canonicalize(&dir).with_context(|| format!("{} not found", dir.display()))?;
-                // The whole home (store, toolchains, rootfs, other apps' caches) and the app are read-only for
-                // steps; the build re-opens the directories of its work dir and app cache that steps write.
-                let mut readonly = vec![abs_home.clone(), app_dir.clone()];
+                // Steps see the toolchains and the app read-only. The rest of the home is hidden from them
+                // (`hide_the_home`); the build gives each step its own work dir and the directories of the app
+                // cache it uses.
+                let mut readonly = vec![abs_home.join("toolchains"), app_dir.clone()];
                 readonly.extend(layerpack_build::run::step_readonly(&abs_home, &app_dir, &env));
-                if let Some(rootfs) = std::env::var_os("LAYERPACK_ROOTFS") {
-                    readonly.push(PathBuf::from(rootfs));
-                }
                 let exec: Arc<dyn Executor> = if hermetic == "off" {
                     Arc::new(HostExecutor { isolation: Isolation::None, readonly: Vec::new() })
                 } else {
@@ -690,12 +696,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_caches_of_all_apps_join_the_hidden_paths() {
+    fn the_home_and_the_unpacked_images_join_the_hidden_paths() {
         let home = std::path::Path::new("/var/lib/layerpack");
-        assert_eq!(masked_with_other_caches(None, home), "/var/lib/layerpack/cache/apps");
+        assert_eq!(masked_with_the_home(None, home, None), "/var/lib/layerpack");
         assert_eq!(
-            masked_with_other_caches(Some("/run/secrets:/root/.aws".into()), home),
-            "/run/secrets:/root/.aws:/var/lib/layerpack/cache/apps"
+            masked_with_the_home(Some("/srv/secrets:/root/.aws".into()), home, Some("/mnt/rootfs".into())),
+            "/srv/secrets:/root/.aws:/var/lib/layerpack:/mnt/rootfs"
         );
     }
 
