@@ -1,0 +1,10 @@
+{
+  "name": "local-package-app",
+  "private": true,
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "local-lib": "file:./lib"
+  }
+}

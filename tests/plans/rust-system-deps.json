@@ -59,10 +59,11 @@
    "action": {
     "after": null,
     "commands": [
-     "cargo build --release --locked --bin rust-open-ssl"
+     "have=$(rustc --version | cut -d' ' -f2) && need=$({ cargo metadata --locked --format-version 1 2>/dev/null || echo '\"rust_version\":\"1.98\"'; } | grep -o '\"rust_version\":\"[0-9.]*\"' | cut -d'\"' -f4 | sort -V | tail -1) && if [ \"$(printf '%s\\n' \"$have\" \"$need\" | sort -V | tail -1)\" != \"$have\" ]; then echo \"the locked crates need rustc $need: using it instead of $have\" && CARGO_HOME=/usr/local/cargo rustup toolchain install \"$need\" --profile minimal && export RUSTUP_TOOLCHAIN=\"$need\"; fi && cargo build --release --locked --bin rust-open-ssl && mkdir -p target/release && cp \"$CARGO_TARGET_DIR\"/'release/rust-open-ssl' target/'release/rust-open-ssl'"
     ],
     "env": {
-     "CARGO_HOME": "/app/.layerpack-cargo"
+     "CARGO_HOME": "/root/.cargo",
+     "CARGO_TARGET_DIR": "/root/.cargo-target"
     },
     "image": "rust:1.85.1-bookworm",
     "kind": "image-run",
@@ -110,6 +111,6 @@
   }
  ],
  "warnings": [
-  "crates with system libraries are built inside the rust image with network access"
+  "the build runs inside the rust image with network access"
  ]
 }

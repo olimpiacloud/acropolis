@@ -83,7 +83,7 @@
     "after": null,
     "commands": [
      "uv venv /app/.venv",
-     "uv pip install --python /app/.venv/bin/python -r requirements.txt"
+     "{ uv pip install --python /app/.venv/bin/python -r requirements.txt; } || { command -v g++ >/dev/null && exit 1; echo 'a package has to be compiled: installing g++ and trying again'; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends g++ make pkg-config >/dev/null && uv pip install --python /app/.venv/bin/python -r requirements.txt; }"
     ],
     "env": {
      "PIP_DISABLE_PIP_VERSION_CHECK": "1",

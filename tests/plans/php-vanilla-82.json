@@ -32,6 +32,10 @@
    [
     "IS_LARAVEL",
     "false"
+   ],
+   [
+    "IS_SYMFONY",
+    "false"
    ]
   ],
   "layers": [
@@ -144,7 +148,8 @@
     "from": {
      "files": {
       "Caddyfile": "{\n\tadmin off\n\tpersist_config off\n\tauto_https off\n\t{$CADDY_GLOBAL_OPTIONS}\n\tlog {\n\t\tformat json\n\t\toutput stderr\n\t}\n\tfrankenphp {\n\t\t{$FRANKENPHP_CONFIG}\n\t}\n}\n\n{$CADDY_EXTRA_CONFIG}\n\n:{$PORT:80} {\n\troot * /app\n\tencode zstd br gzip\n\tfile_server {\n\t\thide .git\n\t\thide .env*\n\t}\n\t{$CADDY_SERVER_EXTRA_DIRECTIVES}\n\tphp_server\n}\n",
-      "start-container.sh": "#!/bin/sh\nset -e\nif [ \"$IS_LARAVEL\" = \"true\" ]; then\n  if [ \"$LAYERPACK_SKIP_MIGRATIONS\" != \"true\" ] && [ \"$ACROPOLIS_SKIP_MIGRATIONS\" != \"true\" ] && [ \"$RAILPACK_SKIP_MIGRATIONS\" != \"true\" ]; then\n    php artisan migrate --force\n  fi\n  php artisan storage:link || true\n  php artisan optimize:clear\n  php artisan optimize\nfi\nexec docker-php-entrypoint --config /Caddyfile --adapter caddyfile 2>&1\n"
+      "start-container.sh": "#!/bin/sh\nset -e\nskip() {\n  [ \"$LAYERPACK_SKIP_MIGRATIONS\" = \"true\" ] || [ \"$ACROPOLIS_SKIP_MIGRATIONS\" = \"true\" ] || [ \"$RAILPACK_SKIP_MIGRATIONS\" = \"true\" ]\n}\nif [ \"$IS_LARAVEL\" = \"true\" ]; then\n  skip || php artisan migrate --force\n  php artisan storage:link || true\n  php artisan optimize:clear\n  php artisan optimize\nelif [ \"$IS_SYMFONY\" = \"true\" ]; then\n  if ! skip && php bin/console list --raw 2>/dev/null | grep -q '^doctrine:migrations:migrate'; then\n    php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration\n  fi\n  mkdir -p var/cache var/log\n  php bin/console cache:warmup\nfi\nexec docker-php-entrypoint --config /Caddyfile --adapter caddyfile 2>&1\n",
+      "usr/local/etc/php/conf.d/zz-layerpack.ini": "display_errors = Off\ndisplay_startup_errors = Off\nlog_errors = On\nerror_reporting = E_ALL & ~E_DEPRECATED\nexpose_php = Off\nmemory_limit = -1\npost_max_size = 0\nupload_max_filesize = 0\nsession.upload_progress.enabled = Off\n"
      },
      "type": "inline"
     },

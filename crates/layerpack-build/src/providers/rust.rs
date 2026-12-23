@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const DEFAULT_RUST: &str = "1.89";
+pub const DEFAULT_RUST: &str = "1.98";
 
 #[derive(Clone, Debug)]
 pub struct RustApp {
@@ -23,7 +23,13 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
         Some("2021") => Some("1.84.0"),
         Some("2024") => Some("1.85.1"),
         _ => None,
-    };
+    }
+    // Without a lockfile cargo takes the newest crates, which need a recent compiler. Cargo reads version 4 of the
+    // lockfile since 1.78, whatever the edition.
+    .filter(|v| {
+        std::fs::read_to_string(dir.join("Cargo.lock"))
+            .is_ok_and(|lock| !lock.contains("\nversion = 4\n") || !matches!(*v, "1.30.0" | "1.55.0"))
+    });
     let rust = if let Some(v) = crate::detect::tool_version(dir, "rust") {
         v
     } else if let Some(c) = layerpack_cargo::toolchain_file(dir) {
@@ -59,7 +65,7 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
         }
     };
     let rust = VersionSpec {
-        spec: normalize_channel(&rust.spec),
+        spec: rust.spec.trim().to_string(),
         source: rust.source,
     };
     let (bin, package) = if let Some((b, _)) = env.config("CARGO_BIN") {
@@ -118,13 +124,17 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
     })
 }
 
-fn normalize_channel(spec: &str) -> String {
-    let s = spec.trim();
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() == 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-        return format!("{s}.0");
-    }
-    s.to_string()
+/// `raise-to-crates` for a build inside the rust image: the newest `rust-version` among the locked crates, or the
+/// default compiler when this one cannot even read their manifests.
+fn raise_in_image() -> String {
+    format!(
+        "have=$(rustc --version | cut -d' ' -f2) && \
+         need=$({{ cargo metadata --locked --format-version 1 2>/dev/null || echo '\"rust_version\":\"{DEFAULT_RUST}\"'; }} | \
+         grep -o '\"rust_version\":\"[0-9.]*\"' | cut -d'\"' -f4 | sort -V | tail -1) && \
+         if [ \"$(printf '%s\\n' \"$have\" \"$need\" | sort -V | tail -1)\" != \"$have\" ]; then \
+         echo \"the locked crates need rustc $need: using it instead of $have\" && \
+         CARGO_HOME=/usr/local/cargo rustup toolchain install \"$need\" --profile minimal && export RUSTUP_TOOLCHAIN=\"$need\"; fi"
+    )
 }
 
 const SYSTEM_SYS_CRATES: &[&str] = &[
@@ -154,14 +164,38 @@ fn needs_system_libs(dir: &Path) -> bool {
     }) && !toml.contains("vendored")
 }
 
-fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
+fn has_git_crates(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.lock")).is_ok_and(|l| l.contains("source = \"git+"))
+}
+
+/// Tools that the build scripts of some crates run and neither the rust image nor a host is sure to have.
+fn build_tools(dir: &Path) -> Vec<&'static str> {
+    let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+    // aws-lc-sys lists them too, but ships its own objects and bindings for linux.
+    let packages: Vec<&str> = lock
+        .split("[[package]]")
+        .filter(|p| !p.contains("name = \"aws-lc-sys\""))
+        .collect();
+    [
+        ("cmake", "cmake"),
+        ("prost-build", "protobuf-compiler"),
+        ("bindgen", "libclang-dev"),
+    ]
+    .into_iter()
+    .filter(|(krate, _)| {
+        packages
+            .iter()
+            .any(|p| p.contains(&format!(" \"{krate}\",")) || p.contains(&format!(" \"{krate} ")))
+    })
+    .map(|(_, package)| package)
+    .collect()
+}
+
+fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) -> Result<Plan> {
     let mut b = PlanBuilder::new(name, "rust");
     b.fact("rust", format!("{} ({})", app.rust.spec, app.rust.source));
     b.fact("binary", app.bin.clone());
-    b.fact(
-        "build",
-        "inside rust image (system libraries needed by -sys crates)".to_string(),
-    );
+    b.fact("build", format!("inside rust image ({why})"));
     let tag = match app.rust.spec.as_str() {
         "stable" | "latest" | "" => "1".to_string(),
         v => layerpack_semver::fuzzy_version(v),
@@ -191,15 +225,34 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Pla
         Some(p) => cmd.push_str(&format!(" --package {p}")),
         None => cmd.push_str(&format!(" --bin {}", app.bin)),
     }
+    let raise = dir.join("Cargo.lock").exists() && app.rust.source == "Cargo.toml edition";
+    let mut run = Vec::new();
+    let tools = build_tools(dir);
+    if !tools.is_empty() {
+        run.push(format!(
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {} >/dev/null",
+            tools.join(" ")
+        ));
+    }
+    if raise {
+        run.push(raise_in_image());
+    }
+    run.push(cmd.clone());
+    // Both live in the app's cache, outside the tree that becomes the image.
+    let bin = super::sh_quote(&format!("release/{}", app.bin));
+    run.push(format!(
+        "mkdir -p target/release && cp \"$CARGO_TARGET_DIR\"/{bin} target/{bin}"
+    ));
     let mut run_env = BTreeMap::new();
-    run_env.insert("CARGO_HOME".to_string(), "/app/.layerpack-cargo".to_string());
+    run_env.insert("CARGO_HOME".to_string(), "/root/.cargo".to_string());
+    run_env.insert("CARGO_TARGET_DIR".to_string(), "/root/.cargo-target".to_string());
     run_env.extend(crate::user_env(env));
     b.step(
         "build",
         format!("{cmd} (in {image})"),
         Action::ImageRun {
             image,
-            commands: vec![cmd],
+            commands: vec![run.join(" && ")],
             env: run_env,
             network: true,
             mount_app: true,
@@ -223,7 +276,7 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Pla
     b.step("push", "push image", Action::Push, &["base", "copy-base", "layer-bin"]);
     b.plan
         .warnings
-        .push("crates with system libraries are built inside the rust image with network access".into());
+        .push("the build runs inside the rust image with network access".into());
     b.plan.image.layers = vec!["layer-bin".into()];
     b.plan.image.workdir = Some("/app".into());
     b.plan.image.cmd = Some(vec![format!("/app/bin/{}", app.bin)]);
@@ -234,13 +287,27 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Pla
 
 pub fn plan(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
     if needs_system_libs(dir) {
-        return plan_in_image(app, env, dir, name);
+        return plan_in_image(app, env, dir, name, "system libraries needed by -sys crates");
     }
+    if has_git_crates(dir) {
+        return plan_in_image(app, env, dir, name, "crates from git repositories");
+    }
+    if !build_tools(dir).is_empty() {
+        return plan_in_image(app, env, dir, name, "tools that build scripts run");
+    }
+    let glibc = layerpack_cargo::host_glibc();
+    let Some(base) = layerpack_cargo::runtime_base_for_glibc(glibc) else {
+        return plan_in_image(
+            app,
+            env,
+            dir,
+            name,
+            "the host's glibc is newer than the runtime image's",
+        );
+    };
     let mut b = PlanBuilder::new(name, "rust");
     b.fact("rust", format!("{} ({})", app.rust.spec, app.rust.source));
     b.fact("binary", app.bin.clone());
-    let glibc = layerpack_cargo::host_glibc();
-    let base = layerpack_cargo::runtime_base_for_glibc(glibc)?;
     if let Some((a, c)) = glibc {
         b.fact("host-glibc", format!("{a}.{c}"));
     }
@@ -369,6 +436,9 @@ mod tests {
                 })
                 .collect()
         };
+        if layerpack_cargo::runtime_base_for_glibc(layerpack_cargo::host_glibc()).is_none() {
+            return;
+        }
         let p = crate::plan_app(&dir, &Env::default()).unwrap();
         assert_eq!(cwds(&p), [".", "."]);
         std::fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();

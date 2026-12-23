@@ -1,0 +1,200 @@
+{
+ "app": "php-symfony",
+ "facts": {
+  "framework": "symfony",
+  "php": "8.4"
+ },
+ "image": {
+  "cmd": [
+   "/start-container.sh"
+  ],
+  "entrypoint": [],
+  "env": [
+   [
+    "APP_ENV",
+    "prod"
+   ],
+   [
+    "APP_DEBUG",
+    "0"
+   ],
+   [
+    "LOG_CHANNEL",
+    "stderr"
+   ],
+   [
+    "SERVER_NAME",
+    ":80"
+   ],
+   [
+    "OCTANE_SERVER",
+    "frankenphp"
+   ],
+   [
+    "IS_LARAVEL",
+    "false"
+   ],
+   [
+    "IS_SYMFONY",
+    "true"
+   ]
+  ],
+  "layers": [
+   "layer-system",
+   "layer-config",
+   "layer-app"
+  ],
+  "ports": [
+   80
+  ],
+  "user": null,
+  "workdir": "/app"
+ },
+ "provider": "php",
+ "steps": [
+  {
+   "action": {
+    "image": "dunglas/frankenphp:php8.4-trixie",
+    "kind": "resolve-base"
+   },
+   "deps": [],
+   "id": "base",
+   "name": "resolve dunglas/frankenphp:php8.4-trixie"
+  },
+  {
+   "action": {
+    "kind": "copy-base"
+   },
+   "deps": [
+    "base"
+   ],
+   "id": "copy-base",
+   "name": "copy base layers"
+  },
+  {
+   "action": {
+    "exclude": [
+     "vendor",
+     "**/node_modules"
+    ],
+    "kind": "copy-source"
+   },
+   "deps": [],
+   "id": "source",
+   "name": "copy source"
+  },
+  {
+   "action": {
+    "kind": "toolchain",
+    "parts": [],
+    "spec": "",
+    "tool": "composer"
+   },
+   "deps": [],
+   "id": "composer",
+   "name": "composer"
+  },
+  {
+   "action": {
+    "after": null,
+    "commands": [
+     "install-php-extensions intl pdo_pgsql",
+     "command -v unzip >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git zip unzip ca-certificates >/dev/null)",
+     "composer install --optimize-autoloader --no-scripts --no-interaction --no-dev"
+    ],
+    "env": {
+     "COMPOSER_ALLOW_SUPERUSER": "1",
+     "COMPOSER_HOME": "/tmp/composer"
+    },
+    "image": "@base",
+    "kind": "image-run",
+    "mount_app": true,
+    "network": true,
+    "tools": [
+     "composer"
+    ]
+   },
+   "deps": [
+    "source",
+    "base",
+    "composer"
+   ],
+   "id": "php-setup",
+   "name": "php extensions + composer install"
+  },
+  {
+   "action": {
+    "dest": "",
+    "from": {
+     "exclude": [
+      "var/cache",
+      "var/log",
+      "var/lib/apt/lists",
+      "root"
+     ],
+     "include": [],
+     "step": "php-setup",
+     "type": "upper"
+    },
+    "kind": "layer"
+   },
+   "deps": [
+    "php-setup"
+   ],
+   "id": "layer-system",
+   "name": "layer PHP extensions"
+  },
+  {
+   "action": {
+    "dest": "",
+    "from": {
+     "files": {
+      "Caddyfile": "{\n\tadmin off\n\tpersist_config off\n\tauto_https off\n\t{$CADDY_GLOBAL_OPTIONS}\n\tlog {\n\t\tformat json\n\t\toutput stderr\n\t}\n\tfrankenphp {\n\t\t{$FRANKENPHP_CONFIG}\n\t}\n}\n\n{$CADDY_EXTRA_CONFIG}\n\n:{$PORT:80} {\n\troot * /app/public\n\tencode zstd br gzip\n\tfile_server {\n\t\thide .git\n\t\thide .env*\n\t}\n\t{$CADDY_SERVER_EXTRA_DIRECTIVES}\n\tphp_server\n}\n",
+      "start-container.sh": "#!/bin/sh\nset -e\nskip() {\n  [ \"$LAYERPACK_SKIP_MIGRATIONS\" = \"true\" ] || [ \"$ACROPOLIS_SKIP_MIGRATIONS\" = \"true\" ] || [ \"$RAILPACK_SKIP_MIGRATIONS\" = \"true\" ]\n}\nif [ \"$IS_LARAVEL\" = \"true\" ]; then\n  skip || php artisan migrate --force\n  php artisan storage:link || true\n  php artisan optimize:clear\n  php artisan optimize\nelif [ \"$IS_SYMFONY\" = \"true\" ]; then\n  if ! skip && php bin/console list --raw 2>/dev/null | grep -q '^doctrine:migrations:migrate'; then\n    php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration\n  fi\n  mkdir -p var/cache var/log\n  php bin/console cache:warmup\nfi\nexec docker-php-entrypoint --config /Caddyfile --adapter caddyfile 2>&1\n",
+      "usr/local/etc/php/conf.d/zz-layerpack.ini": "display_errors = Off\ndisplay_startup_errors = Off\nlog_errors = On\nerror_reporting = E_ALL & ~E_DEPRECATED\nexpose_php = Off\nmemory_limit = -1\npost_max_size = 0\nupload_max_filesize = 0\nsession.upload_progress.enabled = Off\n"
+     },
+     "type": "inline"
+    },
+    "kind": "layer"
+   },
+   "deps": [],
+   "id": "layer-config",
+   "name": "layer Caddyfile + start script"
+  },
+  {
+   "action": {
+    "dest": "app",
+    "from": {
+     "exclude": [
+      "**/node_modules"
+     ],
+     "path": ".",
+     "type": "work-dir"
+    },
+    "kind": "layer"
+   },
+   "deps": [
+    "php-setup"
+   ],
+   "id": "layer-app",
+   "name": "layer app"
+  },
+  {
+   "action": {
+    "kind": "push"
+   },
+   "deps": [
+    "base",
+    "copy-base",
+    "layer-system",
+    "layer-config",
+    "layer-app"
+   ],
+   "id": "push",
+   "name": "push image"
+  }
+ ],
+ "warnings": [
+  "PHP extensions and composer packages are installed with network access inside the base image"
+ ]
+}

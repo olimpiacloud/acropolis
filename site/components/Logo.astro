@@ -3,13 +3,7 @@ import BlumeLogo from "blume/components/layout/Logo.astro";
 import data from "blume:data";
 
 const { logo, locale, ...rest } = Astro.props;
-const defaultLocale = data.config.i18n?.defaultLocale;
-const prefix = locale && locale !== defaultLocale ? `/${locale}` : "";
-const product = logo?.text ?? "";
+const prefix = locale && locale !== data.config.i18n?.defaultLocale ? `/${locale}` : "/";
 ---
 
-<span class="family-brand">
-  <BlumeLogo {...rest} logo={logo && { ...logo, href: prefix || "/" }} />
-  {product !== "Olimpia" && <span class="family-by">by Olimpia</span>}
-  {product === "Layerpack" && <a class="family-badge" href={`${prefix}/introduction#status`}>Experimental</a>}
-</span>
+<BlumeLogo {...rest} logo={logo && { ...logo, href: prefix }} />

@@ -2,6 +2,7 @@
  "app": "node-angular",
  "facts": {
   "framework": "angular",
+  "install-scripts": "esbuild, @parcel/watcher, esbuild, lmdb, msgpackr-extract",
   "node": "lts (default)",
   "package-manager": "npm",
   "runtime": "static site from dist/node-angular/browser served by caddy"
@@ -168,6 +169,8 @@
   }
  ],
  "warnings": [
+  "the start command uses @angular/cli, a development dependency, so the image keeps all of them: move it to dependencies for a smaller image",
+  "install scripts of esbuild, @parcel/watcher, esbuild, lmdb, msgpackr-extract run with network access (policy: all); set LAYERPACK_INSTALL_SCRIPTS=none to disable",
   "the build step runs with network access like docker build; set LAYERPACK_HERMETIC_BUILD=1 to run it without network"
  ]
 }

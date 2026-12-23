@@ -82,7 +82,7 @@
    "action": {
     "after": null,
     "commands": [
-     "uv sync --locked --no-dev --no-editable"
+     "{ uv sync --locked --no-dev --no-editable; } || { command -v g++ >/dev/null && exit 1; echo 'a package has to be compiled: installing g++ and trying again'; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends g++ make pkg-config >/dev/null && uv sync --locked --no-dev --no-editable; }"
     ],
     "env": {
      "PIP_DISABLE_PIP_VERSION_CHECK": "1",

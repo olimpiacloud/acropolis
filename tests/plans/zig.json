@@ -1,0 +1,3 @@
+{
+ "error": "error: could not detect how to build zig: no file of a supported language, such as package.json, go.mod or requirements.txt"
+}

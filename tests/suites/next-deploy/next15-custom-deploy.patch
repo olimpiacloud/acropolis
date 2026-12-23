@@ -1,8 +1,8 @@
 diff --git a/test/lib/next-modes/next-deploy.ts b/test/lib/next-modes/next-deploy.ts
-index ebe8281..775b129 100644
+index aa3cb6d..476b497 100644
 --- a/test/lib/next-modes/next-deploy.ts
 +++ b/test/lib/next-modes/next-deploy.ts
-@@ -25,6 +25,11 @@ export class NextDeployInstance extends NextInstance {
+@@ -50,6 +50,11 @@ export class NextDeployInstance extends NextInstance {
      super.setup(parentSpan)
      await super.createTestDir({ parentSpan, skipInstall: true })
  
@@ -12,9 +12,9 @@ index ebe8281..775b129 100644
 +    }
 +
      await this.writeMirrorNpmrcIfNecessary()
-     // ensure Vercel CLI is installed
-     try {
-@@ -211,6 +216,57 @@ export class NextDeployInstance extends NextInstance {
+ 
+     await this.pinNodeVersion()
+@@ -245,6 +250,57 @@ export class NextDeployInstance extends NextInstance {
      return this._cliOutput || ''
    }
  

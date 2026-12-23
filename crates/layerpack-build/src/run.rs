@@ -311,6 +311,27 @@ fn save_node_caches(cache: &Path, cwd: &Path) {
     }
 }
 
+/// V8's bytecode of the modules that builds load (bundlers, tsc). Node never deletes entries, and a build that runs
+/// its own output adds new ones every time.
+fn trim_compile_cache(dir: &Path) {
+    const MAX: u64 = 64 << 20;
+    let size = |dir: &Path| -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_dir(e.path()).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    };
+    if size(dir) > MAX {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn find_node_modules(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
@@ -1202,7 +1223,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         );
                     }
                     let pj = crate::detect::read_package_json(&ctx.opts.app_dir)?;
-                    let ws = layerpack_npm::yarn::expand_workspaces(&ctx.opts.app_dir, &pj);
+                    let mut ws = layerpack_npm::yarn::expand_workspaces(&ctx.opts.app_dir, &pj);
+                    for (name, dir) in crate::providers::node::local_packages(&ctx.opts.app_dir, &ctx.opts.app_dir, &pj)
+                    {
+                        // Like npm: its dependencies, not its devDependencies, under the name the app gives it.
+                        let mut local = crate::detect::read_package_json(&ctx.opts.app_dir.join(&dir))?;
+                        if let Some(m) = local.as_object_mut() {
+                            m.remove("devDependencies");
+                            m.insert("name".into(), name.into());
+                        }
+                        ws.push((dir, local));
+                    }
                     layerpack_npm::resolve::plan_without_lockfile(&ctx.fetcher, &pj, &ws, &opts).await?
                 }
             };
@@ -1229,9 +1260,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let app = ctx.opts.app_dir.clone();
             let src = ctx.src.clone();
             let ex = with_config_excludes(ctx, exclude);
+            // Only cargo looks at them.
+            let rust = ctx.plan.facts.contains_key("rust");
+            let times = ctx.cache.as_ref().filter(|_| rust).map(|c| c.dir.join("src.times"));
             let n = tokio::task::spawn_blocking(move || {
                 let ig = Ignore::load(&app, &ex);
-                source::copy_tree(&app, &src, &ig)
+                let n = source::copy_tree(&app, &src, &ig)?;
+                if let Some(times) = times {
+                    source::keep_times(&src, &times)?;
+                }
+                Ok::<_, anyhow::Error>(n)
             })
             .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB", n as f64 / 1e6));
@@ -1484,6 +1522,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             full_env.insert("TMPDIR".into(), tmp.to_string_lossy().into_owned());
             full_env.insert("LANG".into(), "C.UTF-8".into());
             full_env.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+            // Nx kills the pid its daemon left on disk, which in the next step's PID namespace is another process.
+            full_env.insert("NX_DAEMON".into(), "false".into());
+            if tools.iter().any(|t| t.name == "npm:pnpm") {
+                // node_modules comes from Layerpack, so pnpm must not check or reinstall it. A file because Turborepo
+                // does not pass the variables on to its tasks.
+                let config = home.join(".config/pnpm");
+                std::fs::create_dir_all(&config)?;
+                std::fs::write(config.join("config.yaml"), "verifyDepsBeforeRun: false\n")?;
+                std::fs::write(config.join("rc"), "verify-deps-before-run=false\n")?;
+            }
             let pnpm_hoisted = ctx.src.join("node_modules/.pnpm/node_modules");
             if pnpm_hoisted.is_dir() {
                 full_env.insert("NODE_PATH".into(), pnpm_hoisted.to_string_lossy().into_owned());
@@ -1528,6 +1576,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     node.bin_dir.join("node").to_string_lossy().into_owned(),
                 );
                 full_env.insert("INIT_CWD".into(), cwd_path.to_string_lossy().into_owned());
+                if ctx.cache.is_some() {
+                    let compiled = ctx.cache_path("node-compile");
+                    trim_compile_cache(&compiled);
+                    full_env.insert("NODE_COMPILE_CACHE".into(), compiled.to_string_lossy().into_owned());
+                }
             }
             for (k, v) in env {
                 full_env.insert(k.clone(), ctx.subst(v));
@@ -1659,6 +1712,8 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         ("nuget", "/root/.nuget"),
                         ("hex", "/root/.hex"),
                         ("mix", "/root/.mix"),
+                        ("image-cargo-home", "/root/.cargo"),
+                        ("image-cargo-target", "/root/.cargo-target"),
                         ("gem-cache", "/usr/local/bundle/cache"),
                     ] {
                         let host = c.dir.join(name);
@@ -1669,6 +1724,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                             readonly: false,
                         });
                     }
+                    trim_compile_cache(&c.dir.join("root-cache/node-compile"));
+                    full_env
+                        .entry("NODE_COMPILE_CACHE".into())
+                        .or_insert_with(|| "/root/.cache/node-compile".into());
                     if full_env.contains_key("UV_CACHE_DIR") {
                         full_env.insert("UV_CACHE_DIR".into(), "/root/.cache/uv".into());
                     }
@@ -1894,9 +1953,44 @@ pub fn patched_dependencies(app_dir: &Path) -> Vec<(String, String)> {
             }
         }
     }
+    if uses_patch_package(app_dir) {
+        let files = std::fs::read_dir(app_dir.join("patches"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        out.extend(
+            files
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter_map(|f| Some((patch_package_spec(&f)?, format!("patches/{f}")))),
+        );
+    }
     out.sort();
     out.dedup();
     out
+}
+
+/// `patch-package` in an install script, with its default directory.
+pub fn uses_patch_package(app_dir: &Path) -> bool {
+    let Ok(pj) = crate::detect::read_package_json(app_dir) else {
+        return false;
+    };
+    ["install", "postinstall", "prepare"]
+        .iter()
+        .filter_map(|k| pj.get("scripts")?.get(k)?.as_str())
+        .any(|s| s.contains("patch-package") && !s.contains("--patch-dir"))
+}
+
+/// `@scope+name+1.2.3.patch`, `outer++inner+1.2.3.patch` or `name+1.2.3+001+reason.patch` as `name@version`.
+fn patch_package_spec(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(".patch")?;
+    let last = stem.rsplit("++").next()?;
+    let parts: Vec<&str> = last.split('+').collect();
+    let at = parts
+        .iter()
+        .skip(1)
+        .position(|p| p.starts_with(|c: char| c.is_ascii_digit()))?
+        + 1;
+    Some(format!("{}@{}", parts[..at].join("/"), parts[at]))
 }
 
 fn apply_patched_dependencies(app_dir: &Path, plan: &InstallPlan, root: &Path) -> Result<Vec<String>> {
@@ -1907,6 +2001,7 @@ fn apply_patched_dependencies(app_dir: &Path, plan: &InstallPlan, root: &Path) -
             .and_then(|b| Ok(String::from_utf8(b)?))
             .with_context(|| format!("reading patch {file} for {spec}"))?;
         let (name, version) = layerpack_npm::patch::targets(&spec);
+        let diff = layerpack_npm::patch::relative_to_package(&diff, &name);
         let mut applied = 0;
         for p in plan
             .packages
@@ -2099,6 +2194,9 @@ async fn run_lifecycle(
                     .to_string_lossy()
                     .into_owned(),
             );
+            // Browsers and git hooks that only tests and developers use.
+            env.entry("CYPRESS_INSTALL_BINARY".into()).or_insert_with(|| "0".into());
+            env.entry("HUSKY".into()).or_insert_with(|| "0".into());
             env.insert(
                 "npm_config_user_agent".to_string(),
                 format!("npm/10 node/v{} linux x64", node.version),
@@ -2481,6 +2579,12 @@ async fn write_oci_layout(
     }
     let index =
         serde_json::json!({ "schemaVersion": 2, "mediaType": layerpack_oci::image::MT_OCI_INDEX, "manifests": [desc] });
+    // Docker without the containerd image store reads this file and not index.json.
+    let docker = serde_json::json!([{
+        "Config": format!("blobs/{}", a.config_digest.replace(':', "/")),
+        "RepoTags": ctx.opts.target.as_ref().map(|t| vec![t.to_string()]),
+        "Layers": blobs.iter().map(|(hex, _)| format!("blobs/sha256/{hex}")).collect::<Vec<_>>(),
+    }]);
     let manifest = a.manifest.clone();
     let config = a.config.clone();
     let manifest_hex = a.manifest_digest.trim_start_matches("sha256:").to_string();
@@ -2497,6 +2601,7 @@ async fn write_oci_layout(
         tw.dir("blobs/sha256", 0o755)?;
         tw.file_bytes("oci-layout", 0o644, br#"{"imageLayoutVersion":"1.0.0"}"#)?;
         tw.file_bytes("index.json", 0o644, serde_json::to_vec(&index)?.as_slice())?;
+        tw.file_bytes("manifest.json", 0o644, serde_json::to_vec(&docker)?.as_slice())?;
         tw.file_bytes(&format!("blobs/sha256/{manifest_hex}"), 0o644, &manifest)?;
         tw.file_bytes(&format!("blobs/sha256/{config_hex}"), 0o644, &config)?;
         let mut seen = std::collections::HashSet::new();
@@ -2947,6 +3052,19 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_package_file_names() {
+        for (file, spec) in [
+            ("ms+2.1.3.patch", "ms@2.1.3"),
+            ("@scope+name+1.0.0-rc.1.patch", "@scope/name@1.0.0-rc.1"),
+            ("outer++@s+inner+4.5.6.patch", "@s/inner@4.5.6"),
+            ("ms+2.1.3+001+reason.patch", "ms@2.1.3"),
+        ] {
+            assert_eq!(patch_package_spec(file).as_deref(), Some(spec));
+        }
+        assert_eq!(patch_package_spec("README.md"), None);
+    }
 
     #[test]
     fn toolchain_versions_cannot_leave_the_toolchains_dir() {

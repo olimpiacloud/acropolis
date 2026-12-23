@@ -1,0 +1,179 @@
+name: suites
+
+# Other builders' published tests, at the revisions in tests/suites/upstream.json: every case builds an image, runs
+# it with docker and checks its output or an HTTP request. A failure that is not in tests/suites/known-failures.json
+# fails the job.
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.lock"
+      - "scripts/*suite*"
+      - "tests/suites/**"
+      - ".github/workflows/suites.yml"
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      e2e: ${{ steps.matrix.outputs.e2e }}
+      next: ${{ steps.matrix.outputs.next }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --profile fast --locked --bin layerpack
+        env:
+          CARGO_INCREMENTAL: "0"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layerpack
+          path: target/fast/layerpack
+          if-no-files-found: error
+          retention-days: 7
+      - id: matrix
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          e2e = {"railpack": 8, "nixpacks": 2, "smoke": 2, "own": 2, "techempower": 8}
+          following = {"16.5.3": 5, "15.5.31": 2}
+          rows = lambda m, k: [{k: n, "shard": f"{i}/{t}", "id": f"{n}-{i}"} for n, t in m.items() for i in range(1, t + 1)]
+          print("e2e=" + json.dumps(rows(e2e, "suite")))
+          print("next=" + json.dumps(rows(following, "version")))
+          PY
+
+  e2e:
+    name: ${{ matrix.suite }} (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.e2e) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layerpack
+          path: ${{ runner.temp }}/bin
+      - name: Free disk space
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/layerpack"
+          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          df -h /
+      - name: Run the cases
+        env:
+          SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
+          ID: ${{ matrix.id }}
+          LAYERPACK_EXT: ${{ runner.temp }}/ext
+        run: |
+          examples=$(scripts/suite.sh "$SUITE")
+          mkdir -p results
+          # TechEmpower's many known failures would all run twice.
+          retry=--retry; [ "$SUITE" != techempower ] || retry=
+          sudo -E "$RUNNER_TEMP/bin/layerpack" --home /var/lib/layerpack-e2e \
+            e2e --examples "$examples" --shard "$SHARD" --jobs 2 $retry --out "results/$ID.jsonl" || true
+          sudo chown -R "$USER" results
+          test -s "results/$ID.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.suite }}-${{ matrix.id }}
+          path: results
+          retention-days: 14
+
+  next:
+    name: next ${{ matrix.version }} (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.next) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layerpack
+          path: ${{ runner.temp }}/bin
+      - name: Free disk space
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/layerpack"
+          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          sudo npm install -g corepack@latest
+          df -h /
+      - name: Run Next.js' deploy tests
+        env:
+          VERSION: ${{ matrix.version }}
+          SHARD: ${{ matrix.shard }}
+          SAMPLE: ${{ startsWith(matrix.version, '16') && '100' || '40' }}
+          LAYERPACK_EXT: ${{ runner.temp }}/ext
+          CONCURRENCY: "2"
+        run: |
+          mkdir -p tests/results
+          sudo -E env "PATH=$PATH" LAYERPACK_BIN="$RUNNER_TEMP/bin/layerpack" tests/suites/next-deploy/run.sh "$VERSION"
+          sudo chown -R "$USER" tests/results
+          rm -f tests/results/*.logs/layerpack tests/results/*.logs/baseline.env
+          ls tests/results/*.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: results-next-${{ matrix.version }}-${{ matrix.id }}
+          path: tests/results
+          retention-days: 14
+
+  report:
+    name: report
+    needs: [build, e2e, next]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results-*
+          path: results
+      - name: Compare with the known failures
+        run: |
+          failed=0
+          for suite in $(find results -maxdepth 1 -name 'results-*' -printf '%f\n' | sed -E 's/^results-(.*)-[^-]+-[0-9]+$/\1/' | sort -u); do
+            mapfile -t files < <(find results -path "results/results-$suite-*" -name '*.jsonl' | sort)
+            python3 scripts/suite-report.py "$suite" "${files[@]}" >> "$GITHUB_STEP_SUMMARY" || failed=1
+          done
+          exit $failed

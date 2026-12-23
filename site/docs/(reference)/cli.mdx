@@ -1,162 +1,108 @@
 ---
-title: CLI reference
-description: Every layerpack command and flag with its default, plus environment variables, output, events, info.json and exit codes.
+title: CLI
+description: Every command, flag, event and exit code.
 sidebar:
-  label: CLI
   icon: square-terminal
 ---
 
-:::caution[Experimental]
-This reference matches Layerpack v0.3.1. Commands, flags, output and exit codes can change between `0.x` releases: check the [changelog](/changelog) before upgrading.
-:::
-
 ```bash
-layerpack [--events human|json|quiet] [--home DIR] [--mirror REGISTRY=MIRROR] <command> [options]
-layerpack --help
-layerpack --version
+layerpack [--events MODE] [--home DIR] [--mirror REGISTRY=MIRROR] <command> [options]
 ```
 
-Commands: [`build`](#build), [`plan`](#plan), [`inspect`](#inspect), [`cache`](#cache), [`prewarm`](#prewarm) and [`gc`](#gc). `layerpack <command> --help` lists the flags of one command. The binary also has hidden commands for the project's own benchmark and e2e harness (`bench`, `report`, `e2e`); they are not covered here and are not a stable interface.
+## Global options
 
-## Global flags
+| option | default | what it does |
+| --- | --- | --- |
+| `--events MODE` | `human` | Progress on stderr: `human` for people, `json` for one [event](#events) per line, `quiet` for nothing. |
+| `--home DIR` | `~/.cache/layerpack` | Where toolchains and caches live. Also `LAYERPACK_HOME`. |
+| `--mirror REGISTRY=MIRROR` | | Uses a mirror, such as `docker.io=mirror.example.com`. Can be repeated. Also `LAYERPACK_MIRRORS`, separated by commas. |
 
-Global flags go before or after the command.
-
-| flag | default | environment | what it does |
-| --- | --- | --- | --- |
-| `--events MODE` | `human` | | `human`: readable progress lines on stderr. `json`: one JSON event per stderr line. `quiet`: no events. See [Events](#events). |
-| `--home DIR` | `$XDG_CACHE_HOME/layerpack`, else `$HOME/.cache/layerpack` | `LAYERPACK_HOME` | Store, toolchains, image rootfs and per-app caches. |
-| `--mirror REGISTRY=MIRROR` | none | `LAYERPACK_MIRRORS` | Registry mirror, such as `docker.io=mirror.example.com`. Repeatable or comma-separated. |
+Without a mirror, if Docker Hub doesn't answer Layerpack uses `mirror.gcr.io`.
 
 ## build
 
-Builds the app in a directory and writes the image. Needs root.
+Builds the app and writes the image. Needs root.
 
 ```bash
 layerpack build [DIR] [options]
 ```
 
-| argument or flag | default | what it does |
+| option | default | what it does |
 | --- | --- | --- |
-| `DIR` | `.` | App directory. |
-| `-t`, `--tag REF` | none | Push the image to this reference. |
-| `--oci FILE` | none | Write an OCI image layout tar that `docker load`, `skopeo` and `regctl image import` accept. |
-| `--info FILE` | none | Write a JSON summary, also when the build fails. See [info.json](#info-json). |
-| `-e`, `--env KEY=VALUE` | none | App variable. Repeatable. `KEY` cannot be empty; the value can. See [Configuration](/configuration#variables). |
-| `--config FILE` | `layerpack.json`, else `railpack.json` | Config file, relative to the app directory and inside it. Same as `-e LAYERPACK_CONFIG_FILE=FILE`. |
-| `--compression CODEC` | `zstd` | Layer compression: `zstd` (`zst`), `gzip` (`gz`) or `none` (`tar`). Use `gzip` for runtimes older than Docker 23 or containerd 1.5. |
-| `--level N` | `0` (codec default) | Compression level. For gzip, values above 9 are rejected. |
-| `--hermetic on\|off` | `on` | `off` runs host steps as plain host processes, with no namespaces, seccomp filter or read-only filesystem; host steps the plan marks as offline (such as Go and Rust builds) then fail. Steps inside an official image's rootfs keep their isolation either way. With `on`, the build fails if the host cannot create network namespaces. |
-| `--concurrency N` | `64` | Parallel downloads. Must be at least 1. |
-| `--keep-work` | off | Keep the work directory after the build, for debugging. |
+| `-t`, `--tag REF` | | Pushes the image to this reference. |
+| `--oci FILE` | | Writes the image to a tar for `docker load`, `skopeo` or `regctl`. |
+| `--info FILE` | | Writes a summary in JSON, also if the build fails. See [info.json](#info-json). |
+| `-e`, `--env KEY=VALUE` | | Variable for the build. Can be repeated. |
+| `--config FILE` | `layerpack.json` or `railpack.json` | Another configuration file, inside the app. |
+| `--compression CODEC` | `zstd` | `zstd`, `gzip` or `none`. Docker older than 23 needs `gzip`. |
+| `--level N` | the codec's | Compression level. |
+| `--concurrency N` | `64` | Parallel downloads. |
+| `--hermetic on\|off` | `on` | `off` runs the steps [without isolation](/security#build-steps). |
+| `--keep-work` | | Leaves the working folder, to look into a problem. |
 
-Output on stdout, unless `--events json`: `REF@DIGEST` with `-t`, otherwise `DIGEST`. With `--events json` the `build_finished` event carries `image` and `digest`.
+On stdout it prints `REF@DIGEST`, or only the digest without `-t`. With `--events json` they come in the `build_finished` event. The image is for the architecture of the machine that builds it.
 
 ## plan
 
-Prints what `build` would do without building: provider, toolchains, steps and the runtime image. Runs without root.
+Prints what `build` would do. Does not need root.
 
 ```bash
-layerpack plan [DIR] [options]
+layerpack plan [DIR] [-e KEY=VALUE] [--json]
 ```
 
-| argument or flag | default | what it does |
-| --- | --- | --- |
-| `DIR` | `.` | App directory. |
-| `-e`, `--env KEY=VALUE` | none | App variable, as in `build`. Repeatable. |
-| `--json` | off | Print the plan as JSON instead of text. |
+To use another configuration file, pass `-e LAYERPACK_CONFIG_FILE=FILE`.
 
-`plan` has no `--config`: to plan with the config file a build gets through `--config FILE`, pass `-e LAYERPACK_CONFIG_FILE=FILE`.
+With `--json` it prints one object: `app`, `provider`, `facts`, `steps`, `image` (`layers`, `workdir`, `env`, `cmd`, `entrypoint`, `ports`, `user`), `warnings` and `hash`. There are [examples](https://github.com/olimpiacloud/layerpack/tree/main/tests/plans) in the repository.
 
-`--json` prints one pretty-printed object on stdout with the keys `app`, `provider`, `facts` (detected facts such as `framework` or `package-manager`), `steps` (each with `id`, `name`, `action` and `deps`), `image` (`layers`, `workdir`, `env`, `cmd`, `entrypoint`, `ports`, `user`), `warnings` and `hash`. The repo keeps the plan of each of the 131 Railpack examples in [`tests/plans`](https://github.com/olimpiacloud/layerpack/tree/main/tests/plans) as examples.
+## cache
+
+Takes an app's cache in or out as a file.
+
+```bash
+layerpack cache export FILE [--key KEY]
+layerpack cache import FILE [--key KEY]
+```
+
+`KEY` is `LAYERPACK_CACHE_KEY` if it is not given. Characters other than letters, digits, `-` and `_` count as `_`: `team/app` and `team_app` are the same cache.
+
+## prewarm
+
+Downloads toolchains ahead of time.
+
+```bash
+layerpack prewarm [--tools node:lts,go:latest,python:3.13]
+```
+
+## gc
+
+Deletes the oldest content of the home until it fits.
+
+```bash
+layerpack gc --max-size 20G
+```
+
+It keeps what running builds are using.
 
 ## inspect
 
-Resolves an image reference for the host platform and prints JSON with `reference`, `digest`, `manifest` and `config`.
+Prints the digest, the manifest and the configuration of an image.
 
 ```bash
 layerpack inspect node:22-bookworm-slim
 ```
 
-| argument | what it does |
-| --- | --- |
-| `REFERENCE` | Image reference. Required. |
+## Variables
 
-## cache
-
-Exports or imports the per-app cache as a `tar.zst`, to keep it between ephemeral builders.
-
-```bash
-layerpack cache export FILE --key KEY
-layerpack cache import FILE --key KEY
-```
-
-| argument or flag | default | what it does |
-| --- | --- | --- |
-| `export` or `import` | | Action. Required. |
-| `FILE` | | Cache file to write or read. Required. |
-| `--key KEY` | `LAYERPACK_CACHE_KEY` | Per-app cache key. Required, and cannot be empty. Must match the key the build used, with the same home. |
-
-Output on stdout: `cache KEY: exported 12.3 MB to FILE in 1.2s` (or `imported ... from FILE`).
-
-## prewarm
-
-Downloads toolchains into the home ahead of time.
-
-```bash
-layerpack prewarm [--tools LIST]
-```
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `--tools LIST` | `node:lts,node:22,node:24,go:latest,bun:latest,uv:latest` | Comma-separated `tool:version` list. A tool without a version means `latest`. `python` is accepted. |
-
-## gc
-
-Trims the home down to a size.
-
-```bash
-layerpack gc --max-size SIZE
-```
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `--max-size SIZE` | | Target size. Required. A number with an optional `K`, `M`, `G` or `T` suffix (powers of 1024), such as `20G`. |
-
-Entries in use by running builds are kept; while builds run, only entries idle for over an hour are removed. Output on stdout: `gc: 25.10 GB -> 19.80 GB, 312 entries removed`, with `(builds running: only entries idle for over 1h)` when other builds were running.
-
-## Environment variables
-
-Read from the environment of the `layerpack` process. App settings (`LAYERPACK_BUILD_CMD`, `LAYERPACK_NODE_VERSION` and the rest) are in [Configuration](/configuration#variables).
+Those of an app are in [Configuration](/configuration#variables), and those of the machine [below them](/configuration#settings-of-the-machine). For registries:
 
 | variable | what it does |
 | --- | --- |
-| `LAYERPACK_HOME` | Same as `--home`. |
-| `LAYERPACK_MIRRORS` | Same as `--mirror`, comma-separated. |
-| `LAYERPACK_CACHE_KEY` | Per-app cache key for `build`, and the default `--key` of `cache`. Without it, a build uses a hash of the app path. Characters other than letters, digits, `-` and `_` become `_` in the cache directory name, so `team/app` and `team_app` share a cache: keep keys unique after that. |
-| `LAYERPACK_CACHE_MAX` | After each build, trim the home to this size, like `gc`. |
-| `LAYERPACK_NO_CACHE` | Build without the per-app cache. |
-| `LAYERPACK_BUILD_TIMEOUT` | Whole-build timeout; 1 h by default. |
-| `LAYERPACK_STEP_TIMEOUT` | Timeout for each step. |
-| `LAYERPACK_BUILD_ID` | Build id written in every JSON event. Generated when unset. |
-| `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` allows private hosts and `http://` for what Layerpack downloads itself. |
-| `LAYERPACK_REGISTRY`, `LAYERPACK_REGISTRY_USER`, `LAYERPACK_REGISTRY_PASSWORD` | Credentials for one registry host. |
-| `DOCKER_CONFIG` | Directory of the Docker `config.json` whose `auths` entries are used as registry credentials; `~/.docker` by default. |
-| `XDG_CACHE_HOME`, `HOME` | Used for the default home. Only absolute values count. |
-
-Settings in the [operator settings](/configuration#operator-settings) list are ignored when they come through `-e` or the config file.
+| `LAYERPACK_REGISTRY`, `LAYERPACK_REGISTRY_USER`, `LAYERPACK_REGISTRY_PASSWORD` | Credentials for one registry. |
+| `DOCKER_CONFIG` | Folder with Docker's `config.json`. By default, `~/.docker`. |
 
 ## Events
 
-`--events` controls what goes to stderr. With `human`, each event is a line prefixed with the seconds since start. With `json`, each line is one JSON object with these fields plus the event's own:
-
-| field | meaning |
-| --- | --- |
-| `v` | Schema version, currently `1`. |
-| `build_id` | `LAYERPACK_BUILD_ID`, or a generated id. |
-| `ts` | Unix time in milliseconds. |
-| `t` | Milliseconds since the process started. |
-| `type` | Event type, below. |
+With `--events json`, each line has `v` (version of the format, `1`), `build_id`, `ts` (time in milliseconds), `t` (milliseconds since the start), `type`, and the fields of its type:
 
 | `type` | fields |
 | --- | --- |
@@ -173,11 +119,9 @@ Settings in the [operator settings](/configuration#operator-settings) list are i
 | `build_finished` | `ms`, `image`, `digest` |
 | `build_failed` | `ms`, `class`, `exit_code`, `error` |
 
-A failed run ends with `build_failed`. In `human` and `quiet` modes a failure also prints `error: ...` and `error class: CLASS (exit N)` on stderr; in `json` mode stderr has only JSON lines.
+A build that fails ends with `build_failed`.
 
 ## info.json [#info-json]
-
-`build --info FILE` writes this JSON, on success and on failure:
 
 | key | meaning |
 | --- | --- |
@@ -196,12 +140,12 @@ A failed run ends with `build_failed`. In `human` and `quiet` modes a failure al
 
 ## Exit codes
 
-| code | class | meaning | what to do |
-| --- | --- | --- | --- |
-| `0` | | Success. | |
-| `1` | `user` | The app's own build failed, including build and step timeouts. | Show the log, don't retry. |
-| `70` | `internal` | Layerpack bug, including a panic. | Fall back to another builder and report it. |
-| `75` | `infra` | Infrastructure: network, registry, disk, out of memory, a step killed by SIGKILL or exiting with code 137, or the build interrupted by SIGTERM or SIGINT while its steps run (before that, during planning, the signal ends the process without `75`). | Retry once. |
-| `78` | `config` | The app cannot be built as configured: unsupported stack or config, paths outside the app, private registries. | Fall back to another builder or show the error. |
+| code | `errorClass` | what happened |
+| --- | --- | --- |
+| `0` | | It worked. |
+| `1` | `user` | The app's own build failed or took too long. |
+| `70` | `internal` | A bug in Layerpack. |
+| `75` | `infra` | Network, registry, disk or memory, or the build was interrupted. |
+| `78` | `config` | Layerpack can't build the app as it is. |
 
-The class comes from the error: a step command killed by SIGKILL or exiting with code 137 (usually out of memory) is `infra`, and any other non-zero exit or signal, SIGTERM and SIGSEGV included, is `user`; other errors are matched against known messages (network errors and registry rate limits and 5xx answers are `infra`; unsupported stacks, invalid config, paths outside the app and private registries are `config`), and anything unrecognized is `internal`, such as a registry that answers a token request with `403 Forbidden`. These classes apply to every command. Invalid arguments are rejected by the argument parser before anything runs, with a usage message.
+[Usage](/usage#read-the-result-from-a-script) says what to do with each one.

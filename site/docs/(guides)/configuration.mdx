@@ -1,15 +1,15 @@
 ---
 title: Configuration
-description: Configure a build with layerpack.json or railpack.json and with LAYERPACK_ or RAILPACK_ variables.
+description: Change what Layerpack detects, with a file or with variables.
 sidebar:
   icon: settings
 ---
 
-Most apps need no configuration: Layerpack detects the provider from the repo, with the same precedence as Railpack (Go, Rust, Python, Java and others win over a `package.json`). When detection needs help, there are two ways to steer it.
+Most apps need nothing. When the plan is wrong, correct only the part that is wrong and run `layerpack plan` again.
 
-## Config file
+## File
 
-Layerpack reads `layerpack.json`, or `railpack.json` if there is none, from the app directory. `--config` (or the `CONFIG_FILE` variable) picks another file, which must stay inside the app directory. The file is JSON (JSON5 is accepted) and follows Railpack's schema:
+`layerpack.json`, at the root of the app:
 
 ```json layerpack.json
 {
@@ -20,41 +20,57 @@ Layerpack reads `layerpack.json`, or `railpack.json` if there is none, from the 
   },
   "deploy": {
     "startCommand": "node dist/server.js",
-    "aptPackages": ["ffmpeg"],
-    "paths": ["dist"]
+    "aptPackages": ["ffmpeg"]
   }
 }
 ```
 
-Supported keys: `provider`, `packages`, `buildAptPackages`, `steps` (with `commands`, `variables`, `secrets`, `deployOutputs`), `deploy` (`startCommand`, `aptPackages`, `inputs`, `paths`, `variables`) and `exclude`. Railpack's top-level `secrets` and `caches`, step `inputs` and `caches`, and `deploy.base` are accepted for compatibility but ignored. Unknown keys fail the build, so a typo doesn't go unnoticed.
+| key | what it does |
+| --- | --- |
+| `provider` | Uses this provider instead of detecting one. |
+| `packages` | Extra tools for the build, such as `{ "jq": "latest" }`. |
+| `buildAptPackages` | Debian packages for the build. |
+| `steps.<name>` | Replaces a step or adds one: `commands`, `variables`, `secrets`, `deployOutputs`. |
+| `deploy.startCommand` | How the image starts. |
+| `deploy.aptPackages` | Debian packages in the image. |
+| `deploy.paths` | Folders added to the image's `PATH`. |
+| `deploy.inputs` | What the image gets, from the build, other steps or other images. Add `"..."` to keep what Layerpack puts there by itself. |
+| `deploy.variables` | Variables stored in the image. |
+| `exclude` | Files that stay out. |
+
+An unknown key stops the build, so a typo shows up at once.
+
+**Coming from Railpack?** Layerpack reads your `railpack.json` as it is. `caches`, the top-level `secrets`, step `inputs` and `deploy.base` are accepted and have no effect.
 
 ## Variables
 
-App variables are passed with `-e KEY=VALUE`. Each setting is read with an `LAYERPACK_` prefix first and a `RAILPACK_` prefix second, so a Railpack setup keeps working:
+They go with `-e`. They also work with the prefix `RAILPACK_`.
 
 | variable | what it does |
 | --- | --- |
-| `BUILD_CMD`, `START_CMD` | Replace the detected build and start commands. |
-| `PROVIDER` | Force a provider instead of detecting one. |
-| `PACKAGES` | Extra tools installed with mise, like `node@22 jq`. |
-| `BUILD_APT_PACKAGES`, `DEPLOY_APT_PACKAGES` | Debian packages for the build and for the runtime image. |
-| `NODE_VERSION`, `BUN_VERSION`, `GO_VERSION`, `RUST_VERSION`, `PYTHON_VERSION`, `UV_VERSION`, `RUBY_VERSION`, `PHP_VERSION`, `JDK_VERSION`, `DOTNET_VERSION`, `ELIXIR_VERSION`, `GLEAM_VERSION`, `DENO_VERSION` | Pin a toolchain version. |
-| `CONFIG_FILE` | Config file path, relative to the app. |
+| `LAYERPACK_BUILD_CMD` | Build command. |
+| `LAYERPACK_START_CMD` | Start command. |
+| `LAYERPACK_PROVIDER` | Provider. |
+| `LAYERPACK_PACKAGES` | Extra tools, such as `node@22 jq`. |
+| `LAYERPACK_BUILD_APT_PACKAGES`, `LAYERPACK_DEPLOY_APT_PACKAGES` | Debian packages for the build and for the image. |
+| `LAYERPACK_<LANGUAGE>_VERSION` | A version: `NODE`, `BUN`, `GO`, `RUST`, `PYTHON`, `UV`, `RUBY`, `PHP`, `JDK`, `DOTNET`, `ELIXIR`, `GLEAM`, `DENO`. |
+| `LAYERPACK_GO_BIN`, `LAYERPACK_GO_WORKSPACE_MODULE` | Which command under `cmd/`, or which module of a `go.work`, to build. |
+| `LAYERPACK_INSTALL_SCRIPTS` | Which npm install scripts run: `all`, `none`, a list of packages, or `!package` for all but one. `none` also skips the app's own `postinstall`. |
+| `LAYERPACK_CONFIG_FILE` | Another configuration file. |
+| `LAYERPACK_SKIP_MIGRATIONS` | `true` starts Laravel and Symfony without running migrations. Goes on the container. |
+| `DISABLE_COLLECTSTATIC` | `1` skips Django's `collectstatic`. |
 
-Ordinary app variables passed with `-e` (any name without the `LAYERPACK_` or `RAILPACK_` prefix) reach build steps, but the plan only carries `{env:NAME}` references, never their values, and the image config doesn't get them: set runtime variables on the container that runs the image. The settings in the table above are different: Layerpack reads their values to build the plan, so they can end up in the plan that `plan --json` prints and in the image config (`START_CMD` becomes the image's command, for example). `variables` written in a config file's custom steps are part of the plan too. Never put secrets in these settings.
+Don't put secrets in `LAYERPACK_*` settings: they become part of the plan and can end up in the image. For a secret, use an ordinary variable.
 
-`info.json` does not store the plan: it has the plan's hash, the detected facts and the requested and resolved toolchain versions.
+## Settings of the machine
 
-## Operator settings
-
-These (with the `LAYERPACK_` or `RAILPACK_` prefix) are read only from the environment of the `layerpack` process. If they come through `-e` or the config file they are ignored, so an app cannot change them:
+These are for whoever runs Layerpack. They are read only from its own environment: an app can't change them with `-e` or with its file.
 
 | variable | what it does |
 | --- | --- |
-| `LAYERPACK_CACHE_KEY` | Per-app cache key (also the default `--key` for `layerpack cache`). Without it, a build uses a hash of the app path. |
-| `LAYERPACK_CACHE_MAX` | After each build, trim the home to this size (`20G`), like `layerpack gc`. |
-| `LAYERPACK_NO_CACHE` | Build without the per-app cache. |
-| `LAYERPACK_BUILD_TIMEOUT` | Whole-build timeout; 1 h by default. |
-| `LAYERPACK_STEP_TIMEOUT` | Timeout for each step. |
-| `LAYERPACK_BUILD_ID` | Build id written in every JSON event. |
-| `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | Allow private registries and `http://` for what Layerpack downloads itself. |
+| `LAYERPACK_CACHE_KEY` | Name of the app's cache. By default, one per folder. |
+| `LAYERPACK_CACHE_MAX` | Maximum size of the home, such as `20G`. |
+| `LAYERPACK_NO_CACHE` | `1` builds without the app's cache. |
+| `LAYERPACK_BUILD_TIMEOUT`, `LAYERPACK_STEP_TIMEOUT` | Limits in seconds. A build has one hour by default. |
+| `LAYERPACK_BUILD_ID` | Identifier that goes in every event. |
+| `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` allows registries on a private network and over `http://`. |

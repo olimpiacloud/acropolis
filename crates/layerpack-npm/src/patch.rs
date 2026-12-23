@@ -225,6 +225,18 @@ pub fn apply(diff: &str, root: &Path) -> Result<usize> {
     Ok(files.len())
 }
 
+/// patch-package writes paths from the app's root (`a/node_modules/name/file`): makes them start at the package.
+pub fn relative_to_package(diff: &str, name: &str) -> String {
+    let dir = format!("node_modules/{name}/");
+    diff.split('\n')
+        .map(|line| match (line.get(..6), line.rfind(&dir)) {
+            (Some("--- a/" | "+++ b/"), Some(i)) => format!("{}{}", &line[..6], &line[i + dir.len()..]),
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn targets(spec: &str) -> (String, Option<String>) {
     let at = spec.rfind('@').filter(|&i| i > 0);
     match at {
@@ -236,6 +248,19 @@ pub fn targets(spec: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_package_paths_start_at_the_package() {
+        let diff = "--- a/node_modules/a/node_modules/@s/b/x.js\n+++ b/node_modules/a/node_modules/@s/b/x.js\n-- node_modules/@s/b/";
+        assert_eq!(
+            relative_to_package(diff, "@s/b"),
+            "--- a/x.js\n+++ b/x.js\n-- node_modules/@s/b/"
+        );
+        assert_eq!(
+            relative_to_package("--- a/x.js\n+++ b/x.js", "b"),
+            "--- a/x.js\n+++ b/x.js"
+        );
+    }
 
     #[test]
     fn applies_git_style_patches() {

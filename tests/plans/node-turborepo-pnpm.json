@@ -1,0 +1,3 @@
+{
+ "error": "error: no start command found: add a \"start\" script to package.json or set LAYERPACK_START_CMD"
+}

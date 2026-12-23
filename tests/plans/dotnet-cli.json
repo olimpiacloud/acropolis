@@ -8,17 +8,21 @@
   "cmd": [
    "/bin/sh",
    "-c",
-   "exec dotnet out/csharp-cli.dll"
+   "cd out && ASPNETCORE_URLS=\"${ASPNETCORE_URLS:-http://0.0.0.0:${PORT:-3000}}\" exec dotnet 'csharp-cli-app.dll'"
   ],
   "entrypoint": [],
   "env": [
    [
-    "ASPNETCORE_URLS",
-    "http://0.0.0.0:8080"
-   ],
-   [
     "DOTNET_CLI_TELEMETRY_OPTOUT",
     "1"
+   ],
+   [
+    "DOTNET_ROLL_FORWARD",
+    "Major"
+   ],
+   [
+    "ASPNETCORE_URLS",
+    ""
    ]
   ],
   "layers": [
@@ -62,8 +66,7 @@
    "action": {
     "after": null,
     "commands": [
-     "dotnet restore",
-     "dotnet publish --no-restore -c Release -o out"
+     "dotnet publish -c Release -o out"
     ],
     "env": {
      "DOTNET_CLI_TELEMETRY_OPTOUT": "1",

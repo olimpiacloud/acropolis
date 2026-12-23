@@ -148,6 +148,16 @@ fn uses(dir: &Path, dep: &str) -> bool {
     })
 }
 
+/// `fastapi[standard]` brings uvicorn without naming it.
+fn fastapi_standard(dir: &Path) -> bool {
+    deps_text(dir).lines().any(|l| {
+        l.split_once("fastapi")
+            .and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
+            .and_then(|rest| rest.split_once(']'))
+            .is_some_and(|(extras, _)| extras.split(',').any(|e| e.trim() == "standard"))
+    })
+}
+
 fn django_settings_text(dir: &Path) -> String {
     let mut out = String::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -215,11 +225,8 @@ pub fn start_command(dir: &Path, env: &Env) -> Option<String> {
     if let Some((c, _)) = env.config("START_CMD") {
         return Some(c);
     }
-    let procfile = read(dir, "Procfile");
-    for line in procfile.lines() {
-        if let Some(c) = line.strip_prefix("web:") {
-            return Some(c.trim().to_string());
-        }
+    if let Some(c) = super::procfile_command(&read(dir, "Procfile")) {
+        return Some(c);
     }
     let mut start = None;
     if let Some(app) = django_app(dir) {
@@ -228,14 +235,15 @@ pub fn start_command(dir: &Path, env: &Env) -> Option<String> {
         ));
     }
     let main = main_file(dir);
+    let module = main.map_or("main", |m| m.trim_end_matches(".py"));
     if main.is_some() && uses(dir, "python-fasthtml") && uses(dir, "uvicorn") {
-        start = Some("uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}".into());
+        start = Some(format!("uvicorn {module}:app --host 0.0.0.0 --port ${{PORT:-8000}}"));
     }
-    if main.is_some() && uses(dir, "fastapi") && uses(dir, "uvicorn") {
-        start = Some("uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}".into());
+    if main.is_some() && uses(dir, "fastapi") && (uses(dir, "uvicorn") || fastapi_standard(dir)) {
+        start = Some(format!("uvicorn {module}:app --host 0.0.0.0 --port ${{PORT:-8000}}"));
     }
     if main.is_some() && uses(dir, "flask") && uses(dir, "gunicorn") {
-        start = Some("gunicorn --bind 0.0.0.0:${PORT:-8000} main:app".into());
+        start = Some(format!("gunicorn --bind 0.0.0.0:${{PORT:-8000}} {module}:app"));
     }
     if start.is_none()
         && let Some(m) = main
@@ -414,7 +422,8 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         ],
         Manager::Pdm => vec![
             "uv venv /app/.venv".into(),
-            "uv tool run --from pdm pdm install --check --prod --no-editable --no-self".into(),
+            // `--check` refuses an outdated pdm.lock, which `pdm install` only warns about.
+            "uv tool run --from pdm pdm install --frozen-lockfile --prod --no-editable --no-self".into(),
         ],
         Manager::Pipenv => {
             let cmd = if dir.join("Pipfile.lock").exists() {
@@ -520,7 +529,28 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
             "dpkg -s {pkgs} >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {pkgs} >/dev/null)"
         ));
     }
-    commands.extend(install);
+    commands.extend(install.into_iter().map(|c| {
+        let installs = ["uv sync", "uv pip install", "pip install"].iter().any(|p| c.starts_with(p));
+        if build_pkgs.contains(&"g++") || !installs {
+            return c;
+        }
+        // A package without a wheel for this Python needs a compiler, which only shows when the install fails.
+        format!(
+            "{{ {c}; }} || {{ command -v g++ >/dev/null && exit 1; echo 'a package has to be compiled: installing g++ and trying again'; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends g++ make pkg-config >/dev/null && {c}; }}"
+        )
+    }));
+    if !env.vars.contains_key("DISABLE_COLLECTSTATIC")
+        && dir.join("manage.py").exists()
+        && django_settings_text(dir)
+            .lines()
+            .any(|l| l.trim_start().starts_with("STATIC_ROOT"))
+    {
+        b.fact("collectstatic", "yes");
+        commands.push(
+            "SECRET_KEY=\"${SECRET_KEY:-collectstatic-placeholder}\" /app/.venv/bin/python manage.py collectstatic --noinput || echo 'warning: collectstatic failed, static files may be missing (DISABLE_COLLECTSTATIC=1 skips it)'"
+                .into(),
+        );
+    }
     let playwright = env.flag("PYTHON_PLAYWRIGHT_INSTALL");
     if playwright {
         env_map.insert("PLAYWRIGHT_BROWSERS_PATH".into(), PLAYWRIGHT_DIR.into());

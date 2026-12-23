@@ -1,58 +1,51 @@
 ---
-title: Concepts
-description: "How Layerpack builds an image: the plan, the home and its caches, no builder image, segmented downloads, small runtimes and step isolation."
+title: How it works
+description: From the plan to the image, and why builds are fast and images small.
 sidebar:
-  label: Concepts
   icon: layers
 ---
 
-A build has three phases: detect the app and write a plan, run the plan's steps, and assemble the image. [`layerpack plan`](/cli#plan) prints the first phase on its own.
+A build has three parts: read the app and write a plan, run the steps of the plan, and assemble the image.
 
-## Key terms
+## The plan
 
-| term | meaning |
+Layerpack reads the lockfiles, the manifests and the framework's configuration, and picks a **provider**: `node`, `python`, `go` and so on. The plan lists the toolchains, the commands, the base image and the files of each layer. `layerpack plan` prints it without building anything.
+
+The order in which it looks for providers is Railpack's. An app with a `go.mod` and a `package.json` is a Go app.
+
+## The steps
+
+**Toolchains come from their official source.** Node, Go, Rust, Bun and uv are downloaded once, checked and reused. There is no builder image to pull first.
+
+**Layerpack installs the dependencies itself.** For npm, pnpm, yarn, bun, Go modules and crates it reads the lockfile and downloads in parallel. A download that stalls is started again on another connection, and the first to finish wins.
+
+**Languages tied to an operating system run inside their official image.** Python, Ruby, PHP, Java, .NET and Elixir build on top of the files of `python`, `ruby` and so on, without starting a container.
+
+**Each step is isolated.** It sees its own processes, writes only in its folder and its cache, and has no network when it doesn't need it. [Security](/security#build-steps) has the details.
+
+## The image
+
+**The base is copied, not rebuilt.** Its layers go from registry to registry as they are.
+
+**Only what runs goes in.** Development dependencies, compilers and caches stay out. Next.js apps are built as `standalone` when their configuration allows it. If your `start` command uses a development dependency, such as `tsx`, the image keeps them and the build warns you.
+
+**The base is as small as the app allows:**
+
+| app | base |
 | --- | --- |
-| **Provider** | The ecosystem Layerpack detected for the app (`node`, `go`, `rust`, `python` and so on), picked with Railpack's precedence. `LAYERPACK_PROVIDER` forces one. |
-| **Plan** | The list of steps a build will run (toolchains, installs, build commands) plus the runtime image spec. It has a hash, `planHash` in `info.json`. |
-| **Step** | One unit of the plan, with the steps it depends on. Each step runs isolated (see [Isolation](#isolation)). |
-| **Home** | The directory with the content-addressed store, the toolchains, the unpacked image rootfs and the per-app caches. `--home` or `LAYERPACK_HOME`; by default `$XDG_CACHE_HOME/layerpack`, else `~/.cache/layerpack`. |
-| **Per-app cache** | Build caches of one app inside the home, selected by `LAYERPACK_CACHE_KEY` (a hash of the app path when it is not set). Keys are sanitized into directory names, so `team/app` and `team_app` share one cache. It can be exported and imported as a file. |
-| **App variables** | `-e KEY=VALUE` values and the config file. They come from the app and are untrusted. |
-| **Operator settings** | The settings listed under [operator settings](/configuration#operator-settings) (`LAYERPACK_CACHE_KEY`, the timeouts and the others there). Only these are read exclusively from the environment of the `layerpack` process, so an app cannot change them; other `LAYERPACK_*` settings such as `LAYERPACK_PROVIDER` can also come from `-e` or the config file. `LAYERPACK_HOME` and `LAYERPACK_MIRRORS` are not on that list but are CLI settings, read only from the process environment or from `--home` and `--mirror`. |
-| **Builder image** | `ghcr.io/olimpiacloud/layerpack-builder`, a Debian 12 image with Layerpack and prewarmed toolchains, for running one build per container. |
+| Go | `distroless/static` |
+| Rust | `distroless/cc` |
+| Node, Bun | distroless with a small shell, or Debian slim when a system library is needed |
+| Python, Ruby, Java, .NET, Elixir | the official slim image |
+| PHP | FrankenPHP |
+| Static sites | Caddy |
 
-## Detection and the plan
+## Caches
 
-Layerpack reads the repo (lockfiles, `package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`, framework configs, `layerpack.json` or `railpack.json`) and picks a provider with Railpack's precedence. The plan lists toolchains, install and build steps, the runtime base and the files each layer takes. Its hash is in `info.json` as `planHash`, and `tests/plans` keeps a snapshot of the plan of each of the 131 Railpack examples, so any detection change shows up as a diff before anything is built.
+Everything Layerpack keeps is in one folder, the **home**: `~/.cache/layerpack`, or what `--home` says. It has the toolchains and packages, shared by all the apps, and a cache per app with its compiled code.
 
-## No builder image
+On a machine that starts empty, `layerpack cache` takes an app's cache in and out as a file. See [Usage](/usage#keep-the-cache-between-machines).
 
-Node, Go and Rust are downloaded from their official sources with a checksum and run directly. Dependencies (npm, pnpm, yarn, bun, Go modules, crates) are installed by Layerpack itself from the lockfiles and verified while they download: Go modules against `go.sum`, npm packages against their integrity hashes. Go builds then run with `GOPROXY=off` and no network.
+## More
 
-Languages without relocatable binaries (Ruby, Python with extensions, PHP, Java, .NET, Elixir) and apt packages run inside the rootfs of the official image instead: its layers are unpacked once, each step gets its own overlayfs upper dir, and that upper dir becomes an OCI layer.
-
-## Downloads that don't hang
-
-Blobs of 12 MB or more are downloaded in 8 MB segments, six in parallel over independent HTTP/1.1 connections. If the segment that blocks in-order output falls behind (more than 2.5 s or 2.5 times the median), a duplicate is started and the first to finish wins; streams with no bytes for 6 s are cut and resumed with `Range`. Copying `node:22-bookworm-slim` (80 MB) from Docker Hub went from 12.2 s to 2.9 s.
-
-## Base layers are copied, not decompressed
-
-When the final image is assembled, the base image's layers are copied registry to registry by digest, starting as soon as the platform manifest arrives, and are never decompressed on that path. Builds that run steps inside an official image's rootfs (see above) do unpack that image's layers once, to run the steps. Only the new layers are compressed: each one is a concatenation of independent ~1 MB zstd frames (or gzip members) compressed in parallel, valid and deterministic. Production `node_modules` is written straight from the store tarballs, without unpacking to disk.
-
-## Small runtimes
-
-- Node servers run on distroless with a minimal busybox shell when nothing from Debian is needed, with exactly the `node` binary they were built with; otherwise on `node:<version>-bookworm-slim`.
-- Next 15+ apps without `output` configured are built as standalone when nothing prevents it (a custom `distDir` or `outputFileTracingRoot`, custom build or start scripts, ...), so the image carries only what the server traces. The exact conditions are in [D17](https://github.com/olimpiacloud/layerpack/blob/main/docs/decisions.md#d17-next-without-output-is-built-as-standalone).
-- Bun apps that start with `bun <file>` run on `distroless/cc` with a bun layer and no `node`.
-- Go runs on `distroless/static` and Rust on `distroless/cc`.
-- SPAs and static sites are served by Caddy.
-
-## Portable caches
-
-Go and Cargo build caches, `.next/cache`, the reused `node_modules` and the rest live in a per-app cache in the home. On an ephemeral builder it travels as a file: [`layerpack cache export|import`](/cli#cache) writes and reads it as a `tar.zst`.
-
-## Isolation
-
-Each build step runs in its own PID namespace (it can't see Layerpack or its variables), with the filesystem read-only except its working directory, its app's cache, `/tmp` and `/var/tmp`, a minimal `/dev`, the capabilities of an unprivileged container, a seccomp filter modeled on Docker's default profile, and its own network namespace when it doesn't need network. What Layerpack processes as root (config, lockfiles, patches, layers, caches) is validated so it cannot read or write outside its tree. With `--hermetic=off` none of this applies to host steps: they run as plain host processes, and host steps the plan marks as offline (such as Go and Rust builds) fail. Steps inside an official image's rootfs keep their namespaces and seccomp filter. See [Running in production](/production) for what that does and doesn't protect.
-
-Every measurement behind these choices, and what was tried and discarded, is in [`docs/decisions.md`](https://github.com/olimpiacloud/layerpack/blob/main/docs/decisions.md).
+Each technical decision, with its measurements and what was discarded, is in [`docs/decisions.md`](https://github.com/olimpiacloud/layerpack/blob/main/docs/decisions.md).

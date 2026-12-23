@@ -219,6 +219,26 @@ fn gleam(dir: &Path, env: &Env) -> Result<ImageBuild> {
     })
 }
 
+/// The last unconditional `AssemblyName`, as MSBuild would evaluate it; names with other properties are left out.
+fn assembly_name(project_file: &str, project: &str) -> Option<String> {
+    let mut found = None;
+    for group in project_file.split("<PropertyGroup").skip(1) {
+        let (attributes, body) = group.split_once('>')?;
+        if attributes.contains("Condition") {
+            continue;
+        }
+        let body = body.split("</PropertyGroup>").next().unwrap_or(body);
+        for value in body.split("<AssemblyName>").skip(1) {
+            let name = value.split("</AssemblyName>").next().unwrap_or("").trim();
+            let name = name.replace("$(MSBuildProjectName)", project);
+            if !name.is_empty() && !name.contains("$(") {
+                found = Some(name);
+            }
+        }
+    }
+    found
+}
+
 fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
     let proj = first_with_ext(dir, "csproj").or_else(|| first_with_ext(dir, "fsproj"));
     let Some(proj) = proj else {
@@ -256,18 +276,31 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
             }
         });
     let sdk = super::tag_part("dotnet SDK", &sdk)?;
-    let web = text.contains("Microsoft.NET.Sdk.Web");
+    // An explicit version is the one the app has to run on, not only the one that compiles it.
+    let runtime_version = match env.config("DOTNET_VERSION") {
+        Some(_) if sdk.split('.').count() > 1 => sdk.split('.').take(2).collect::<Vec<_>>().join("."),
+        _ => runtime_version,
+    };
+    // These bring ASP.NET with them.
+    let web = ["Microsoft.NET.Sdk.Web", "AspNetCore", "Giraffe", "Saturn", "Falco"]
+        .iter()
+        .any(|w| text.contains(w));
     let runtime = if web { "aspnet" } else { "runtime" };
-    let assembly = text
-        .split("<AssemblyName>")
-        .nth(1)
-        .and_then(|s| s.split("</AssemblyName>").next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| {
-            proj.rsplit_once('.')
-                .map(|(a, _)| a.to_string())
-                .unwrap_or(proj.clone())
-        });
+    let project = proj.rsplit_once('.').map_or(proj.as_str(), |(name, _)| name);
+    let assembly = assembly_name(&text, project).unwrap_or_else(|| project.to_string());
+    let mut image_env = vec![
+        ("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into()),
+        ("DOTNET_ROLL_FORWARD".into(), "Major".into()),
+    ];
+    // Images before .NET 8 set it to port 80, which would win over PORT.
+    if runtime_version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .is_some_and(|m: u32| m < 8)
+    {
+        image_env.push(("ASPNETCORE_URLS".into(), String::new()));
+    }
     let mut e = BTreeMap::new();
     e.insert("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into());
     e.insert("DOTNET_NOLOGO".into(), "1".into());
@@ -279,16 +312,16 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
         },
         build_image: format!("mcr.microsoft.com/dotnet/sdk:{sdk}"),
         commands: vec![
-            "dotnet restore".into(),
-            "dotnet publish --no-restore -c Release -o out".into(),
+            // Restores by itself, with what the project sets only for Release.
+            "dotnet publish -c Release -o out".into(),
         ],
         env: e,
         outputs: vec![("out".into(), "out".into())],
-        cmd: format!("dotnet out/{assembly}.dll"),
-        image_env: vec![
-            ("ASPNETCORE_URLS".into(), "http://0.0.0.0:8080".into()),
-            ("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into()),
-        ],
+        cmd: format!(
+            "cd out && ASPNETCORE_URLS=\"${{ASPNETCORE_URLS:-http://0.0.0.0:${{PORT:-3000}}}}\" exec dotnet {}",
+            super::sh_quote(&format!("{assembly}.dll"))
+        ),
+        image_env,
         facts: vec![("sdk".into(), sdk), ("framework".into(), tfm)],
     })
 }
@@ -300,6 +333,7 @@ fn gradle_java(dir: &Path) -> Option<String> {
         .collect::<String>();
     for pat in [
         "JavaLanguageVersion.of(",
+        "jvmToolchain(",
         "JavaVersion.VERSION_",
         "sourceCompatibility = '",
         "sourceCompatibility = \"",
@@ -335,9 +369,17 @@ fn gradle_java(dir: &Path) -> Option<String> {
     )
 }
 
+/// Builds leave several jars: the one with the dependencies inside is the largest.
+fn runnable_jar(quarkus: &str, jars: &str) -> String {
+    format!(
+        "java $JAVA_OPTS -jar $({{ ls -1 {quarkus}; ls -1S {jars}; }} 2>/dev/null | grep -vE '(-sources|-javadoc|-tests|-plain)[.][jw]ar$|(^|/)original-|^buildSrc/' | head -1)"
+    )
+}
+
 fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
     let pom = read(dir, "pom.xml");
-    let gradle = dir.join("gradlew").exists();
+    let wrapper = dir.join("gradlew").exists();
+    let gradle = wrapper || (pom.is_empty() && !dir.join("pom.xml").exists());
     // `<maven.compiler.release>${java.version}</maven.compiler.release>` is a property reference, not a version.
     let from_pom = [
         "maven.compiler.release",
@@ -380,25 +422,39 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
         super::tag_part("JDK", &jdk)?
     };
     let (build_image, commands, cmd) = if gradle {
+        const BUILD: &str = "clean build -x check -x test -Pproduction";
+        // Gradle 8 does not run on JDK 25 or later.
+        let major = if jdk.parse().is_ok_and(|v: u32| v > 24) { 9 } else { 8 };
+        let (image, commands) = if wrapper {
+            (
+                format!("eclipse-temurin:{jdk}-jdk"),
+                vec!["chmod +x gradlew".into(), format!("./gradlew {BUILD}")],
+            )
+        } else {
+            (format!("gradle:{major}-jdk{jdk}"), vec![format!("gradle {BUILD}")])
+        };
         (
-            format!("eclipse-temurin:{jdk}-jdk"),
-            vec![
-                "chmod +x gradlew".into(),
-                "./gradlew clean build -x check -x test -Pproduction".into(),
-            ],
-            "java $JAVA_OPTS -jar $(ls -1 */build/libs/*jar build/libs/*jar 2>/dev/null | grep -v plain | head -1)"
-                .to_string(),
+            image,
+            commands,
+            runnable_jar(
+                "build/quarkus-app/quarkus-run.jar",
+                "*/build/libs/*.[jw]ar build/libs/*.[jw]ar",
+            ),
         )
     } else {
         let mvn = if dir.join("mvnw").exists() {
-            "chmod +x mvnw && ./mvnw"
+            // The maven image sets MAVEN_CONFIG=/root/.m2, which mvnw takes for its own arguments.
+            "chmod +x mvnw && MAVEN_CONFIG= ./mvnw"
         } else {
             "mvn"
         };
         (
             format!("maven:3-eclipse-temurin-{jdk}"),
             vec![format!("{mvn} -B -DskipTests clean install -Pproduction")],
-            "java $JAVA_OPTS -jar $(ls -1 target/*.jar | head -1)".to_string(),
+            runnable_jar(
+                "target/quarkus-app/quarkus-run.jar */target/quarkus-app/quarkus-run.jar",
+                "target/*.[jw]ar */target/*.[jw]ar",
+            ),
         )
     };
     Ok(ImageBuild {

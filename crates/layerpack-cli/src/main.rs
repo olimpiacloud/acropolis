@@ -143,6 +143,11 @@ enum Command {
         isolated: bool,
         #[arg(long)]
         failed_from: Option<PathBuf>,
+        #[arg(long, value_name = "PART/PARTS", value_parser = e2e::parse_shard)]
+        shard: Option<(usize, usize)>,
+        /// Runs every failed case once more, not only those that a registry or the network broke.
+        #[arg(long)]
+        retry: bool,
     },
 }
 
@@ -313,6 +318,8 @@ fn dev_command(cli: &Cli) -> Option<Result<i32>> {
             out,
             isolated,
             failed_from,
+            shard,
+            retry,
         } => (|| {
             let only = failed_from.as_deref().map(e2e::failed_cases).transpose()?;
             let out = out
@@ -332,6 +339,8 @@ fn dev_command(cli: &Cli) -> Option<Result<i32>> {
                     .unwrap_or_else(|| std::env::temp_dir().join("layerpack-e2e-home")),
                 isolated: *isolated,
                 only,
+                shard: *shard,
+                retry: *retry,
             };
             let results = e2e::run(cfg)?;
             println!("{}", e2e::summary(&results));

@@ -21,7 +21,6 @@ struct Pkg {
     os: Option<Vec<String>>,
     cpu: Option<Vec<String>>,
     libc: Option<Vec<String>>,
-    has_bin: bool,
     requires_build: bool,
     optional: bool,
 }
@@ -91,6 +90,8 @@ fn importer_of(v: &Value) -> Importer {
 
 impl PnpmLock {
     pub fn parse(text: &str) -> Result<Self> {
+        // Recent versions put pnpm's own dependencies in a first document and the app's in the last one.
+        let text = text.rsplit("\n---\n").next().unwrap_or(text);
         let root: Value = serde_norway::from_str(text).context("parsing pnpm-lock.yaml")?;
         let version = root.get("lockfileVersion").and_then(s).unwrap_or_default();
         let major: u32 = version.split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
@@ -152,7 +153,6 @@ impl PnpmLock {
                 os: str_list(m.get("os")),
                 cpu: str_list(m.get("cpu")),
                 libc: str_list(m.get("libc")),
-                has_bin: m.get("hasBin").and_then(|v| v.as_bool()).unwrap_or(false),
                 requires_build: m.get("requiresBuild").and_then(|v| v.as_bool()).unwrap_or(false),
                 optional: snap.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
                     || m.get("optional").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -270,7 +270,8 @@ impl PnpmLock {
                     name: p.name.clone(),
                     version: p.version.clone(),
                     source,
-                    bins: if p.has_bin { None } else { Some(Vec::new()) },
+                    // Not every pnpm writes `hasBin`, so the package's own manifest decides.
+                    bins: None,
                     has_install_script: p.requires_build,
                     optional: p.optional,
                     dev: false,
@@ -515,6 +516,23 @@ pub fn workspace_globs(app_dir: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_app_from_a_lockfile_with_two_documents() {
+        let text = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.9.1\n        version: 12.9.1\n\n---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      ms:\n        specifier: 2.1.3\n        version: 2.1.3\n\npackages:\n\n  ms@2.1.3:\n    resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}\n\nsnapshots:\n\n  ms@2.1.3: {}\n";
+        let lock = PnpmLock::parse(text).unwrap();
+        let opts = InstallOptions {
+            include_dev: false,
+            include_optional: true,
+            platform: Default::default(),
+        };
+        let plan = lock.install_plan(&opts, &[]).unwrap();
+        assert_eq!(
+            plan.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["ms"]
+        );
+        assert!(plan.packages[0].bins.is_none(), "bins come from the package's manifest");
+    }
 
     #[test]
     fn md5_known() {

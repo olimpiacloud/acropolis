@@ -343,14 +343,13 @@ fn verify(app: &AppSpec, reference: &str) -> Result<()> {
     let name = format!("layerpack-bench-verify-{}", std::process::id());
     let _ = docker(&["rm", "-f", &name]);
     docker(&["pull", "-q", reference])?;
-    let host_port = 39000 + (std::process::id() % 1000) as u16;
     let mut args: Vec<String> = vec![
         "run".into(),
         "-d".into(),
         "--name".into(),
         name.clone(),
         "-p".into(),
-        format!("127.0.0.1:{host_port}:{}", app.port),
+        format!("127.0.0.1::{}", app.port),
     ];
     for (k, v) in &app.env {
         args.push("-e".into());
@@ -358,7 +357,8 @@ fn verify(app: &AppSpec, reference: &str) -> Result<()> {
     }
     args.push(reference.into());
     docker(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
-    let url = format!("http://127.0.0.1:{host_port}{}", app.path);
+    let address = docker(&["port", &name, &app.port.to_string()])?;
+    let url = format!("http://{}{}", address.lines().next().unwrap_or("").trim(), app.path);
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut last = String::new();
     let result = loop {

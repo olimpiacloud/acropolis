@@ -1,26 +1,16 @@
 ---
-title: Instalación
-description: >-
-  Binarios de release para Linux x86_64 y arm64, verificados con checksums y una
-  attestation de procedencia de GitHub.
+title: Instalar
+description: Descarga el binario, comprueba su firma y construye tu primera imagen.
 sidebar:
   icon: download
 ---
-:::caution[Experimental]
-Layerpack es experimental: fijá la versión que instalás y leé el [changelog](/changelog) antes de actualizar.
-:::
 
-## Requisitos [#requirements]
+Layerpack funciona en Linux x86_64 y arm64 con glibc 2.36 o posterior: Debian 12, Ubuntu 24.04 y más nuevos. `plan` funciona con cualquier usuario; `build` necesita root.
 
-- Linux x86_64 o arm64 con glibc 2.36 o más nuevo (Debian 12, Ubuntu 24.04 o más nuevo). Layerpack usa namespaces de mount, PID y red, y overlayfs, así que no corre en macOS ni en Windows; te sirve una VM Linux o un contenedor `--privileged`.
-- Root para builds completos. `layerpack plan` corre sin root.
-
-## Desde un release [#from-a-release]
-
-Cada [release](https://github.com/olimpiacloud/layerpack/releases) trae el binario, sus checksums y una attestation de procedencia firmada por GitHub Actions. Reemplazá `v` por el [último release](https://github.com/olimpiacloud/layerpack/releases/latest):
+## Binario
 
 ```bash
-v=v0.3.1 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
+v=v0.5.0 target=x86_64-unknown-linux-gnu   # o aarch64-unknown-linux-gnu
 gh release download "$v" -R olimpiacloud/layerpack -p "layerpack-$v-$target.tar.gz" -p SHA256SUMS &&
   sha256sum --ignore-missing -c SHA256SUMS &&
   gh attestation verify "layerpack-$v-$target.tar.gz" -R olimpiacloud/layerpack &&
@@ -28,34 +18,33 @@ gh release download "$v" -R olimpiacloud/layerpack -p "layerpack-$v-$target.tar.
   sudo install "layerpack-$v-$target/layerpack" /usr/local/bin/
 ```
 
-Los comandos van encadenados con `&&`, así que si falla la verificación del checksum o de la attestation, se corta antes de extraer o instalar nada.
+`gh attestation verify` demuestra que GitHub Actions construyó el archivo desde este repositorio. Si una comprobación falla, no se instala nada. Todas las versiones están en [Releases](https://github.com/olimpiacloud/layerpack/releases).
 
-## Imagen builder [#builder-image]
+## Contenedor
 
-Hay una imagen de Debian 12 con herramientas de build nativas (`python3`, `make`, `g++`, `pkg-config`, `git`) y toolchains precalentadas (Node LTS, Go, Bun, uv, Python) publicada como `ghcr.io/olimpiacloud/layerpack-builder:<version>` para amd64 y arm64:
+La imagen del builder trae Layerpack, un compilador y las herramientas más usadas ya descargadas:
 
 ```bash
 docker run --rm --privileged -v "$PWD:/app:ro" -v /tmp/out:/out \
-  ghcr.io/olimpiacloud/layerpack-builder:<version> build /app --oci /out/image.tar --info /out/info.json
+  ghcr.io/olimpiacloud/layerpack-builder:0.5.0 build /app --oci /out/image.tar
 ```
 
-Mirá [Correr en producción](/production) para ver qué privilegios necesita.
+Con Docker también sirve en macOS y Windows. `--privileged` se puede reducir: está en [Producción](/es/production#privileges).
 
-## Desde el código fuente [#from-source]
-
-Con un Rust estable reciente (como mínimo la `rust-version` de `Cargo.toml`) y un compilador de C:
+## Desde el código
 
 ```bash
-git clone https://github.com/olimpiacloud/layerpack
-cd layerpack
-cargo build --release --bin layerpack   # target/release/layerpack
+git clone https://github.com/olimpiacloud/layerpack && cd layerpack
+cargo build --release --bin layerpack
 ```
 
-## Verificá la instalación [#check-the-install]
+## Primera imagen
 
 ```bash
-layerpack --version
-layerpack plan ./my-app   # no root needed
+layerpack plan ./my-app
+sudo layerpack build ./my-app --oci image.tar
+docker load -i image.tar
+docker run --rm -p 127.0.0.1:3000:3000 -e PORT=3000 <imagen>
 ```
 
-Siguiente: [Uso](/usage).
+`docker load` muestra qué imagen ejecutar. Si el plan no es el que esperabas, sigue en [Configuración](/es/configuration).

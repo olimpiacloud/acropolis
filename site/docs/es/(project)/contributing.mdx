@@ -1,58 +1,36 @@
 ---
-title: Cómo contribuir
-description: >-
-  Compilá y probá Layerpack, corré los snapshots de planes y los e2e, y abrí un
-  pull request.
+title: Contribuir
+description: Construye Layerpack, pruébalo y envía un cambio.
 sidebar:
   icon: git-pull-request
 ---
-Los issues y PRs son bienvenidos en español o en inglés; el código, los mensajes de error y los commits van en inglés. La guía completa está en [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).
 
-## Requisitos [#requirements]
+Los issues y pull requests son bienvenidos en español o en inglés. El código y los commits van en inglés. La guía completa está en [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).
 
-- Linux x86_64 o arm64 (en otros sistemas te sirve una VM o un contenedor `--privileged`).
-- Un Rust estable reciente (como mínimo la `rust-version` de `Cargo.toml`) con `rustfmt` y `clippy`, y un compilador de C.
-- Root para los builds completos y los tests del sandbox; Docker para la suite e2e.
+## Construir y probar
 
-## Compilar y probar [#build-and-test]
+Con Linux, un Rust estable reciente y un compilador de C:
 
 ```bash
-cargo build --bin layerpack           # target/debug/layerpack
-cargo test --workspace                # unit tests
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' cargo test --workspace  # as root, like CI
+cargo build --bin layerpack
+cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-El CI corre lo mismo, más `cargo deny check`, la versión mínima de Rust y los snapshots de planes.
+## Las baterías de pruebas
 
-## Snapshots de planes [#plan-snapshots]
-
-`tests/plans` guarda la salida de `layerpack plan --json` para los 131 ejemplos de Railpack. Es la forma más rápida de ver si un cambio altera la detección:
+Cada pull request que toca el código construye y ejecuta en GitHub las apps de prueba de otros builders, y trae una tabla con lo que cambió. Para ejecutar algunas en tu máquina necesitas root y Docker:
 
 ```bash
-mkdir -p ../layerpack-ext
-git clone https://github.com/railwayapp/railpack ../layerpack-ext/railpack
-git -C ../layerpack-ext/railpack checkout <RAILPACK_REF from .github/workflows/ci.yml>
-cargo build --bin layerpack
-BIN=target/debug/layerpack scripts/plans.sh            # compare
-BIN=target/debug/layerpack scripts/plans.sh update     # regenerate, if the change is intended
+cargo build --profile fast --bin layerpack
+sudo target/fast/layerpack e2e --examples "$(scripts/suite.sh railpack)" --filter python-flask
 ```
 
-Si un PR cambia planes, el diff de `tests/plans` tiene que estar en el PR y la descripción tiene que explicar por qué.
+Una falla que no es un error de Layerpack va en `tests/suites/known-failures.json`, con su motivo.
 
-## e2e
+## Enviarlo
 
-`scripts/e2e.sh` usa `target/fast/layerpack`, así que primero corré `scripts/build.sh`. Corre la suite como una unidad de systemd (`systemd-run`, `systemctl`), así que necesita un host con systemd andando: un contenedor privilegiado sin systemd no la puede correr. Compila cada ejemplo de Railpack, lo corre con `docker run` y verifica la salida; con `--filter <example>` corrés uno solo. No es obligatorio para un PR, pero si tocás la detección, la instalación de dependencias o el armado de capas, correr los ejemplos afectados te ahorra una ronda de revisión.
-
-## Pull requests
-
-- Un cambio por PR, con un test de comportamiento que falle sin el cambio, siempre que se pueda.
-- El título del PR sigue [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) (`feat(npm): ...`, `fix(oci): ...`, `docs: ...`). Los PRs se mergean con squash, y release-plz arma la próxima versión y el `CHANGELOG.md` a partir de los títulos.
-- Las decisiones de diseño con mediciones van en [`docs/decisions.md`](https://github.com/olimpiacloud/layerpack/blob/main/docs/decisions.md).
-- Las vulnerabilidades se reportan en privado: mirá [`SECURITY.md`](https://github.com/olimpiacloud/layerpack/blob/main/SECURITY.md).
-
-## Este sitio [#this-site]
-
-La documentación vive en [`site/`](https://github.com/olimpiacloud/layerpack/tree/main/site) y se construye con [Blume](https://useblume.dev). `cd site && bun install && bun run dev` la sirve en `localhost:4321`. Blume corre con el `node` de tu `PATH`, que tiene que ser 22.23.4 o posterior (lo que pide su Astro; Blume solo pide 22.19.0).
+- Un cambio por pull request, con una prueba que falle sin él.
+- El título sigue [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `fix(oci): ...`.
+- Los problemas de seguridad se [reportan en privado](/es/security#report-a-problem).

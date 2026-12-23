@@ -83,7 +83,7 @@
     "after": null,
     "commands": [
      "uv venv /app/.venv",
-     "uv tool run --from pdm pdm install --check --prod --no-editable --no-self"
+     "uv tool run --from pdm pdm install --frozen-lockfile --prod --no-editable --no-self"
     ],
     "env": {
      "PIP_DISABLE_PIP_VERSION_CHECK": "1",

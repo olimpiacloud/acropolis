@@ -1,16 +1,59 @@
 ---
-title: Changelog
+title: Novedades
 description: >-
   Todos los cambios importantes de Layerpack por versión, tomados del
   CHANGELOG.md del repositorio.
 sidebar:
   icon: history
 ---
-:::caution[Experimental]
-Layerpack está en `0.x`: las versiones menores pueden cambiar flags, salida y valores por defecto. Antes de actualizar, leé las entradas entre tu versión y la nueva. Solo la última versión `0.x` recibe correcciones de seguridad.
-:::
 
-Todos los cambios importantes de Layerpack, que hasta la 0.3.1 se llamó Acropolis. El formato sigue [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/). Desde la 0.1.0, release-plz genera las entradas a partir de los títulos de los PR ([Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)). La fuente es [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), y los binarios están en la [página de releases](https://github.com/olimpiacloud/layerpack/releases).
+El original está en [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), en inglés. Hasta la 0.3.1 Layerpack se llamó Acropolis.
+
+## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
+
+Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su versión actual. Esta versión arregla lo que encontraron.
+
+### Node
+
+- **pnpm 12 funciona.** Pasó a ser un programa nativo que se descarga la primera vez que se usa, y un paso del build no puede hacerlo. También se lee su lockfile con dos documentos.
+- Se vuelven a enlazar los comandos de los paquetes instalados con un pnpm reciente. El lockfile ya no dice qué paquetes tienen uno, y en los workspaces faltaban `next` o `vite`.
+- `latest` ya no elige una alfa del próximo Node.
+- Si el comando de inicio usa una dependencia de desarrollo, como `tsx`, la imagen las conserva y avisa. Antes fallaba al arrancar.
+- Nx ya no corta un build al azar, Turborepo funciona con pnpm 11 y yarn funciona con `nodeLinker: pnpm`.
+- Sin lockfile, las dependencias opcionales de un paquete para otros sistemas ya no detienen el build.
+- Cypress y Husky no se instalan durante un build.
+- **Se ejecutan los scripts de instalación de la propia app**, como hace `npm install`: `postinstall`, `install` y `prepare` de la raíz, de los miembros del workspace y de los paquetes locales. Antes, una app con `"postinstall": "prisma generate"` necesitaba un comando de build. `LAYERPACK_INSTALL_SCRIPTS=none` los omite.
+- El cliente que genera Prisma llega a la imagen con pnpm y en workspaces.
+- Los parches de `patch-package` llegan a la imagen, no solo al build.
+- Los paquetes `file:` y `link:` se instalan también sin lockfile, y los nativos se compilan.
+
+### Otros lenguajes
+
+- **Java:** los proyectos con el wrapper de Maven vuelven a construirse. Si hay varios jar, se inicia el que trae las dependencias. Funcionan los proyectos Gradle sin wrapper, los de Maven con varios módulos y los `.war` ejecutables.
+- **Python:** un paquete sin versión precompilada se compila en lugar de fallar. Flask y FastAPI arrancan desde `app.py` y otros nombres, no solo `main.py`. Django ejecuta `collectstatic` cuando tiene un `STATIC_ROOT`. Un `pdm.lock` desactualizado es una advertencia.
+- **Go:** las librerías, las pruebas y los scripts auxiliares de la raíz ya no se confunden con el programa, y se encuentra un programa que está en su propia carpeta. `LAYERPACK_GO_WORKSPACE_MODULE` elige un módulo de un `go.work`.
+- **PHP:** se soporta Symfony. Las apps con `public/index.php` se sirven desde `public`. Los errores no se muestran a los visitantes.
+- **Ruby:** las apps con Rack 3 arrancan con puma, unicorn o thin si falta `rackup`. `~> 3.4.0` usa la última 3.4. ExecJS funciona con versiones recientes de Node.
+- **.NET:** lo que un proyecto define solo para `Release` se aplica también al restaurar los paquetes. La app escucha en `PORT`, lee su `appsettings.json` y respeta `AssemblyName` y `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** funcionan los crates que vienen de un repositorio git. El build tiene `cmake`, `protoc` y `libclang` cuando un crate los pide. El compilador es tan reciente como necesitan los crates del lockfile. Las apps se construyen en sistemas con una glibc posterior a la 2.41, como Ubuntu 26.04.
+- Un Procfile sin `web` usa `worker`, o su primer proceso.
+- Versiones por defecto: Go 1.26 y Rust 1.98.
+
+### Velocidad
+
+- Las apps de Rust que se construyen dentro de la imagen de Rust, por OpenSSL o por crates de git, conservan la caché de cargo. Reconstruir nuestra API de prueba pasó de 41 a 6 segundos.
+- En un workspace de Rust solo se compilan los crates que cambiaron. Uno con cinco crates pasó de 105 a 3 segundos.
+- Las herramientas de Node arrancan un poco más rápido al reconstruir, porque se conserva su código compilado.
+
+### Imágenes
+
+- `deploy.inputs` puede nombrar los archivos del build que van en la imagen, como en Railpack. Sin `"..."`, no entra nada más.
+- `docker load` lee el archivo de `--oci` también con el almacén clásico de Docker, no solo con el de containerd.
+- Las imágenes base que repiten una capa ya no fallan con `Too many levels of symbolic links`.
+
+### Errores
+
+- Un registry de paquetes que responde `429` cuenta como infraestructura (código de salida `75`), así que el build se puede reintentar.
 
 ## [0.4.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.4.0) - 2026-12-22
 

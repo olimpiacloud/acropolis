@@ -76,7 +76,7 @@
     "dev": false,
     "kind": "npm-fetch",
     "lockfile": "package-lock.json",
-    "lockfile_sha256": "7dac57ff77fb6e6e58580f987683daea6168684707dbfce756ca0ea9e21bd4ed",
+    "lockfile_sha256": "d96da83d1a5bee1271770e9fca2635a78ca9a04af8f8901e5abbd01a3536dd71",
     "manager": "npm"
    },
    "deps": [],

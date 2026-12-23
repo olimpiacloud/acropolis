@@ -1,39 +1,49 @@
 ---
 title: Producción
-description: >-
-  Un build por contenedor, la imagen del builder, privilegios, red, cachés y
-  cómo tiene que reaccionar una plataforma a cada código de salida.
+description: Ejecuta Layerpack en CI o dentro de una plataforma.
 sidebar:
   icon: server
 ---
-:::caution[Experimental]
-Layerpack es experimental. Olimpia lo ofrece como builder opcional que vuelve a Railpack o al Dockerfile cuando un build falla; hacé lo mismo con los códigos de salida `70` y `78`, y fijá la versión que corrés.
-:::
 
-## Un build por contenedor [#one-build-per-container]
+## Lista de control
 
-Layerpack corre como root porque usa namespaces de mount y de PID, y overlayfs. El sandbox del build no es un límite de VM: para builds de clientes distintos, usá un contenedor (o una VM) descartable por build.
+- Fija la versión del binario o de la imagen del builder, y compruébala al [instalarla](/es/install).
+- Dale a cada build su propio contenedor, con límites de memoria, disco y tiempo.
+- Bloquea para ese contenedor la red interna y la dirección de metadatos de la nube (`169.254.169.254`).
+- Define `LAYERPACK_CACHE_KEY` por app, y no compartas una caché entre dueños distintos.
+- Decide según el [código de salida](/es/usage#read-the-result-from-a-script): reintenta solo el `75`, y una sola vez.
 
-La [imagen del builder](/install#builder-image) está hecha para esto. Necesita `CAP_SYS_ADMIN` y ningún perfil de seccomp o AppArmor que bloquee `mount`/`unshare`. `--privileged` funciona; también `--cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined`. `/var/lib/layerpack/work` no puede estar sobre overlayfs: la imagen lo declara como `VOLUME`, y en otros runtimes ahí hace falta un volumen, un `emptyDir` o un tmpfs.
-
-## El contrato para una plataforma [#the-contract-for-a-platform]
+## Ejemplo
 
 ```bash
-LAYERPACK_BUILD_ID=<deploy id> LAYERPACK_CACHE_KEY=<app id> LAYERPACK_BUILD_TIMEOUT=1800 \
-  layerpack --events json build "/src/$ROOT_DIR" -e KEY=VALUE... --oci /out/image.tar --info /out/info.json
+export LAYERPACK_BUILD_ID="$DEPLOY_ID"
+export LAYERPACK_CACHE_KEY="$APP_ID"
+export LAYERPACK_BUILD_TIMEOUT=1800
+
+layerpack cache import /cache/app.tar.zst || true
+layerpack --events json build /src --oci /out/image.tar --info /out/info.json
+layerpack cache export /cache/app.tar.zst
 ```
 
-- **Configuración.** La configuración del operador sale del entorno del proceso; las variables del cliente van por `-e`. Mirá [Configuración](/configuration#operator-settings).
-- **Salida.** `--oci` escribe un tar que aceptan `regctl image import`, `skopeo` o `docker load`; `-t` lo sube a un registry. Las capas van en zstd por defecto.
-- **Logs.** `--events json` imprime un evento JSON por línea de stderr, y termina con `build_failed` si falla. Mirá [eventos](/cli#events).
-- **Códigos de salida.** `1`: mostrá el log, no reintentes. `75`: reintentá una vez. `78`: pasá a otro builder o mostrá el error. `70`: pasá a otro builder y reportalo. Mirá [códigos de salida](/cli#exit-codes).
-- **Cachés.** `layerpack cache import` antes del build y `layerpack cache export` después, con el mismo `LAYERPACK_CACHE_KEY`.
-- **Watch paths.** `info.json` tiene `watchPaths`, las rutas del repo cuyos cambios pueden cambiar la imagen (para un miembro de un workspace: el miembro, los miembros de los que depende, y el lockfile y los archivos de instalación de la raíz). Vale `["."]` cuando Layerpack no puede acotarlo.
+Olimpia lo ejecuta así. Cuando Layerpack no puede construir una app, el mismo deploy sigue con el Dockerfile o con Railpack.
 
-## Red [#network]
+## Privilegios [#privileges]
 
-Los pasos del build con red (instalaciones con scripts, `next build`) pueden llegar a cualquier host al que llegue el contenedor. Bloqueá el endpoint de metadata de la nube (`169.254.169.254`) y las redes internas desde fuera del contenedor. Layerpack solo rechaza registries privados y `http://` para lo que descarga él mismo (`LAYERPACK_ALLOW_PRIVATE_REGISTRY=1` los permite).
+Layerpack aísla cada paso con funciones del kernel que los contenedores bloquean por defecto. Con Docker alcanza `--privileged`. La versión más acotada:
 
-## Apps con Dockerfile [#dockerfile-apps]
+```bash
+docker run --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  -v layerpack-work:/var/lib/layerpack/work \
+  ghcr.io/olimpiacloud/layerpack-builder:0.5.0 ...
+```
 
-Los builds con Dockerfile siguen en BuildKit. Para servir los dos desde una sola imagen, extendé la imagen del builder con BuildKit y sobrescribí el entrypoint, como se explica en [`deploy/builder`](https://github.com/olimpiacloud/layerpack/tree/main/deploy/builder).
+`/var/lib/layerpack/work` tiene que ser un volumen: overlayfs no funciona sobre el disco del propio contenedor. En Kubernetes, usa un `emptyDir`.
+
+## Construir solo cuando hace falta
+
+`info.json` tiene `watchPaths`: las carpetas del repositorio que pueden cambiar la imagen. En un monorepo, un push que no toca ninguna no necesita un build.
+
+## Dockerfiles
+
+Para construir los dos tipos de app con una sola imagen, suma BuildKit a la imagen del builder. El ejemplo está en [`deploy/builder`](https://github.com/olimpiacloud/layerpack/tree/main/deploy/builder).

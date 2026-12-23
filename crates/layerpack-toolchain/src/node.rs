@@ -17,6 +17,13 @@ struct IndexEntry {
     lts: serde_json::Value,
 }
 
+/// The index also lists alphas of the next major, which `latest` must not pick.
+fn released(entry: &IndexEntry) -> Option<Version> {
+    Version::parse(entry.version.trim_start_matches('v'))
+        .ok()
+        .filter(|v| v.pre.is_empty())
+}
+
 pub fn arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -47,16 +54,13 @@ pub async fn resolve(fetcher: &Fetcher, spec: &str) -> Result<String> {
                     _ => false,
                 }
             })
-            .filter_map(|e| Version::parse(e.version.trim_start_matches('v')).ok())
+            .filter_map(released)
             .max();
         return best
             .map(|v| v.to_string())
             .ok_or_else(|| anyhow!("no Node version matches {spec}"));
     }
-    let versions: Vec<Version> = index
-        .iter()
-        .filter_map(|e| Version::parse(e.version.trim_start_matches('v')).ok())
-        .collect();
+    let versions: Vec<Version> = index.iter().filter_map(released).collect();
     best_match(spec, versions.iter())
         .map(|v| v.to_string())
         .ok_or_else(|| anyhow!("no Node version matches {spec:?}"))

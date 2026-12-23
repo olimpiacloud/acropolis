@@ -8,7 +8,7 @@
   "cmd": [
    "/bin/sh",
    "-c",
-   "java $JAVA_OPTS -jar $(ls -1 */build/libs/*jar build/libs/*jar 2>/dev/null | grep -v plain | head -1)"
+   "java $JAVA_OPTS -jar $({ ls -1 build/quarkus-app/quarkus-run.jar; ls -1S */build/libs/*.[jw]ar build/libs/*.[jw]ar; } 2>/dev/null | grep -vE '(-sources|-javadoc|-tests|-plain)[.][jw]ar$|(^|/)original-|^buildSrc/' | head -1)"
   ],
   "entrypoint": [],
   "env": [],

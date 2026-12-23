@@ -4,6 +4,52 @@ All notable changes to Layerpack, called Acropolis until 0.3.1. The format follo
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
+
+The tests that other builders publish now run on every change, at their current versions. This release fixes what they found.
+
+### Node
+
+- **pnpm 12 works.** It became a native program that downloads itself on first use, which a build step can't do. Its lockfile with two documents is read too.
+- Commands of packages installed with a recent pnpm are linked again. The lockfile no longer says which packages have one, and `next` or `vite` were missing in workspaces.
+- `latest` no longer picks an alpha of the next Node.
+- If the start command uses a development dependency, such as `tsx`, the image keeps them, with a warning. It used to fail when starting.
+- Nx no longer stops a build at random, Turborepo works with pnpm 11, and yarn works with `nodeLinker: pnpm`.
+- Without a lockfile, a package's optional dependencies for other systems no longer stop the build.
+- Cypress and Husky are not installed during a build.
+- **The app's own install scripts run**, as `npm install` does: `postinstall`, `install` and `prepare` of the root, the workspace members and the local packages. An app with `"postinstall": "prisma generate"` needed a build command before. `LAYERPACK_INSTALL_SCRIPTS=none` skips them.
+- Prisma's generated client reaches the image with pnpm and in workspaces.
+- `patch-package` patches reach the image, not only the build.
+- `file:` and `link:` packages are installed without a lockfile too, and the native ones are compiled.
+
+### Other languages
+
+- **Java:** projects with the Maven wrapper build again. With several jars, the one with the dependencies inside is started. Gradle projects without a wrapper, Maven projects with several modules and executable `.war` files work.
+- **Python:** a package without a prebuilt version is compiled instead of failing. Flask and FastAPI start from `app.py` and other names, not only `main.py`. Django runs `collectstatic` when it has a `STATIC_ROOT`. An outdated `pdm.lock` is a warning.
+- **Go:** libraries, tests and helper scripts at the root are no longer taken for the program, and a program in a folder of its own is found. `LAYERPACK_GO_WORKSPACE_MODULE` picks a module of a `go.work`.
+- **PHP:** Symfony is supported. Apps with `public/index.php` are served from `public`. Errors are not shown to visitors.
+- **Ruby:** apps on Rack 3 start with puma, unicorn or thin when `rackup` is not there. `~> 3.4.0` uses the latest 3.4. ExecJS works with recent Node versions.
+- **.NET:** what a project sets only for `Release` applies to the restore too. The app listens on `PORT`, reads its `appsettings.json` and honors `AssemblyName` and `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** crates from git repositories work. The build has `cmake`, `protoc` and `libclang` when a crate asks for them. The compiler is as recent as the locked crates need. Apps build on systems with a glibc newer than 2.41, such as Ubuntu 26.04.
+- A Procfile without `web` uses `worker`, or its first process.
+- Default versions: Go 1.26 and Rust 1.98.
+
+### Speed
+
+- Rust apps that build inside the Rust image, because of OpenSSL or crates from git, keep cargo's cache. A rebuild of our test API went from 41 to 6 seconds.
+- In a Rust workspace, only the crates that changed are compiled. One with five crates went from 105 to 3 seconds.
+- Node tools start a little faster in a rebuild, because their compiled code is kept.
+
+### Images
+
+- `deploy.inputs` can name the files of the build that go into the image, as in Railpack. Without `"..."`, nothing else goes in.
+- `docker load` reads the `--oci` file with Docker's classic image store too, not only with containerd's.
+- Base images that repeat a layer no longer fail with `Too many levels of symbolic links`.
+
+### Errors
+
+- A package registry that answers `429` counts as infrastructure (exit code `75`), so the build can be retried.
+
 ## [0.4.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.4.0) - 2026-12-22
 
 Acropolis is now Layerpack. Existing setups keep working:

@@ -7,6 +7,27 @@ pub mod ruby;
 pub mod rust;
 pub mod simple;
 
+pub fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The command of a Procfile's `web` process, else `worker`, else the first one.
+pub fn procfile_command(text: &str) -> Option<String> {
+    let entries: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|l| {
+            let (name, command) = l.trim().split_once(':')?;
+            let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            (named && !command.trim().is_empty()).then(|| (name, command.trim()))
+        })
+        .collect();
+    ["web", "worker"]
+        .iter()
+        .find_map(|n| entries.iter().find(|(name, _)| name == n))
+        .or(entries.first())
+        .map(|(_, command)| command.to_string())
+}
+
 /// A version from the repo or the app env that becomes part of an image tag: without this check
 /// `elixir:{v}` with `v = "80/x"` would be parsed as the registry host `elixir:80`.
 pub fn tag_part(what: &str, v: &str) -> anyhow::Result<String> {

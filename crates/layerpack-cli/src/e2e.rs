@@ -102,6 +102,8 @@ pub struct E2eConfig {
     pub home: PathBuf,
     pub isolated: bool,
     pub only: Option<std::collections::BTreeSet<(String, usize)>>,
+    pub shard: Option<(usize, usize)>,
+    pub retry: bool,
 }
 
 fn docker(args: &[&str]) -> Result<String> {
@@ -756,6 +758,14 @@ fn previous_durations(out: &Path) -> BTreeMap<(String, usize), f64> {
     out_map
 }
 
+pub fn parse_shard(value: &str) -> Result<(usize, usize), String> {
+    value
+        .split_once('/')
+        .and_then(|(part, parts)| Some((part.parse().ok()?, parts.parse().ok()?)))
+        .filter(|(part, parts)| (1..=*parts).contains(part))
+        .ok_or_else(|| "expected PART/PARTS, such as 2/8".to_string())
+}
+
 pub fn failed_cases(path: &Path) -> Result<std::collections::BTreeSet<(String, usize)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut last: BTreeMap<(String, usize), String> = BTreeMap::new();
@@ -795,6 +805,9 @@ pub fn run(cfg: E2eConfig) -> Result<Vec<CaseResult>> {
             }
             cases.push((name.clone(), i, c));
         }
+    }
+    if let Some((part, parts)) = cfg.shard {
+        cases = cases.into_iter().skip(part - 1).step_by(parts).collect();
     }
     let durations = previous_durations(&cfg.out);
     if !durations.is_empty() {
@@ -890,9 +903,9 @@ pub fn run(cfg: E2eConfig) -> Result<Vec<CaseResult>> {
                 if heavy.contains(&(name.clone(), idx)) {
                     *heavy_running.lock().unwrap() -= 1;
                 }
-                if r.status == "fail" && !retried && infra_failure(&r.detail) {
+                if r.status == "fail" && !retried && (cfg.retry || infra_failure(&r.detail)) {
                     eprintln!(
-                        "[e2e] retry  {}/case-{} after infra failure: {}",
+                        "[e2e] retry  {}/case-{} after: {}",
                         r.example,
                         r.case,
                         r.detail
