@@ -6,12 +6,13 @@ use flate2::read::GzDecoder;
 use futures::future::try_join_all;
 use layerpack_fetch::Fetcher;
 use layerpack_oci::tar::{Entry, Kind, TarReader, TarWriter, normalize_mode};
+use layerpack_store::nofollow::{Dir, DirCache};
 use layerpack_store::{Integrity, StoredBlob};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 pub type Bins = Vec<(String, String)>;
 
@@ -396,7 +397,7 @@ pub async fn fetch_all(fetcher: &Fetcher, plan: &InstallPlan) -> Result<Tarballs
     }
     let futs = unique.into_iter().map(|(url, integrity)| async move {
         let what = url.rsplit('/').next().unwrap_or(&url).to_string();
-        let blob = fetcher.blob(&what, &url, integrity).await?;
+        let blob = fetcher.blob_capped(&what, &url, integrity, MAX_TARBALL).await?;
         Ok::<_, anyhow::Error>((url, blob))
     });
     let results = try_join_all(futs).await?;
@@ -438,6 +439,7 @@ pub struct TarEntry {
 /// The largest real packages stay well below it: onnxruntime-node 1.30 is 301 MB unpacked and
 /// @next/swc-linux-x64-gnu 16.4 is 101 MB (npm registry `dist.unpackedSize`).
 const MAX_UNPACKED: u64 = 1 << 30;
+pub const MAX_TARBALL: u64 = MAX_UNPACKED;
 
 fn count_unpacked(total: &mut u64, e: &Entry) -> Result<()> {
     *total = total.saturating_add(e.size);
@@ -815,19 +817,35 @@ pub fn safe_rel_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Confines writes to a root: every directory is checked after symlink resolution.
+/// Confines writes to a root: every directory is opened beneath it without following links, and a link on the
+/// way is only taken when it resolves inside the root.
 pub struct Inside {
+    given: PathBuf,
     root: PathBuf,
-    ok: Mutex<HashSet<PathBuf>>,
+    top: Dir,
+}
+
+fn outside(path: &Path, real: &Path) -> anyhow::Error {
+    anyhow!(
+        "refusing to write outside the install root: {} resolves to {}",
+        path.display(),
+        real.display()
+    )
 }
 
 impl Inside {
     pub fn new(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
+        let real = std::fs::canonicalize(root)?;
         Ok(Inside {
-            root: std::fs::canonicalize(root)?,
-            ok: Mutex::new(HashSet::new()),
+            given: root.to_path_buf(),
+            top: Dir::open(&real)?,
+            root: real,
         })
+    }
+
+    pub fn top(&self) -> &Dir {
+        &self.top
     }
 
     /// True if `path` exists and, with every symlink resolved, stays inside the root.
@@ -835,39 +853,75 @@ impl Inside {
         std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&self.root))
     }
 
-    pub fn dir(&self, dir: &Path) -> Result<()> {
-        if self.ok.lock().unwrap_or_else(|e| e.into_inner()).contains(dir) {
-            return Ok(());
+    fn rel<'a>(&self, path: &'a Path) -> Result<&'a Path> {
+        if path.is_relative() {
+            return Ok(path);
         }
-        let mut existing = dir;
-        while std::fs::symlink_metadata(existing).is_err() {
-            existing = existing
-                .parent()
-                .ok_or_else(|| anyhow!("no existing ancestor for {}", dir.display()))?;
-        }
-        let real = std::fs::canonicalize(existing)?;
-        if !real.starts_with(&self.root) {
-            bail!(
-                "refusing to write outside the install root: {} resolves to {}",
-                dir.display(),
-                real.display()
-            );
-        }
-        std::fs::create_dir_all(dir)?;
-        let real = std::fs::canonicalize(dir)?;
-        if !real.starts_with(&self.root) {
-            bail!(
-                "refusing to write outside the install root: {} resolves to {}",
-                dir.display(),
-                real.display()
-            );
-        }
-        self.ok
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(dir.to_path_buf());
-        Ok(())
+        path.strip_prefix(&self.given)
+            .or_else(|_| path.strip_prefix(&self.root))
+            .map_err(|_| outside(path, path))
     }
+
+    fn resolved(&self, path: &Path) -> Result<PathBuf> {
+        let real = std::fs::canonicalize(self.root.join(self.rel(path)?))?;
+        match real.strip_prefix(&self.root) {
+            Ok(rel) => Ok(rel.to_path_buf()),
+            Err(_) => Err(outside(path, &real)),
+        }
+    }
+
+    fn open(&self, dir: &Path, create: bool) -> Result<Dir> {
+        let rel = self.rel(dir)?;
+        let direct = if create {
+            self.top.create_dir_all(rel)
+        } else {
+            self.top.open_dir(rel)
+        };
+        let linked = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR));
+        match direct {
+            Ok(d) => return Ok(d),
+            Err(e) if !linked(&e) => return Err(e).with_context(|| format!("opening {}", dir.display())),
+            Err(_) => {}
+        }
+        let mut existing = self.root.join(rel);
+        let mut missing = Vec::new();
+        while std::fs::symlink_metadata(&existing).is_err() {
+            let name = existing
+                .file_name()
+                .ok_or_else(|| anyhow!("no existing ancestor for {}", dir.display()))?;
+            missing.push(name.to_os_string());
+            existing.pop();
+        }
+        let mut target = self.resolved(&existing)?;
+        target.extend(missing.iter().rev());
+        let through = if create {
+            self.top.create_dir_all(&target)
+        } else {
+            self.top.open_dir(&target)
+        };
+        through.with_context(|| format!("opening {}", dir.display()))
+    }
+
+    pub fn dir(&self, dir: &Path) -> Result<Dir> {
+        self.open(dir, true)
+    }
+
+    pub fn existing_dir(&self, dir: &Path) -> Result<Dir> {
+        self.open(dir, false)
+    }
+
+    pub fn open_file(&self, path: &Path) -> Result<std::fs::File> {
+        Ok(self.top.open_file(self.resolved(path)?)?)
+    }
+
+    pub fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        Ok(self.top.read(self.resolved(path)?)?)
+    }
+}
+
+fn split_parent(rel: &str) -> (&Path, &str) {
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    (Path::new(dir), name)
 }
 
 pub fn materialize_with(plan: &InstallPlan, tarballs: &Tarballs, root: &Path, types_only: bool) -> Result<u64> {
@@ -879,11 +933,11 @@ pub fn materialize_with(plan: &InstallPlan, tarballs: &Tarballs, root: &Path, ty
         .filter(|p| fetched(p))
         .map(|p| {
             let blob = blob_for(tarballs, p).ok_or_else(|| anyhow!("missing tarball for {}", p.path))?;
-            let dest = root.join(&p.path);
+            let dest = Path::new(&p.path);
             let (n, bins) = if types_only {
-                extract_package_with(p, &blob.path, &dest, true, &inside)?
+                extract_package_with(p, &blob.path, dest, true, &inside)?
             } else {
-                extract_package_streaming(p, &blob.path, &dest, &inside)?
+                extract_package_streaming(p, &blob.path, dest, &inside)?
             };
             Ok((p.path.clone(), n, bins))
         })
@@ -898,29 +952,23 @@ pub fn materialize_with(plan: &InstallPlan, tarballs: &Tarballs, root: &Path, ty
         }
     }
     for l in &plan.links {
-        let dest = root.join(&l.path);
-        if let Some(parent) = dest.parent() {
-            inside.dir(parent)?;
-        }
-        let _ = std::fs::remove_file(&dest);
-        std::os::unix::fs::symlink(&l.target, &dest).with_context(|| format!("linking {}", l.path))?;
+        let (parent, name) = split_parent(&l.path);
+        inside
+            .dir(parent)?
+            .symlink(&l.target, name)
+            .with_context(|| format!("linking {}", l.path))?;
     }
     for (dir, entries) in bin_links(plan, &bins) {
-        let bin_dir = root.join(&dir).join(".bin");
-        inside.dir(&bin_dir)?;
+        let bin_path = Path::new(&dir).join(".bin");
+        let bin_dir = inside.dir(&bin_path)?;
         for (name, target) in entries {
-            let dest = bin_dir.join(&name);
-            let _ = std::fs::remove_file(&dest);
-            std::os::unix::fs::symlink(&target, &dest)?;
-            let resolved = bin_dir.join(&target);
-            if let Ok(real) = std::fs::canonicalize(&resolved)
-                && real.starts_with(&inside.root)
-                && let Ok(meta) = std::fs::metadata(&real)
+            bin_dir.symlink(&target, &name)?;
+            if let Ok(file) = inside.open_file(&bin_path.join(&target))
+                && let Ok(meta) = file.metadata()
             {
-                use std::os::unix::fs::PermissionsExt;
                 let mut perm = meta.permissions();
                 perm.set_mode(perm.mode() | 0o111);
-                let _ = std::fs::set_permissions(&real, perm);
+                let _ = file.set_permissions(perm);
             }
         }
     }
@@ -942,12 +990,20 @@ fn open_tarball(blob: &Path) -> Result<TarReader<BufReader<Box<dyn Read>>>> {
     Ok(TarReader::new(BufReader::with_capacity(128 * 1024, reader)))
 }
 
+fn mark_executable(pkg: &Dir, bins: &Bins) {
+    for (_, t) in bins {
+        if let Some(t) = clean_rel(t)
+            && let Ok(file) = pkg.open_file(&t)
+        {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
 fn extract_package_streaming(p: &InstallPackage, blob: &Path, dest: &Path, inside: &Inside) -> Result<(u64, Bins)> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut tr = open_tarball(blob).with_context(|| format!("extracting {}", p.path))?;
-    inside.dir(dest)?;
-    let mut made: HashSet<std::path::PathBuf> = HashSet::new();
-    made.insert(dest.to_path_buf());
+    let pkg = inside.dir(dest)?;
+    let mut dirs = DirCache::new(&pkg);
     let mut files: Vec<TarEntry> = Vec::new();
     let mut package_json: Option<Vec<u8>> = None;
     let mut total = 0u64;
@@ -961,27 +1017,16 @@ fn extract_package_streaming(p: &InstallPackage, blob: &Path, dest: &Path, insid
             continue;
         };
         let Some(rel) = clean_rel(rest) else { continue };
-        let path = dest.join(&rel);
+        let writing = || format!("writing {}", dest.join(&rel).display());
         if e.kind == Kind::Dir {
-            if made.insert(path.clone()) {
-                inside.dir(&path)?;
-            }
+            dirs.dir(&rel).with_context(writing)?;
             continue;
         }
-        if let Some(parent) = path.parent()
-            && made.insert(parent.to_path_buf())
-        {
-            inside.dir(parent)?;
-        }
         let mode = normalize_mode(e.mode, Kind::File);
-        let _ = std::fs::remove_file(&path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(mode)
-            .open(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let mut f = dirs
+            .parent_of(&rel)
+            .and_then(|(parent, name)| parent.create_file(name, mode))
+            .with_context(writing)?;
         if rel == "package.json" {
             let data = tr.read_data()?;
             std::io::Write::write_all(&mut f, &data)?;
@@ -998,18 +1043,7 @@ fn extract_package_streaming(p: &InstallPackage, blob: &Path, dest: &Path, insid
         });
     }
     let bins = package_bins(p, package_json.as_deref(), &files);
-    for (_, t) in &bins {
-        if let Some(t) = clean_rel(t) {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dest.join(&t);
-            if inside.contains(&path)
-                && let Ok(meta) = std::fs::symlink_metadata(&path)
-                && meta.is_file()
-            {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-    }
+    mark_executable(&pkg, &bins);
     Ok((total, bins))
 }
 
@@ -1021,7 +1055,6 @@ fn extract_package_with(
     inside: &Inside,
 ) -> Result<(u64, Bins)> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut entries = read_tarball(blob).with_context(|| format!("extracting {}", p.path))?;
     let package_json = entries
         .iter()
@@ -1034,35 +1067,24 @@ fn extract_package_with(
         });
     }
     let execs: HashSet<String> = bins.iter().filter_map(|(_, t)| clean_rel(t)).collect();
-    inside.dir(dest)?;
-    let mut made: HashSet<std::path::PathBuf> = HashSet::new();
-    made.insert(dest.to_path_buf());
+    let pkg = inside.dir(dest)?;
+    let mut dirs = DirCache::new(&pkg);
     let mut total = 0u64;
     for e in &entries {
-        let path = dest.join(&e.rel);
+        let writing = || format!("writing {}", dest.join(&e.rel).display());
         if e.kind == Kind::Dir {
-            if made.insert(path.clone()) {
-                inside.dir(&path)?;
-            }
+            dirs.dir(&e.rel).with_context(writing)?;
             continue;
-        }
-        if let Some(parent) = path.parent()
-            && made.insert(parent.to_path_buf())
-        {
-            inside.dir(parent)?;
         }
         let mode = if execs.contains(&e.rel) {
             0o755
         } else {
             normalize_mode(e.mode, Kind::File)
         };
-        let _ = std::fs::remove_file(&path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(mode)
-            .open(&path)?;
+        let mut f = dirs
+            .parent_of(&e.rel)
+            .and_then(|(parent, name)| parent.create_file(name, mode))
+            .with_context(writing)?;
         f.write_all(&e.data)?;
         total += e.data.len() as u64;
     }
@@ -1177,7 +1199,81 @@ mod tests {
         let inside = Inside::new(&root).unwrap();
         assert!(inside.dir(&root.join("node_modules/a")).is_ok());
         assert!(inside.dir(&root.join("evil/node_modules/a")).is_err());
+        assert!(inside.dir(Path::new("evil/node_modules/a")).is_err());
+        assert!(inside.dir(&outside.join("node_modules/a")).is_err());
+        assert!(inside.dir(Path::new("../outside/node_modules/a")).is_err());
         assert!(!outside.join("node_modules").exists());
+        std::os::unix::fs::symlink("node_modules", root.join("alias")).unwrap();
+        inside
+            .dir(&root.join("alias/b/lib"))
+            .unwrap()
+            .write("index.js", "b", 0o644)
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("node_modules/b/lib/index.js")).unwrap(), b"b");
+        assert!(inside.existing_dir(Path::new("alias/b")).is_ok());
+        assert!(inside.existing_dir(Path::new("alias/missing")).is_err());
+        assert!(inside.existing_dir(Path::new("evil")).is_err());
+        assert!(inside.open_file(Path::new("alias/b/lib/index.js")).is_ok());
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("node_modules/leak")).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        assert!(inside.open_file(Path::new("node_modules/leak")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_package_directory_swapped_for_a_link_gets_nothing_written_outside() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("layerpack-inside-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside = Inside::new(&root).unwrap();
+        let pkg = inside.dir(Path::new("node_modules/a")).unwrap();
+        let mut dirs = DirCache::new(&pkg);
+        dirs.parent_of("lib/first.js")
+            .unwrap()
+            .0
+            .write("first.js", "1", 0o644)
+            .unwrap();
+        std::fs::rename(root.join("node_modules/a"), root.join("node_modules/moved")).unwrap();
+        symlink(&outside, root.join("node_modules/a")).unwrap();
+        let (lib, name) = dirs.parent_of("lib/second.js").unwrap();
+        lib.write(name, "2", 0o644).unwrap();
+        let (top, name) = dirs.parent_of("third.js").unwrap();
+        top.write(name, "3", 0o644).unwrap();
+        assert!(inside.dir(Path::new("node_modules/a/other")).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(root.join("node_modules/moved/lib/second.js").exists());
+        assert!(root.join("node_modules/moved/third.js").exists());
+
+        let mut tw = TarWriter::new(Vec::new());
+        tw.file_bytes("package/package.json", 0o644, br#"{"name":"b","bin":"cli.js"}"#)
+            .unwrap();
+        tw.file_bytes("package/cli.js", 0o644, b"#!/usr/bin/env node").unwrap();
+        tw.file_bytes("package/lib/x.js", 0o644, b"x").unwrap();
+        let blob = temp_file("swap-tarball", &tw.finish().unwrap());
+        let p = InstallPackage {
+            path: "node_modules/b".into(),
+            name: "b".into(),
+            version: "1.0.0".into(),
+            source: Source::Bundled,
+            bins: None,
+            has_install_script: false,
+            optional: false,
+            dev: false,
+        };
+        std::fs::create_dir_all(root.join("node_modules/b")).unwrap();
+        symlink(&outside, root.join("node_modules/b/lib")).unwrap();
+        symlink(outside.join("cli.js"), root.join("node_modules/b/cli.js")).unwrap();
+        assert!(extract_package_streaming(&p, &blob, Path::new("node_modules/b"), &inside).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_file(root.join("node_modules/b/lib")).unwrap();
+        let (_, bins) = extract_package_streaming(&p, &blob, Path::new("node_modules/b"), &inside).unwrap();
+        assert_eq!(bins, [("b".to_string(), "cli.js".to_string())]);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let cli = std::fs::symlink_metadata(root.join("node_modules/b/cli.js")).unwrap();
+        assert!(cli.is_file() && cli.permissions().mode() & 0o111 == 0o111);
+        let _ = std::fs::remove_file(&blob);
         let _ = std::fs::remove_dir_all(&base);
     }
 
