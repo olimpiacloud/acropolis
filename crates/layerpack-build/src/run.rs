@@ -750,7 +750,11 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         if let Some(reason) = interrupted
             && first_err.is_none()
         {
-            first_err = Some(Arc::new(anyhow!(reason)));
+            first_err = Some(Arc::new(if reason.starts_with("build interrupted") {
+                anyhow::Error::new(crate::errors::Interrupted(reason)).context("the build was stopped")
+            } else {
+                anyhow!(reason)
+            }));
         }
         if first_err.is_some() {
             for a in &aborts {
@@ -1824,7 +1828,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 .collect::<Result<_>>()?;
             let spec = &ctx.plan.image;
             if let Some((k, _)) = spec.env.iter().find(|(_, v)| v.contains("{env:")) {
-                bail!("internal error: image env {k} still holds an {{env:}} placeholder");
+                bail!(
+                    "image env {k} holds an {{env:}} placeholder: text of the app that reaches the image must not contain it"
+                );
             }
             let mut labels = BTreeMap::new();
             labels.insert("dev.layerpack.plan".to_string(), ctx.plan.hash.clone());
