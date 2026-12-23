@@ -20,6 +20,7 @@ The tests that other builders publish now run on every change, at their current 
 - **The app's own install scripts run**, as `npm install` does: `postinstall`, `install` and `prepare` of the root, the workspace members and the local packages. An app with `"postinstall": "prisma generate"` needed a build command before. `LAYERPACK_INSTALL_SCRIPTS=none` skips them.
 - Prisma's generated client reaches the image with pnpm and in workspaces.
 - `patch-package` patches reach the image, not only the build.
+- Bun is in the image when only the start script needs it, as in `sh docker-entrypoint.sh`.
 - `file:` and `link:` packages are installed without a lockfile too, and the native ones are compiled.
 
 ### Other languages
@@ -39,6 +40,7 @@ The tests that other builders publish now run on every change, at their current 
 - Rust apps that build inside the Rust image, because of OpenSSL or crates from git, keep cargo's cache. A rebuild of our test API went from 41 to 6 seconds.
 - In a Rust workspace, only the crates that changed are compiled. One with five crates went from 105 to 3 seconds.
 - Node tools start a little faster in a rebuild, because their compiled code is kept.
+- System packages that only the image needs, such as `ffmpeg`, are kept for up to a week instead of installed in every build.
 
 ### Images
 

@@ -426,6 +426,8 @@ struct Ctx {
     out: Mutex<HashMap<String, Out>>,
     base_copy: Mutex<Option<tokio::task::JoinHandle<Result<u64>>>>,
     late: Mutex<HashMap<String, Vec<StepFuture>>>,
+    /// Layer steps whose result goes to the app's cache, with its key.
+    system_layers: Mutex<HashMap<String, String>>,
 }
 
 type StepFuture = Shared<BoxFuture<'static, Result<(), Arc<anyhow::Error>>>>;
@@ -628,6 +630,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         out: Mutex::new(HashMap::new()),
         base_copy: Mutex::new(None),
         late: Mutex::new(HashMap::new()),
+        system_layers: Mutex::new(HashMap::new()),
     });
     let secs = |name: &str| {
         opts.env
@@ -1647,7 +1650,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             } else {
                 resolve_alias(ctx, image).await?
             };
-            let (mut lower, image_env) = image_rootfs(ctx, &image).await?;
+            let resolved = resolve_image(ctx, &image).await?;
+            if let Some(layer) = system_layer_step(ctx, step) {
+                let key = system_layer_key(ctx, step, layer, &resolved.manifest_digest);
+                if let Some(l) = load_system_layer(ctx, &layer.id, &key).await {
+                    layerpack_events::log(&step.id, "reused from the previous build");
+                    return Ok(Out::Layer(l));
+                }
+                ctx.system_layers.lock().unwrap().insert(layer.id.clone(), key);
+            }
+            let (mut lower, image_env) = resolved_rootfs(ctx, &resolved).await?;
             for prev in after.iter().chain(lowers.iter()) {
                 match ctx.get(prev) {
                     Out::Upper(p) => lower.push(p),
@@ -1756,7 +1768,14 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
         }
         Action::Layer { dest, from } => {
             let key = layer_cache_key(ctx, step, from);
-            let cached = key.as_ref().and_then(|k| load_cached_layer(ctx, k));
+            let ready = match from {
+                LayerFrom::Upper { step: source, .. } => match ctx.get(source) {
+                    Out::Layer(l) => Some(l),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let cached = ready.or_else(|| key.as_ref().and_then(|k| load_cached_layer(ctx, k)));
             let reused = cached.is_some();
             let layer = match cached {
                 Some(l) => l,
@@ -1766,6 +1785,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 && !reused
             {
                 save_cached_layer(ctx, k, &layer);
+            }
+            let system_key = ctx.system_layers.lock().unwrap().remove(&step.id);
+            if let Some(k) = system_key {
+                save_system_layer(ctx, &step.id, &k, &layer);
             }
             if reused {
                 layerpack_events::log(&step.id, "reused layer built from the same inputs");
@@ -2261,9 +2284,17 @@ async fn resolve_alias(ctx: &Arc<Ctx>, image: &str) -> Result<String> {
     bail!("could not determine the Debian release of {build_image} for a slim runtime image")
 }
 
+async fn resolve_image(ctx: &Arc<Ctx>, image: &str) -> Result<ResolvedImage> {
+    ctx.registry
+        .resolve(&Reference::parse(image)?, &ctx.opts.platform)
+        .await
+}
+
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
-    let r = Reference::parse(image)?;
-    let resolved = ctx.registry.resolve(&r, &ctx.opts.platform).await?;
+    resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
+}
+
+async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
     let mut env = BTreeMap::new();
     if let Some(list) = resolved
         .config
@@ -2659,22 +2690,117 @@ fn layer_cache_key(ctx: &Arc<Ctx>, step: &Step, from: &LayerFrom) -> Option<Stri
     Some(layerpack_store::sha256_bytes(text.as_bytes()).hex())
 }
 
-fn load_cached_layer(ctx: &Arc<Ctx>, key: &str) -> Option<Layer> {
-    let text = std::fs::read_to_string(ctx.opts.home.join("layer-cache").join(format!("{key}.json"))).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let digest = layerpack_store::Integrity::parse_oci(v["digest"].as_str()?).ok()?;
-    let diff_id = layerpack_store::Integrity::parse_oci(v["diff_id"].as_str()?).ok()?;
-    let blob = ctx.store.get(&digest)?;
-    crate::gc::touch(&blob.path);
+/// The layer of a step that only installs system packages, when nothing else needs that step's files.
+fn system_layer_step<'a>(ctx: &'a Ctx, step: &Step) -> Option<&'a Step> {
+    let Action::ImageRun { mount_app: false, .. } = &step.action else {
+        return None;
+    };
+    ctx.cache.as_ref()?;
+    let mut users = ctx.plan.steps.iter().filter(|s| s.deps.contains(&step.id));
+    let layer = users.next()?;
+    let only = users.next().is_none();
+    let whole =
+        matches!(&layer.action, Action::Layer { from: LayerFrom::Upper { step: from, .. }, .. } if *from == step.id);
+    (only && whole).then_some(layer)
+}
+
+/// Changes with the image, the packages and the week: a rebuild days later gets the security updates.
+fn system_layer_key(ctx: &Ctx, step: &Step, layer: &Step, image: &str) -> String {
+    let week = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / (7 * 24 * 3600));
+    let o = ctx.opts.layer;
+    let text = format!(
+        "v1 {} {image} {} {} {:?} {} {week}",
+        env!("CARGO_PKG_VERSION"),
+        step.hash,
+        layer.hash,
+        o.compression,
+        o.level
+    );
+    layerpack_store::sha256_bytes(text.as_bytes()).hex()
+}
+
+/// The app's build steps can write in its cache, so a file there may be a link to another app's: these never follow one.
+pub(crate) fn open_in_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(crate) fn create_in_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(path);
+    std::fs::File::options().write(true).create_new(true).open(path)
+}
+
+async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer> {
+    let dir = ctx.cache.as_ref()?.dir.clone();
+    let v: serde_json::Value =
+        serde_json::from_reader(open_in_cache(&dir.join(format!("system-{id}.json"))).ok()?).ok()?;
+    if v["key"].as_str()? != key {
+        return None;
+    }
+    let mut layer = layer_from_json(&v, PathBuf::new())?;
+    let (store, digest) = (ctx.store.clone(), layer.digest.clone());
+    let blob = dir.join(format!("system-{id}.blob"));
+    let stored = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let mut file = open_in_cache(&blob)?;
+        // The store checks the digest while it takes the file.
+        Ok(store.put_reader("system layer", &mut file, Some(digest))?.path)
+    })
+    .await
+    .ok()?;
+    layer.path = stored.ok()?;
+    Some(layer)
+}
+
+fn save_system_layer(ctx: &Ctx, id: &str, key: &str, layer: &Layer) {
+    let Some(cache) = &ctx.cache else { return };
+    let mut v = layer_json(layer);
+    v["key"] = key.into();
+    let save = || -> Result<()> {
+        let mut blob = create_in_cache(&cache.dir.join(format!("system-{id}.blob")))?;
+        std::io::copy(&mut std::fs::File::open(&layer.path)?, &mut blob)?;
+        serde_json::to_writer(create_in_cache(&cache.dir.join(format!("system-{id}.json")))?, &v)?;
+        Ok(())
+    };
+    if let Err(e) = save() {
+        layerpack_events::log(id, format!("not kept for the next build: {e:#}"));
+    }
+}
+
+fn layer_from_json(v: &serde_json::Value, path: PathBuf) -> Option<Layer> {
     Some(Layer {
-        digest,
-        diff_id,
+        digest: layerpack_store::Integrity::parse_oci(v["digest"].as_str()?).ok()?,
+        diff_id: layerpack_store::Integrity::parse_oci(v["diff_id"].as_str()?).ok()?,
         size: v["size"].as_u64()?,
         uncompressed_size: v["uncompressed_size"].as_u64()?,
         media_type: v["media_type"].as_str()?.to_string(),
-        path: blob.path,
+        path,
         comment: v["comment"].as_str().unwrap_or("").to_string(),
     })
+}
+
+fn layer_json(l: &Layer) -> serde_json::Value {
+    serde_json::json!({
+        "digest": l.digest.to_oci(),
+        "diff_id": l.diff_id.to_oci(),
+        "size": l.size,
+        "uncompressed_size": l.uncompressed_size,
+        "media_type": l.media_type,
+        "comment": l.comment,
+    })
+}
+
+fn load_cached_layer(ctx: &Arc<Ctx>, key: &str) -> Option<Layer> {
+    let text = std::fs::read_to_string(ctx.opts.home.join("layer-cache").join(format!("{key}.json"))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut layer = layer_from_json(&v, PathBuf::new())?;
+    layer.path = ctx.store.get(&layer.digest)?.path;
+    crate::gc::touch(&layer.path);
+    Some(layer)
 }
 
 fn save_cached_layer(ctx: &Arc<Ctx>, key: &str, l: &Layer) {
@@ -2682,14 +2808,7 @@ fn save_cached_layer(ctx: &Arc<Ctx>, key: &str, l: &Layer) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let v = serde_json::json!({
-        "digest": l.digest.to_oci(),
-        "diff_id": l.diff_id.to_oci(),
-        "size": l.size,
-        "uncompressed_size": l.uncompressed_size,
-        "media_type": l.media_type,
-        "comment": l.comment,
-    });
+    let v = layer_json(l);
     let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
@@ -2889,6 +3008,13 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                         format!("{dest}/{to}")
                     };
                     let src = t.root.join(from);
+                    // `bunx` is a link to `bun`: a second copy would weigh as much as the first.
+                    if let Ok(target) = std::fs::read_link(&src)
+                        && let Some(target) = target.to_str().filter(|t| files.iter().any(|(_, to)| to == t))
+                    {
+                        tw.symlink(&full, target)?;
+                        continue;
+                    }
                     let mut f = std::fs::File::open(&src).with_context(|| format!("opening {}", src.display()))?;
                     let size = f.metadata()?.len();
                     tw.file_reader(&full, 0o755, size, &mut f)?;

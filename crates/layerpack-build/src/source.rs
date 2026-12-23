@@ -292,9 +292,9 @@ pub fn copy_tree(src: &Path, dst: &Path, ignore: &Ignore) -> Result<u64> {
 /// Gives each file that is the same as in the previous build the time it had then. Cargo compares times, so without
 /// this every crate of a workspace is compiled again. A file that changed keeps the time of its copy, now.
 pub fn keep_times(root: &Path, list: &Path) -> Result<()> {
-    let before: std::collections::HashMap<String, (String, u64)> = std::fs::read(list)
+    let before: std::collections::HashMap<String, (String, u64)> = crate::run::open_in_cache(list)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
         .unwrap_or_default();
     let entries = walk(root, &Ignore::new(&[]))?;
     let after: std::collections::HashMap<String, (String, u64)> = entries
@@ -317,7 +317,7 @@ pub fn keep_times(root: &Path, list: &Path) -> Result<()> {
             Ok((e.rel.clone(), (hash, time)))
         })
         .collect::<Result<_>>()?;
-    std::fs::write(list, serde_json::to_vec(&after)?)?;
+    std::io::Write::write_all(&mut crate::run::create_in_cache(list)?, &serde_json::to_vec(&after)?)?;
     Ok(())
 }
 
