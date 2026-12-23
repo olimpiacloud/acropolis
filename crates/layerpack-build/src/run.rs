@@ -2415,6 +2415,10 @@ async fn resolve_image(ctx: &Arc<Ctx>, image: &str) -> Result<ResolvedImage> {
         .await
 }
 
+fn repo_image(image: &str, env: &Env) -> Result<Reference> {
+    Reference::parse_untrusted(image, env.flag("ALLOW_PRIVATE_REGISTRY"))
+}
+
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
     resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
 }
@@ -3375,7 +3379,9 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             .await?
         }
         LayerFrom::Image { image, include } => {
-            let (layers, _) = image_rootfs(ctx, image).await?;
+            let named = repo_image(image, &ctx.opts.env)?;
+            let resolved = ctx.registry.resolve(&named, &ctx.opts.platform).await?;
+            let (layers, _) = resolved_rootfs(ctx, &resolved).await?;
             let include = include.clone();
             let image = image.clone();
             tokio::task::spawn_blocking(move || {
@@ -4111,6 +4117,30 @@ mod tests {
         assert!(out.contains(&format!("HOME={}", neutral.display())), "{out}");
         assert!(out.contains(&format!("cwd: {}", neutral.display())), "{out}");
         assert!(!out.contains("CARGO_"), "{out}");
+    }
+
+    #[test]
+    fn images_named_by_the_repo_are_public_and_anonymous() {
+        let mut env = Env::default();
+        for image in [
+            "localhost:5000/other-tenant/app:latest",
+            "127.0.0.1:5000/x",
+            "10.0.0.5/x:1",
+            "169.254.169.254/x",
+            "[::1]:5000/x",
+        ] {
+            let err = repo_image(image, &env).unwrap_err();
+            assert_eq!(
+                crate::errors::classify(&err),
+                crate::errors::ErrorClass::Config,
+                "{err:#}"
+            );
+        }
+        let named = repo_image("ghcr.io/owner/tool:1", &env).unwrap();
+        assert!(named.anonymous);
+        assert!(!Reference::parse("ghcr.io/owner/tool:1").unwrap().anonymous);
+        env.vars.insert("LAYERPACK_ALLOW_PRIVATE_REGISTRY".into(), "1".into());
+        assert!(repo_image("localhost:5000/x", &env).unwrap().anonymous);
     }
 
     struct Sleeper;
