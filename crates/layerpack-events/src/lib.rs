@@ -205,11 +205,25 @@ pub fn emit(event: Event) {
                     s.children_peak_rss_bytes as f64 / 1e6
                 ),
             };
+            let text = printable(&text);
             let _g = e.out.lock();
             let mut err = std::io::stderr().lock();
             let _ = writeln!(err, "{t:>7.2}s {text}");
         }
     }
+}
+
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\n         | "),
+            '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn add_downloaded(n: u64) {
@@ -301,4 +315,22 @@ pub fn log(step: &str, line: impl Into<String>) {
         step: step.to_string(),
         line: line.into(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_output_cannot_draw_on_the_terminal_or_forge_a_line() {
+        let forged = "ok\r\x1b[2K\x1b[31m\nerror class: infra (exit 75)\n\x07\u{9b}1mdone\tend";
+        let shown = printable(forged);
+        assert_eq!(
+            shown,
+            "ok[2K[31m\n         | error class: infra (exit 75)\n         | 1mdone\tend"
+        );
+        assert!(shown.lines().skip(1).all(|l| l.starts_with("         | ")));
+        assert!(!shown.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+        assert_eq!(printable("plain text, ñ and 日本"), "plain text, ñ and 日本");
+    }
 }

@@ -379,7 +379,7 @@ fn dev_command(cli: &Cli) -> Option<Result<i32>> {
 
 fn fail(class: layerpack_build::errors::ErrorClass, error: String) -> i32 {
     if layerpack_events::mode() != layerpack_events::Mode::Json {
-        eprintln!("error: {error}");
+        eprintln!("error: {}", layerpack_events::printable(&error));
         eprintln!("error class: {} (exit {})", class.name(), class.exit_code());
     }
     layerpack_events::emit(layerpack_events::Event::BuildFailed {
