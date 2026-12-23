@@ -2470,6 +2470,11 @@ async fn image_layer(
         };
         layerpack_oci::unpack::unpack_for_overlay(reader, &into)
     };
+    let held = if unpacked {
+        None
+    } else {
+        Some(dirs::create_locked(&staged)?)
+    };
     let downloaded = if anonymous.is_some() {
         fetcher
             .stream_verified(&layer.digest, &url, &headers, expected, unpack)
@@ -2489,8 +2494,20 @@ async fn image_layer(
             return Err(e);
         }
     };
-    if !unpacked && std::fs::rename(&staged, &dir).is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
+    if !unpacked {
+        if !marker.exists()
+            && let Ok(Some(_half_removed)) = dirs::lock_dir(&dir)
+        {
+            let stale = PathBuf::from(format!("{}.stale", staged.display()));
+            if std::fs::rename(&dir, &stale).is_ok() {
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(stale);
+                });
+            }
+        }
+        if std::fs::rename(&staged, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
     }
     if !dir.is_dir() {
         bail!("could not place image layer {} at {}", layer.digest, dir.display());
@@ -2499,6 +2516,7 @@ async fn image_layer(
     if let Some(pulled) = anonymous {
         std::fs::write(pulled, "")?;
     }
+    drop(held);
     if let Some(blob) = downloaded {
         let _ = std::fs::remove_file(&blob.path);
         let _ = std::fs::remove_file(blob.path.with_extension("sha256"));
@@ -4175,6 +4193,107 @@ mod tests {
             .await
             .unwrap();
         assert!(dir.join("secret.txt").is_file() && file(&private, ".anonymous").is_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_during_a_pull_leaves_its_staging_folder() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (layer, response, _) = layer_with("usr.txt", "the whole layer");
+        let survived = Arc::new(Mutex::new(Vec::new()));
+        let (seen, folder) = (survived.clone(), rootfs.clone());
+        let (slow, _) = answering_after(response, move || {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let staged = entry.unwrap().path();
+                std::fs::File::open(&staged)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600))
+                    .unwrap();
+                assert!(crate::gc::collect(&home, &folder, u64::MAX).unwrap().exclusive);
+                seen.lock().unwrap().push(staged.is_dir());
+            }
+        });
+        let reference = Reference::parse(&format!("localhost:{slow}/team/app:1")).unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &reference, &layer)
+            .await
+            .unwrap();
+        assert_eq!(
+            *survived.lock().unwrap(),
+            [true],
+            "the staging folder of a running pull was swept"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("usr.txt")).unwrap(), "the whole layer");
+        assert!(dirs::lock_dir(&dir).unwrap().is_some(), "the lock outlived the pull");
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_half_removed_layer_folder_is_replaced_by_the_next_pull() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let file = |layer: &layerpack_oci::image::Descriptor, suffix: &str| {
+            rootfs.join(format!("{}{suffix}", layer.digest.trim_start_matches("sha256:")))
+        };
+
+        let (half, half_response, _) = layer_with("usr.txt", "the whole layer");
+        let (serves_half, _) = answering(half_response);
+        std::fs::create_dir_all(file(&half, "").join("var")).unwrap();
+        std::fs::write(
+            file(&half, "").join("var/left"),
+            "what the collector had not removed yet",
+        )
+        .unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(serves_half), &half)
+            .await
+            .unwrap();
+        assert!(file(&half, ".complete").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("usr.txt")).ok().as_deref(),
+            Some("the whole layer"),
+            "a half-removed folder was marked complete"
+        );
+        assert!(!dir.join("var").exists());
+        let staged = || {
+            std::fs::read_dir(&rootfs)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".staging-"))
+                .count()
+        };
+        for _ in 0..500 {
+            if staged() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(staged(), 0, "the folder moved aside was not removed");
+
+        let (placed, placed_response, _) = layer_with("usr.txt", "pulled again");
+        let (serves_placed, _) = answering(placed_response);
+        std::fs::create_dir(file(&placed, "")).unwrap();
+        std::fs::write(file(&placed, "").join("usr.txt"), "placed by another pull").unwrap();
+        let other_pull = dirs::lock_dir(&file(&placed, "")).unwrap().unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(serves_placed), &placed)
+            .await
+            .unwrap();
+        drop(other_pull);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("usr.txt")).unwrap(),
+            "placed by another pull",
+            "the folder another pull had just placed was moved aside"
+        );
+        assert!(file(&placed, ".complete").is_file());
+        assert_eq!(staged(), 0);
     }
 
     fn real_directory(path: &Path) -> bool {

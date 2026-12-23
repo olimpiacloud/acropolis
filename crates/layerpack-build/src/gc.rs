@@ -181,9 +181,15 @@ fn sweep_leftovers(home: &Path, rootfs: &Path, older_than: Duration) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if (name.starts_with('.') && (name.contains(".staging-") || name.ends_with(".stale"))) && old(&p) {
-                remove(&p);
+            if !(name.starts_with('.') && (name.contains(".staging-") || name.ends_with(".stale"))) || !old(&p) {
+                continue;
             }
+            let folder = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+            let lock = folder.then(|| crate::dirs::lock_dir(&p));
+            if matches!(lock, Some(Ok(None) | Err(_))) {
+                continue;
+            }
+            remove(&p);
         }
     }
     for app in entries(&home.join("cache").join("apps")) {
@@ -372,6 +378,37 @@ mod tests {
         assert!(!left.exists(), "the leftover of a cancelled pull stayed");
         assert!(running.join("etc/os-release").is_file());
         assert!(rootfs.join("abcd/etc/os-release").is_file() && rootfs.join("abcd.complete").is_file());
+    }
+
+    #[test]
+    fn a_staging_folder_is_swept_only_when_it_is_old_and_its_lock_is_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        let (running, killed, moved_aside) = (
+            rootfs.join(".abcd.staging-7-00000000000000ff"),
+            rootfs.join(".ef01.staging-7-00000000000000aa"),
+            rootfs.join(".ef01.staging-7-00000000000000bb.stale"),
+        );
+        for dir in [&running, &killed, &moved_aside] {
+            std::fs::create_dir_all(dir.join("usr")).unwrap();
+            std::fs::write(dir.join("usr/file"), "x").unwrap();
+            File::open(dir)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(30 * 24 * 3600))
+                .unwrap();
+        }
+        let pull = crate::dirs::lock_dir(&running).unwrap().unwrap();
+        let placing = crate::dirs::lock_dir(&moved_aside).unwrap().unwrap();
+        assert!(collect(&home, &rootfs, u64::MAX).unwrap().exclusive);
+        assert!(
+            running.join("usr/file").is_file(),
+            "the staging folder of a running pull was swept"
+        );
+        assert!(moved_aside.join("usr/file").is_file());
+        assert!(!killed.exists(), "the leftover of a killed pull stayed");
+        drop((pull, placing));
+        collect(&home, &rootfs, u64::MAX).unwrap();
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
     }
 
     #[test]

@@ -92,6 +92,27 @@ fn lock_now(file: &File) -> std::io::Result<bool> {
     }
 }
 
+pub(crate) fn lock_dir(dir: &Path) -> std::io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let held = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    Ok(lock_now(&held)?.then_some(held))
+}
+
+pub(crate) fn create_locked(dir: &Path) -> Result<File> {
+    std::fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    match lock_dir(dir) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => bail!("{} is locked by another process", dir.display()),
+        Err(e) => {
+            let _ = std::fs::remove_dir(dir);
+            Err(e).with_context(|| format!("flock on {}: it must be on a local filesystem", dir.display()))
+        }
+    }
+}
+
 fn new_lock(dir: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     File::options()
