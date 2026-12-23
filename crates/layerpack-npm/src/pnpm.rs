@@ -504,7 +504,9 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
 }
 
 pub fn workspace_globs(app_dir: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(app_dir.join("pnpm-workspace.yaml")) else {
+    let Ok(text) =
+        layerpack_store::nofollow::Root::open(app_dir).and_then(|app| app.read_to_string("pnpm-workspace.yaml"))
+    else {
         return Vec::new();
     };
     let Ok(v) = serde_norway::from_str::<Value>(&text) else {

@@ -291,9 +291,7 @@ pub fn expand_globs(app_dir: &Path, globs: &[String]) -> Vec<(String, serde_json
         for d in dirs {
             let file = app_dir.join(&d).join("package.json");
             // A workspace symlinked out of the repo must not read host files.
-            if inside.contains(&file)
-                && file.is_file()
-                && let Ok(text) = std::fs::read(&file)
+            if let Ok(text) = inside.read_capped(&file, layerpack_store::nofollow::MAX_FILE)
                 && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
             {
                 out.push((d, v));
@@ -350,6 +348,19 @@ mod tests {
                 base.join("other").to_string_lossy().into_owned(),
             ],
         );
+        let dirs: Vec<&str> = found.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(dirs, vec!["packages/a"]);
+        for dir in ["big", "pipe", "endless"] {
+            std::fs::create_dir_all(app.join("packages").join(dir)).unwrap();
+        }
+        std::fs::File::create(app.join("packages/big/package.json"))
+            .unwrap()
+            .set_len(layerpack_store::nofollow::MAX_FILE + 1)
+            .unwrap();
+        let pipe = std::ffi::CString::new(app.join("packages/pipe/package.json").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/zero", app.join("packages/endless/package.json")).unwrap();
+        let found = expand_globs(&app, &["packages/*".into()]);
         let dirs: Vec<&str> = found.iter().map(|(d, _)| d.as_str()).collect();
         assert_eq!(dirs, vec!["packages/a"]);
         let _ = std::fs::remove_dir_all(&base);

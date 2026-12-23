@@ -836,10 +836,10 @@ fn outside(path: &Path, real: &Path) -> anyhow::Error {
 impl Inside {
     pub fn new(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
-        let real = std::fs::canonicalize(root)?;
+        let (real, top) = Dir::open_canonical(root)?;
         Ok(Inside {
             given: root.to_path_buf(),
-            top: Dir::open(&real)?,
+            top,
             root: real,
         })
     }
@@ -916,6 +916,10 @@ impl Inside {
 
     pub fn read(&self, path: &Path) -> Result<Vec<u8>> {
         Ok(self.top.read(self.resolved(path)?)?)
+    }
+
+    pub fn read_capped(&self, path: &Path, max: u64) -> Result<Vec<u8>> {
+        Ok(self.top.read_capped(self.resolved(path)?, max)?)
     }
 }
 

@@ -1,4 +1,5 @@
-use crate::install::{InstallPackage, InstallPlan};
+use crate::install::{Inside, InstallPackage, InstallPlan};
+use layerpack_store::nofollow::{MAX_FILE, Root};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -62,12 +63,17 @@ pub fn lifecycle_jobs(plan: &InstallPlan, root: &Path, policy: &Policy) -> Vec<S
         db.cmp(&da).then(a.path.cmp(&b.path))
     });
     let mut out = Vec::new();
+    let Ok(inside) = Inside::new(root) else {
+        return out;
+    };
     for p in pkgs {
         if !policy.allows(&p.name) {
             continue;
         }
-        let dir = root.join(&p.path);
-        let Ok(text) = std::fs::read(dir.join("package.json")) else {
+        let Ok(dir) = inside.existing_dir(Path::new(&p.path)) else {
+            continue;
+        };
+        let Ok(text) = dir.read_capped("package.json", MAX_FILE) else {
             continue;
         };
         let Ok(pj) = serde_json::from_slice::<Value>(&text) else {
@@ -88,7 +94,10 @@ pub fn lifecycle_jobs(plan: &InstallPlan, root: &Path, policy: &Policy) -> Vec<S
                 commands.push((stage.to_string(), c.clone()));
             }
         }
-        if !scripts.contains_key("install") && !scripts.contains_key("preinstall") && dir.join("binding.gyp").exists() {
+        if !scripts.contains_key("install")
+            && !scripts.contains_key("preinstall")
+            && dir.is_file("binding.gyp").unwrap_or(false)
+        {
             commands.insert(0, ("install".to_string(), "node-gyp rebuild".to_string()));
         }
         if !commands.is_empty() {
@@ -125,7 +134,8 @@ pub fn policy_for(manager: &str, app_root: &Path, package_json: &Value, override
 /// list pnpm >= 10 builds nothing and older versions build everything. The version comes from `packageManager`
 /// only: lockfile 9.0 is written by pnpm 9, 10 and 11, and Railpack installs pnpm 9 for it.
 fn pnpm_policy(app_root: &Path, package_json: &Value) -> Policy {
-    let workspace: Value = std::fs::read_to_string(app_root.join("pnpm-workspace.yaml"))
+    let workspace: Value = Root::open(app_root)
+        .and_then(|app| app.read_to_string("pnpm-workspace.yaml"))
         .ok()
         .and_then(|t| serde_norway::from_str(&t).ok())
         .unwrap_or_default();
@@ -215,5 +225,93 @@ mod tests {
         std::fs::write(dir.join("pnpm-workspace.yaml"), "dangerouslyAllowAllBuilds: true\n").unwrap();
         assert_eq!(policy(json!({"packageManager": "pnpm@10.4.1"})), Policy::All);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pnpm_workspace_file_is_a_regular_file_of_the_app() {
+        let tmp = std::env::temp_dir().join(format!("layerpack-pnpm-workspace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (app, outside) = (tmp.join("app"), tmp.join("outside.yaml"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(&outside, "dangerouslyAllowAllBuilds: true\npackages:\n  - host/*\n").unwrap();
+        let pnpm10 = json!({"packageManager": "pnpm@10.4.1"});
+        for target in [outside.as_path(), Path::new("/dev/zero")] {
+            let _ = std::fs::remove_file(app.join("pnpm-workspace.yaml"));
+            std::os::unix::fs::symlink(target, app.join("pnpm-workspace.yaml")).unwrap();
+            assert_eq!(policy_for("pnpm", &app, &pnpm10, None), Policy::None);
+            assert!(crate::pnpm::workspace_globs(&app).is_empty());
+        }
+        std::fs::remove_file(app.join("pnpm-workspace.yaml")).unwrap();
+        std::fs::copy(&outside, app.join("pnpm-workspace.yaml")).unwrap();
+        assert_eq!(policy_for("pnpm", &app, &pnpm10, None), Policy::All);
+        assert_eq!(crate::pnpm::workspace_globs(&app), ["host/*"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_scripts_come_from_regular_manifests_inside_the_tree() {
+        let tmp = std::env::temp_dir().join(format!("layerpack-script-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (root, outside) = (tmp.join("root"), tmp.join("outside"));
+        let scripted = r#"{"scripts":{"postinstall":"echo run"}}"#;
+        for dir in [
+            root.join("node_modules/real"),
+            root.join("node_modules/native"),
+            root.join("node_modules/big"),
+            root.join("node_modules/endless"),
+            outside.join("node_modules/host"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(root.join("node_modules/real/package.json"), scripted).unwrap();
+        std::fs::write(root.join("node_modules/native/package.json"), "{}").unwrap();
+        std::fs::write(root.join("node_modules/native/binding.gyp"), "{}").unwrap();
+        std::fs::write(outside.join("node_modules/host/package.json"), scripted).unwrap();
+        std::fs::write(outside.join("node_modules/host/binding.gyp"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("vendor")).unwrap();
+        std::os::unix::fs::symlink("node_modules", root.join("alias")).unwrap();
+        std::fs::File::create(root.join("node_modules/big/package.json"))
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("node_modules/endless/package.json")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("node_modules/endless/binding.gyp")).unwrap();
+        let package = |path: &str| InstallPackage {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            version: "1.0.0".into(),
+            source: crate::install::Source::Bundled,
+            bins: None,
+            has_install_script: true,
+            optional: false,
+            dev: false,
+        };
+        let plan = InstallPlan {
+            packages: [
+                "node_modules/real",
+                "node_modules/native",
+                "node_modules/big",
+                "node_modules/endless",
+                "vendor/node_modules/host",
+                "alias/real",
+                "node_modules/missing",
+            ]
+            .map(package)
+            .to_vec(),
+            ..Default::default()
+        };
+        let jobs: Vec<(String, String)> = lifecycle_jobs(&plan, &root, &Policy::All)
+            .into_iter()
+            .map(|j| (j.path, j.commands[0].1.clone()))
+            .collect();
+        assert_eq!(
+            jobs,
+            [
+                ("node_modules/native".to_string(), "node-gyp rebuild".to_string()),
+                ("node_modules/real".to_string(), "echo run".to_string()),
+                ("alias/real".to_string(), "echo run".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
