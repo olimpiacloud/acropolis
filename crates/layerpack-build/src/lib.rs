@@ -28,6 +28,7 @@ pub fn app_name(dir: &Path) -> String {
 }
 
 pub fn plan_app(dir: &Path, env: &Env) -> Result<Plan> {
+    let dir = &std::path::absolute(dir)?;
     let mut env = env.clone();
     if let Some(cfg) = config::load(dir, &env)? {
         config::apply(&cfg, &mut env)?;
@@ -434,6 +435,25 @@ pub async fn build(opts: BuildOptions, exec: Arc<dyn layerpack_exec::Executor>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_given_by_a_relative_path_is_planned_with_its_config_file() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"app","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("railpack.json"),
+            r#"{"deploy":{"startCommand":"node from-the-config.js"}}"#,
+        )
+        .unwrap();
+        let relative = Path::new(tmp.path().file_name().unwrap());
+        assert!(relative.is_relative() && relative.join("railpack.json").exists());
+        let plan = plan_app(relative, &Env::default()).unwrap();
+        assert!(serde_json::to_string(&plan).unwrap().contains("from-the-config"));
+    }
 
     #[test]
     fn apt_package_names_are_names_and_nothing_else() {
