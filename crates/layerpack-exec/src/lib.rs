@@ -825,6 +825,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&creds);
     }
 
+    /// The isolation tests return early on a machine that cannot isolate: in CI that would be a green run that checked
+    /// nothing.
+    #[test]
+    fn ci_can_run_the_isolation_tests() {
+        if std::env::var_os("CI").is_some() {
+            assert_eq!(unsafe { libc::geteuid() }, 0, "the tests must run as root");
+            assert!(probe_netns(), "this machine cannot create a network namespace");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_without_network_cannot_reach_the_host() {
+        if unsafe { libc::geteuid() } != 0 || !probe_netns() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = format!(
+            "exec bash -c 'exec 3<>/dev/tcp/127.0.0.1/{}'",
+            listener.local_addr().unwrap().port()
+        );
+        let work = std::env::temp_dir().join(format!("layerpack-exec-net-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let e = HostExecutor::detect();
+        let run = |network: bool| {
+            let mut c = sh(&connect, &work);
+            c.writable = vec![work.clone()];
+            c.network = network;
+            e.run_masked(c, Vec::new())
+        };
+        assert!(run(true).await.is_ok());
+        assert!(run(false).await.is_err());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     #[tokio::test]
     async fn steps_only_write_their_own_directories() {
         if unsafe { libc::geteuid() } != 0 || !probe_netns() {

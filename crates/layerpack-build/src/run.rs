@@ -3180,6 +3180,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_files_never_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, other) = (tmp.path().join("mine"), tmp.path().join("other"));
+        std::fs::write(&other, "of another app").unwrap();
+        std::os::unix::fs::symlink(&other, &mine).unwrap();
+        assert!(open_in_cache(&mine).is_err());
+        std::io::Write::write_all(&mut create_in_cache(&mine).unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "of another app");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "new");
+        assert!(open_in_cache(&mine).is_ok());
+    }
+
+    #[test]
+    fn a_pipe_in_the_cache_does_not_hang_the_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipe = tmp.path().join("src.times");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("main.rs"), "fn main() {}").unwrap();
+        crate::source::keep_times(&src, &pipe).unwrap();
+        assert!(std::fs::read_to_string(&pipe).unwrap().contains("main.rs"));
+    }
+
+    #[test]
     fn patch_package_file_names() {
         for (file, spec) in [
             ("ms+2.1.3.patch", "ms@2.1.3"),

@@ -7,11 +7,14 @@ const [, , dirA, dirB, outDir] = process.argv;
 const exe = fs.readdirSync(process.env.HOME + "/.cache/ms-playwright").filter((d) => d.startsWith("chromium-")).map((d) => process.env.HOME + "/.cache/ms-playwright/" + d + "/chrome-linux64/chrome").find((p) => fs.existsSync(p));
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 
-function serve(root) {
+function serve(folder) {
+  const root = path.resolve(folder);
   return new Promise((resolve) => {
     const s = http.createServer((req, res) => {
-      let p = path.resolve(root, "." + path.sep + decodeURIComponent(req.url.split("?")[0]));
-      if (!p.startsWith(path.resolve(root) + path.sep) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(root, "index.html");
+      const index = path.join(root, "index.html");
+      let p = path.resolve(root, `.${path.sep}${decodeURIComponent(req.url.split("?")[0])}`);
+      if (!p.startsWith(root + path.sep)) p = index;
+      if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = index;
       res.writeHead(200, { "content-type": types[path.extname(p)] || "application/octet-stream" });
       fs.createReadStream(p).pipe(res);
     });
