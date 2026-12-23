@@ -59,7 +59,10 @@ pub fn ensure_tls() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // Err only if another provider is already installed, which serves as well.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // rustls prefers aws-lc-rs for its post-quantum key exchange; ring makes a smaller binary (see Cargo.toml).
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     });
 }
 
