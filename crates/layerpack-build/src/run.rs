@@ -665,6 +665,9 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         hash: plan.hash.clone(),
         steps: plan.steps.len(),
     });
+    for warning in exec.warnings() {
+        layerpack_events::log("sandbox", format!("warning: {warning}"));
+    }
     let home_lock = crate::gc::shared(&opts.home);
     let cache = open_app_cache(&opts);
     let stable_src = opts.env.config("CACHE_SRC").map(|(v, _)| v != "0").unwrap_or(true);

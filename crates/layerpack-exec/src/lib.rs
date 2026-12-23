@@ -161,6 +161,9 @@ pub trait Executor: Send + Sync {
     fn name(&self) -> &'static str;
     fn hermetic(&self) -> bool;
     fn run(&self, cmd: Cmd) -> BoxFuture<'_, Result<Output>>;
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +619,25 @@ fn operator_masks(list: Option<&OsStr>) -> Result<Vec<PathBuf>> {
         paths.push(path);
     }
     Ok(paths)
+}
+
+fn missing_masks(list: Option<&OsStr>) -> Vec<String> {
+    let mut missing: Vec<PathBuf> = operator_masks(list)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| std::fs::canonicalize(path).is_err())
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
+        .iter()
+        .map(|path| {
+            format!(
+                "LAYERPACK_MASK_PATHS: {} does not exist, so build steps are not kept from it",
+                path.display()
+            )
+        })
+        .collect()
 }
 
 fn private_tmp(dir: &Path) -> Result<(PathBuf, fd::Identity)> {
@@ -1135,9 +1157,20 @@ impl Executor for HostExecutor {
             self.run_masked(cmd, masked).await
         })
     }
+
+    fn warnings(&self) -> Vec<String> {
+        if !self.hardens() {
+            return Vec::new();
+        }
+        missing_masks(std::env::var_os("LAYERPACK_MASK_PATHS").as_deref())
+    }
 }
 
 impl HostExecutor {
+    fn hardens(&self) -> bool {
+        self.isolation == Isolation::NetNamespace && unsafe { libc::geteuid() } == 0
+    }
+
     async fn run_masked(&self, cmd: Cmd, masked: Vec<PathBuf>) -> Result<Output> {
         if cmd.argv.is_empty() {
             bail!("empty command");
@@ -1147,7 +1180,7 @@ impl HostExecutor {
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
         c.process_group(0);
-        let hardened = unsafe { libc::geteuid() } == 0 && self.isolation == Isolation::NetNamespace;
+        let hardened = self.hardens();
         if hardened {
             recursive_readonly(mount_setattr_errno())?;
             let readonly: Vec<PathBuf> = self.readonly.iter().chain(&cmd.readonly).cloned().collect();
@@ -1914,6 +1947,33 @@ mod tests {
             assert!(with(Some(allowed)).iter().all(|m| !m.ends_with("run")), "{allowed}");
         }
         assert!(with(Some("1")).contains(&PathBuf::from("/root/.docker")));
+    }
+
+    #[tokio::test]
+    async fn a_mask_path_that_does_not_exist_is_reported_and_does_not_fail_the_step() {
+        let tmp = scratch("missing-mask");
+        std::fs::create_dir_all(tmp.join("there")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("nowhere"), tmp.join("dangling")).unwrap();
+        let (there, gone, dangling) = (tmp.join("there"), tmp.join("gone"), tmp.join("dangling"));
+        let list = std::ffi::OsString::from(format!(
+            "{}:{}::{}:{}",
+            there.display(),
+            gone.display(),
+            dangling.display(),
+            gone.display()
+        ));
+        let warnings = missing_masks(Some(&list));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains(&*dangling.to_string_lossy()) && warnings[0].contains("does not exist"));
+        assert!(warnings[1].contains(&*gone.to_string_lossy()));
+        assert!(missing_masks(None).is_empty());
+        assert!(missing_masks(Some(OsStr::new("relative/path"))).is_empty());
+        if can_harden() {
+            let e = HostExecutor::detect().with_readonly(vec![tmp.clone()]);
+            let run = e.run_masked(sh("true", &tmp), vec![there, gone, dangling]).await;
+            assert!(run.is_ok(), "{run:?}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
