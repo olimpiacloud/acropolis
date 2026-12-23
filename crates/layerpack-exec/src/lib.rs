@@ -780,6 +780,11 @@ impl Mounts {
         {
             wanted.insert(resolv, Wanted::new(Kind::Readonly, false));
         }
+        let given: Vec<PathBuf> = wanted
+            .iter()
+            .filter(|(_, w)| matches!(w.kind, Kind::Readonly | Kind::Writable))
+            .map(|(p, _)| p.clone())
+            .collect();
         let mut placed: Vec<PathBuf> = Vec::new();
         let mut mounts: Vec<Mount> = Vec::new();
         for (path, w) in wanted {
@@ -787,7 +792,8 @@ impl Mounts {
             let above = parent.map(|i| mounts[i].kind);
             match w.kind {
                 Kind::Mask => match (above, parent) {
-                    (Some(Kind::Tmp | Kind::TmpFs | Kind::Mask), _) => continue,
+                    (Some(Kind::Mask), _) => continue,
+                    (Some(Kind::Tmp | Kind::TmpFs), _) if !given.iter().any(|g| g.starts_with(&path)) => continue,
                     (Some(Kind::Writable), Some(i)) => bail!(
                         "{} cannot be hidden from build steps: it is inside {}, which they write",
                         path.display(),
@@ -1789,6 +1795,25 @@ mod tests {
         assert_eq!(nested.0.mounts.iter().filter(|m| m.kind == Kind::Mask).count(), 1);
         let hidden = Mounts::plan(&[], &[], &[PathBuf::from("/tmp"), top.clone()], None, Path::new("/")).unwrap();
         assert!(hidden.0.mounts.iter().all(|m| m.kind == Kind::TmpFs));
+        let kept = Mounts::plan(
+            std::slice::from_ref(&store),
+            std::slice::from_ref(&work),
+            std::slice::from_ref(&home),
+            Some(&work.join("step-tmp")),
+            &work,
+        )
+        .unwrap();
+        let kinds: Vec<(Kind, usize)> = kept.0.mounts.iter().map(|m| (m.kind, m.target.len())).collect();
+        assert_eq!(
+            kinds[..5],
+            [
+                (Kind::Tmp, 1),
+                (Kind::Mask, 2),
+                (Kind::Readonly, 1),
+                (Kind::Writable, 2),
+                (Kind::Writable, 1)
+            ]
+        );
         assert!(Mounts::plan(&[], &[], std::slice::from_ref(&src), None, &src).is_err());
         assert!(Mounts::plan(std::slice::from_ref(&app), &[], &[PathBuf::from("/")], None, &src).is_err());
         let _ = std::fs::remove_dir_all(&top);
@@ -2041,6 +2066,85 @@ mod tests {
         );
         assert!(!other.join("poison").exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_shared_home_shows_a_step_only_what_it_is_given() {
+        if !can_harden() {
+            return;
+        }
+        for home in [scratch("shared-home"), visible("shared-home")] {
+            let (work, own) = (home.join("work/this-build"), home.join("cache/apps/own"));
+            for dir in [
+                "toolchains/node",
+                "store/blobs",
+                "layer-cache",
+                "rootfs/layer",
+                "cache/images/x",
+            ] {
+                std::fs::create_dir_all(home.join(dir)).unwrap();
+            }
+            for dir in [
+                &work.join("out"),
+                &own.join("home"),
+                &home.join("work/other"),
+                &home.join("cache/apps/other"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for file in [
+                "toolchains/node/tool",
+                "store/blobs/secret",
+                "layer-cache/secret",
+                "rootfs/layer/secret",
+                "cache/images/x/secret",
+                "work/other/secret",
+                "cache/apps/other/secret",
+                "cache/apps/own/nm.key",
+                "work/this-build/plan",
+            ] {
+                std::fs::write(home.join(file), b"content").unwrap();
+            }
+            let e = HostExecutor::detect().with_readonly(vec![home.join("toolchains")]);
+            let run = |script: String| {
+                let mut c = sh(&script, &work.join("out"));
+                c.writable = vec![work.join("out"), own.join("home")];
+                c.readonly = vec![work.clone()];
+                c.tmp = Some(work.join("step-tmp"));
+                e.run_masked(c, vec![home.clone()])
+            };
+            let h = home.display();
+            for allowed in [
+                format!("cat {h}/toolchains/node/tool {h}/work/this-build/plan"),
+                format!("touch {h}/cache/apps/own/home/x {h}/work/this-build/out/x /tmp/x"),
+                format!("test \"$(ls {h} | tr '\\n' ' ')\" = 'cache toolchains work '"),
+                format!(
+                    "test \"$(ls -A {h}/cache/apps {h}/cache/apps/own {h}/work | tr '\\n' ' ')\" = '{h}/cache/apps: own  {h}/cache/apps/own: home  {h}/work: this-build '"
+                ),
+            ] {
+                let r = run(allowed.clone()).await;
+                assert!(r.is_ok(), "{allowed}: {r:?}");
+            }
+            for refused in [
+                format!("cat {h}/store/blobs/secret"),
+                format!("ls {h}/layer-cache"),
+                format!("ls {h}/rootfs"),
+                format!("ls {h}/cache/images"),
+                format!("cat {h}/work/other/secret"),
+                format!("cat {h}/cache/apps/other/secret"),
+                format!("cat {h}/cache/apps/own/nm.key"),
+                format!("touch {h}/planted"),
+                format!("touch {h}/cache/apps/own/planted"),
+                format!("ln -s / {h}/cache/apps/own/m2"),
+                format!("mv {h}/cache/apps/own/home {h}/cache/apps/own/moved"),
+                format!("touch {h}/toolchains/node/planted"),
+                format!("touch {h}/work/this-build/planted"),
+            ] {
+                assert!(run(refused.clone()).await.is_err(), "{refused} should fail");
+            }
+            assert!(own.join("home/x").exists() && work.join("out/x").exists());
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     #[tokio::test]
