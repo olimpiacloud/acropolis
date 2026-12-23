@@ -232,6 +232,7 @@ pub async fn run(spec: RootfsRun) -> Result<Vec<String>> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("running steps inside an image rootfs requires root (or a microVM backend)");
     }
+    crate::recursive_readonly(crate::mount_setattr_errno())?;
     let run_dir = fresh_run_dir(&spec)?;
     // The kernel refuses an overlayfs upper dir on overlayfs (EINVAL), which is what a container's root is.
     if on_overlayfs(&run_dir.upper)? {

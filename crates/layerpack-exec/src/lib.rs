@@ -20,9 +20,10 @@ pub struct Cmd {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub network: bool,
-    /// Directories a hardened step may write. When set, everything else is read-only for the step
-    /// (besides /tmp and /var/tmp): the builder's binaries, /etc and other apps' caches included.
+    /// Directories a hardened step may write. Everything else is read-only for the step (besides
+    /// its own /tmp and /var/tmp): the builder's binaries and /etc included.
     pub writable: Vec<PathBuf>,
+    pub readonly: Vec<PathBuf>,
     pub tmp: Option<PathBuf>,
 }
 
@@ -294,7 +295,8 @@ pub(crate) unsafe fn bind(src: &CStr, target: &CStr) -> std::io::Result<()> {
 }
 
 /// Sets or clears the read-only flag of the mount at `target` and all its submounts.
-/// Kernels before 5.12 (no `mount_setattr`) only change the top mount.
+/// Kernels before 5.12 have no `mount_setattr`: the call fails there, and `recursive_readonly`
+/// refuses to start a step before it gets this far.
 pub(crate) unsafe fn set_readonly(target: &CStr, readonly: bool) -> std::io::Result<()> {
     unsafe {
         let attr = MountAttr {
@@ -303,30 +305,41 @@ pub(crate) unsafe fn set_readonly(target: &CStr, readonly: bool) -> std::io::Res
             propagation: 0,
             userns_fd: 0,
         };
-        if libc::syscall(
+        check(libc::syscall(
             libc::SYS_mount_setattr,
             libc::AT_FDCWD,
             target.as_ptr(),
             libc::AT_RECURSIVE as libc::c_uint,
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
-        ) == 0
-        {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ENOSYS) {
-            return Err(e);
-        }
-        let flags = libc::MS_BIND | libc::MS_REMOUNT | if readonly { libc::MS_RDONLY } else { 0 };
-        check(libc::mount(
-            std::ptr::null(),
-            target.as_ptr(),
-            std::ptr::null(),
-            flags,
-            std::ptr::null(),
-        ))
+        ) as libc::c_int)
     }
+}
+
+pub(crate) fn mount_setattr_errno() -> Option<i32> {
+    static ERRNO: OnceLock<Option<i32>> = OnceLock::new();
+    *ERRNO.get_or_init(|| {
+        unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                -1,
+                c"".as_ptr(),
+                0 as libc::c_uint,
+                std::ptr::null::<MountAttr>(),
+                0usize,
+            )
+        };
+        std::io::Error::last_os_error().raw_os_error()
+    })
+}
+
+pub(crate) fn recursive_readonly(probed: Option<i32>) -> Result<()> {
+    if probed == Some(libc::ENOSYS) {
+        bail!(
+            "this kernel has no mount_setattr (Linux 5.12 or newer), which build steps need for a read-only view of the machine; pass --hermetic=off to build without isolation"
+        );
+    }
+    Ok(())
 }
 
 /// Docker's read-only /proc paths: root can write sysctls without any capability, and
@@ -577,6 +590,19 @@ fn credential_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+const HOST_RUN: [&str; 2] = ["/run", "/var/run"];
+
+fn default_masks(allow_host_run: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut masked = credential_dirs();
+    let allowed = allow_host_run
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !allowed {
+        masked.extend(HOST_RUN.map(PathBuf::from));
+    }
+    masked
+}
+
 fn operator_masks(list: Option<&OsStr>) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in list.map(OsStr::as_bytes).unwrap_or_default().split(|b| *b == b':') {
@@ -625,7 +651,6 @@ enum Kind {
     Mask,
     Readonly,
     Writable,
-    Cwd,
 }
 
 struct Wanted {
@@ -658,7 +683,6 @@ struct Mount {
 
 #[derive(Debug)]
 struct Mounts {
-    strict: bool,
     mounts: Vec<Mount>,
     sources: Vec<RawFd>,
     tops: Vec<RawFd>,
@@ -731,8 +755,30 @@ impl Mounts {
             let dir = real.is_dir();
             wanted.insert(real, Wanted::new(Kind::Mask, dir));
         }
-        if cwd != root {
-            wanted.entry(cwd.clone()).or_insert(Wanted::new(Kind::Cwd, true));
+        let over = |path: &Path| {
+            wanted
+                .iter()
+                .rev()
+                .find(|(p, _)| path.starts_with(p))
+                .filter(|(p, _)| p.as_path() != path)
+                .map(|(p, w)| (p.clone(), w.kind))
+        };
+        if let Some((hidden, Kind::Tmp | Kind::TmpFs | Kind::Mask)) = over(&cwd) {
+            bail!(
+                "the working directory {} is inside {}, which build steps do not see",
+                cwd.display(),
+                hidden.display()
+            );
+        }
+        if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf")
+            && HOST_RUN
+                .iter()
+                .filter_map(|run| std::fs::canonicalize(run).ok())
+                .any(|run| resolv.starts_with(run))
+            && matches!(over(&resolv), Some((_, Kind::Mask)))
+            && resolv.is_file()
+        {
+            wanted.insert(resolv, Wanted::new(Kind::Readonly, false));
         }
         let mut placed: Vec<PathBuf> = Vec::new();
         let mut mounts: Vec<Mount> = Vec::new();
@@ -749,7 +795,6 @@ impl Mounts {
                     ),
                     _ => {}
                 },
-                Kind::Cwd if !matches!(above, Some(Kind::Tmp | Kind::TmpFs | Kind::Mask)) => continue,
                 _ => {}
             }
             let below = match parent {
@@ -773,7 +818,6 @@ impl Mounts {
         let cwd = CString::new(cwd.into_os_string().into_encoded_bytes())?;
         Ok((
             Mounts {
-                strict: !writable.is_empty(),
                 sources: vec![-1; mounts.len()],
                 tops: vec![-1; mounts.len()],
                 mounts,
@@ -820,7 +864,6 @@ impl Mounts {
                     Kind::Writable | Kind::Tmp => {
                         fd::bind_onto(self.sources[i], start, &m.target, m.dir, create, Some(false))?
                     }
-                    Kind::Cwd => fd::bind_onto(self.sources[i], start, &m.target, m.dir, create, None)?,
                 };
             }
             for (m, top) in self.mounts.iter().zip(&self.tops) {
@@ -842,9 +885,9 @@ impl Mounts {
 /// Steps of a root layerpack: own mount and PID namespaces (the step cannot see layerpack or
 /// read its environment, which holds the registry credentials), read-only store, toolchains,
 /// /sys and sysctls, hidden `masked` directories, a /dev without host devices and only the
-/// capabilities in `KEEP_CAPS`, under the `seccomp` filter. With `writable` set, the whole tree
-/// is read-only except those directories. /tmp and /var/tmp are the build's own directory (or an
-/// empty tmpfs), never the host's.
+/// capabilities in `KEEP_CAPS`, under the `seccomp` filter. The whole tree is read-only except
+/// the `writable` directories. /tmp and /var/tmp are the build's own directory (or an empty
+/// tmpfs), never the host's.
 fn enter_hardened(
     mounts: &mut Mounts,
     network: bool,
@@ -868,15 +911,13 @@ fn enter_hardened(
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),
         ))?;
-        if mounts.strict {
-            set_readonly(c"/", true)?;
+        set_readonly(c"/", true)?;
+        if !network && let Some(r) = resolv {
+            let _ = bind_readonly(r, c"/etc/resolv.conf");
         }
         mounts.open_sources()?;
         bind_readonly(c"/sys", c"/sys")?;
         mount_proc_and_dev()?;
-        if !network && let Some(r) = resolv {
-            let _ = bind_readonly(r, c"/etc/resolv.conf");
-        }
         mounts.apply()?;
         // The working directory was entered before these mounts and still points at the mount
         // underneath: enter it again so relative paths see the writable binds.
@@ -1084,7 +1125,7 @@ impl Executor for HostExecutor {
 
     fn run(&self, cmd: Cmd) -> BoxFuture<'_, Result<Output>> {
         Box::pin(async move {
-            let mut masked = credential_dirs();
+            let mut masked = default_masks(std::env::var_os("LAYERPACK_ALLOW_HOST_RUN").as_deref());
             masked.extend(operator_masks(std::env::var_os("LAYERPACK_MASK_PATHS").as_deref())?);
             self.run_masked(cmd, masked).await
         })
@@ -1103,7 +1144,9 @@ impl HostExecutor {
         c.process_group(0);
         let hardened = unsafe { libc::geteuid() } == 0 && self.isolation == Isolation::NetNamespace;
         if hardened {
-            let (mut mounts, cwd) = Mounts::plan(&self.readonly, &cmd.writable, &masked, cmd.tmp.as_deref(), &cmd.cwd)
+            recursive_readonly(mount_setattr_errno())?;
+            let readonly: Vec<PathBuf> = self.readonly.iter().chain(&cmd.readonly).cloned().collect();
+            let (mut mounts, cwd) = Mounts::plan(&readonly, &cmd.writable, &masked, cmd.tmp.as_deref(), &cmd.cwd)
                 .with_context(|| format!("preparing the sandbox of step {}", cmd.step))?;
             let network = cmd.network;
             let resolv = if network { None } else { offline_resolv_conf() };
@@ -1171,6 +1214,7 @@ mod tests {
                 .collect(),
             network: false,
             writable: Vec::new(),
+            readonly: Vec::new(),
             tmp: None,
         }
     }
@@ -1182,6 +1226,17 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = PathBuf::from(format!("/tmp/layerpack-exec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn visible(name: &str) -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe
+            .parent()
+            .unwrap()
+            .join(format!("layerpack-exec-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1274,6 +1329,10 @@ mod tests {
                     sh(&format!("sleep 300; echo {marker}"), &std::env::temp_dir()),
                 );
             }
+            "connect" => {
+                let reached = std::os::unix::net::UnixStream::connect(&marker).is_ok();
+                std::process::exit(if reached { 0 } else { 1 });
+            }
             "masks" => {
                 let top = PathBuf::from(marker);
                 let e = HostExecutor::detect().with_readonly(vec![top.clone()]);
@@ -1321,11 +1380,16 @@ mod tests {
             ),
             format!("umount {} && echo poisoned > {}/blob", store.display(), store.display()),
         ];
+        let run = |script: &str| {
+            let mut c = sh(script, &tmp);
+            c.writable = vec![tmp.clone()];
+            e.run(c)
+        };
         for a in &attempts {
-            assert!(e.run(sh(a, &tmp)).await.is_err(), "{a} should fail");
+            assert!(run(a).await.is_err(), "{a} should fail");
         }
         assert_eq!(std::fs::read(store.join("blob")).unwrap(), b"original");
-        assert!(e.run(sh("echo ok > out", &tmp)).await.is_ok());
+        assert!(run("echo ok > out").await.is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1682,8 +1746,9 @@ mod tests {
         }
         let [store, work, secret, src] = dirs;
         let home = top.join("home");
+        let app = top.join("app");
         let (plan, cwd) = Mounts::plan(
-            &[home.clone(), top.join("missing")],
+            &[home.clone(), app.clone(), top.join("missing")],
             std::slice::from_ref(&work),
             std::slice::from_ref(&secret),
             None,
@@ -1691,31 +1756,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cwd.to_bytes(), src.as_os_str().as_bytes());
-        assert!(plan.strict);
         let kinds: Vec<(Kind, Option<usize>, usize)> =
             plan.mounts.iter().map(|m| (m.kind, m.parent, m.target.len())).collect();
         assert_eq!(
             kinds[..5],
             [
                 (Kind::TmpFs, None, 1),
-                (Kind::Cwd, Some(0), 3),
+                (Kind::Readonly, Some(0), 2),
                 (Kind::Readonly, Some(0), 2),
                 (Kind::Mask, Some(2), 1),
                 (Kind::Writable, Some(2), 2),
             ]
         );
         let twice = Mounts::plan(
-            std::slice::from_ref(&store),
+            &[store.clone(), app.clone()],
             std::slice::from_ref(&store),
             &[],
             None,
             &src,
         )
         .unwrap();
-        assert_eq!(twice.0.mounts.iter().filter(|m| m.kind == Kind::Readonly).count(), 1);
+        assert_eq!(twice.0.mounts.iter().filter(|m| m.kind == Kind::Readonly).count(), 2);
         assert!(twice.0.mounts.iter().all(|m| m.kind != Kind::Writable));
         let nested = Mounts::plan(
-            std::slice::from_ref(&home),
+            &[home.clone(), app.clone()],
             &[],
             &[home.clone().join("work"), work.clone()],
             None,
@@ -1726,7 +1790,189 @@ mod tests {
         let hidden = Mounts::plan(&[], &[], &[PathBuf::from("/tmp"), top.clone()], None, Path::new("/")).unwrap();
         assert!(hidden.0.mounts.iter().all(|m| m.kind == Kind::TmpFs));
         assert!(Mounts::plan(&[], &[], std::slice::from_ref(&src), None, &src).is_err());
-        assert!(Mounts::plan(&[], &[], &[PathBuf::from("/")], None, &src).is_err());
+        assert!(Mounts::plan(std::slice::from_ref(&app), &[], &[PathBuf::from("/")], None, &src).is_err());
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn a_working_directory_under_something_hidden_is_refused() {
+        let top = visible("cwd");
+        let (tree, masked) = (top.join("tree"), top.join("masked"));
+        let in_tmp = scratch("cwd-hidden").join("inner");
+        for d in [&tree, &masked.join("inner"), &masked.join("given/inner"), &in_tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let plan = |cwd: &Path, tmp: Option<&Path>| {
+            Mounts::plan(
+                &[masked.join("given")],
+                std::slice::from_ref(&tree),
+                std::slice::from_ref(&masked),
+                tmp,
+                cwd,
+            )
+        };
+        let own_tmp = tree.join("step-tmp");
+        for (hidden, over) in [(&in_tmp, "/tmp"), (&masked.join("inner"), "masked")] {
+            for tmp in [None, Some(own_tmp.as_path())] {
+                let link = tree.join("pkg");
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(hidden, &link).unwrap();
+                for cwd in [hidden, &link] {
+                    let err = format!("{:#}", plan(cwd, tmp).unwrap_err());
+                    assert!(err.contains("which build steps do not see"), "{err}");
+                    assert!(err.contains(over), "{err}");
+                }
+            }
+        }
+        for given in [&tree, &masked.join("given/inner"), &PathBuf::from("/tmp"), &top] {
+            let (mounts, _) = plan(given, None).unwrap();
+            assert!(
+                mounts
+                    .mounts
+                    .iter()
+                    .all(|m| m.target.last().unwrap().as_bytes() != b"inner")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&top);
+        let _ = std::fs::remove_dir_all(in_tmp.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_step_that_swaps_its_directory_for_a_link_does_not_get_the_target_bound_back() {
+        if !can_harden() {
+            return;
+        }
+        let pid = std::process::id();
+        let top = visible("swap");
+        let (tree, masked, other) = (top.join("tree"), top.join("masked"), top.join("cache/apps/other/home"));
+        let var_tmp = PathBuf::from(format!("/var/tmp/layerpack-exec-swap-{pid}"));
+        for d in [&tree, &masked.join("inner"), &other, &var_tmp] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("secret"), b"token").unwrap();
+        }
+        let e = HostExecutor::detect();
+        let masks = vec![masked.clone(), top.join("cache/apps")];
+        for target in [&var_tmp, &masked.join("inner"), &other] {
+            let pkg = tree.join("pkg");
+            let _ = std::fs::remove_dir_all(tree.join("pkg.real"));
+            let _ = std::fs::remove_file(&pkg);
+            std::fs::create_dir(&pkg).unwrap();
+            let run = |script: String| {
+                let mut c = sh(&script, &pkg);
+                c.writable = vec![tree.clone()];
+                c.tmp = Some(top.join("step-tmp"));
+                e.run_masked(c, masks.clone())
+            };
+            let swap = format!("cd .. && mv pkg pkg.real && ln -s {} pkg", target.display());
+            let swapped = run(swap).await;
+            assert!(swapped.is_ok(), "{swapped:?}");
+            let err = run("ls; cat secret".into()).await.unwrap_err();
+            assert!(err.downcast_ref::<CommandFailed>().is_none(), "the step ran: {err:#}");
+            assert!(
+                format!("{err:#}").contains("which build steps do not see"),
+                "{}: {err:#}",
+                target.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&top);
+        let _ = std::fs::remove_dir_all(&var_tmp);
+    }
+
+    #[test]
+    fn run_directories_are_hidden_unless_the_operator_allows_them() {
+        let with = |v: Option<&str>| default_masks(v.map(OsStr::new));
+        for hidden in [None, Some(""), Some("0"), Some("no")] {
+            let masks = with(hidden);
+            assert!(masks.contains(&PathBuf::from("/run")), "{hidden:?}");
+            assert!(masks.contains(&PathBuf::from("/var/run")), "{hidden:?}");
+        }
+        for allowed in ["1", "true", "TRUE"] {
+            assert!(with(Some(allowed)).iter().all(|m| !m.ends_with("run")), "{allowed}");
+        }
+        assert!(with(Some("1")).contains(&PathBuf::from("/root/.docker")));
+    }
+
+    #[tokio::test]
+    async fn a_socket_under_run_cannot_be_reached_from_a_step() {
+        if !can_harden() {
+            return;
+        }
+        let dir = PathBuf::from(format!("/run/layerpack-exec-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let e = probe_executor();
+        let connect = || {
+            let mut c = probe_step("connect", &socket.to_string_lossy());
+            c.network = true;
+            c
+        };
+        let open = e.run_masked(connect(), Vec::new()).await;
+        assert!(open.is_ok(), "without the mask the socket answers: {open:?}");
+        assert!(e.run_masked(connect(), default_masks(None)).await.is_err());
+        assert!(e.run(connect()).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn name_resolution_survives_a_hidden_run() {
+        if !can_harden() {
+            return;
+        }
+        let Ok(real) = std::fs::canonicalize("/etc/resolv.conf") else {
+            return;
+        };
+        let host = std::fs::read_to_string(&real).unwrap();
+        let e = HostExecutor::detect();
+        let run = |script: &str, network: bool| {
+            let mut c = sh(script, &std::env::temp_dir());
+            c.network = network;
+            e.run_masked(c, default_masks(None))
+        };
+        let seen = run("cat /etc/resolv.conf", true).await.unwrap().tail.join("\n");
+        assert_eq!(seen.trim_end(), host.trim_end());
+        let offline = run("cat /etc/resolv.conf", false).await.unwrap().tail.join("\n");
+        assert_eq!(offline.trim_end(), OFFLINE_RESOLV.trim_end());
+        if real.starts_with("/run") {
+            let hidden = format!(
+                "test \"$(ls -A /run)\" = {} && if touch {}; then exit 1; fi",
+                real.strip_prefix("/run")
+                    .unwrap()
+                    .components()
+                    .next()
+                    .unwrap()
+                    .as_os_str()
+                    .to_string_lossy(),
+                real.display()
+            );
+            for network in [true, false] {
+                let r = run(&hidden, network).await;
+                assert!(r.is_ok(), "{hidden}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_mount_setattr_steps_do_not_start() {
+        let err = recursive_readonly(Some(libc::ENOSYS)).unwrap_err().to_string();
+        assert!(err.contains("mount_setattr") && err.contains("--hermetic=off"), "{err}");
+        assert!(recursive_readonly(Some(libc::EINVAL)).is_ok());
+        assert_ne!(mount_setattr_errno(), Some(libc::ENOSYS));
+        assert!(recursive_readonly(mount_setattr_errno()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_step_without_writable_directories_still_gets_a_read_only_machine() {
+        if !can_harden() {
+            return;
+        }
+        let top = visible("strict");
+        let e = HostExecutor::detect();
+        let written = e.run_masked(sh("touch here", &top), Vec::new()).await;
+        assert!(written.is_err(), "{written:?}");
+        assert!(!top.join("here").exists());
+        assert!(e.run_masked(sh("touch /tmp/here", &top), Vec::new()).await.is_ok());
         let _ = std::fs::remove_dir_all(&top);
     }
 

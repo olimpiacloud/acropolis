@@ -1712,6 +1712,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     env: full_env,
                     network: *network,
                     writable: ctx.step_writable(tree),
+                    readonly: vec![ctx.work.clone()],
                     tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await;
@@ -2362,6 +2363,13 @@ async fn run_lifecycle(
             env.insert("NODE_ENV".to_string(), "production".to_string());
             layerpack_events::log(&step.id, format!("{} {stage}: {command}", job.name));
             let _pass = ctx.gates.enter(root, Party::Steps).await;
+            if !tree.is_dir(&job.path).unwrap_or(false) {
+                bail!(
+                    "{stage} script of {}: {} is not a directory of the install tree any more",
+                    job.name,
+                    job.path
+                );
+            }
             ctx.exec
                 .run(Cmd {
                     step: step.id.clone(),
@@ -2370,6 +2378,7 @@ async fn run_lifecycle(
                     env,
                     network: true,
                     writable: ctx.step_writable(Some(root)),
+                    readonly: vec![ctx.work.clone()],
                     tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await
@@ -3754,6 +3763,104 @@ mod tests {
         }
     }
 
+    fn test_ctx(app: &Path, home: &Path, exec: Arc<dyn Executor>) -> Arc<Ctx> {
+        let opts = test_options(app, home, None);
+        let store = Arc::new(Store::open(home.join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = Arc::new(make_registry(fetcher.client().clone(), &[]));
+        let work = home.join("work/build");
+        let node = home.join("toolchains/node");
+        for dir in [&work.join("src"), &work.join("home"), &node.join("bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let tool = Out::Tool(Installed {
+            name: "node".into(),
+            version: "22.1.0".into(),
+            bin_dir: node.join("bin"),
+            root: node,
+            archive: None,
+        });
+        Arc::new(Ctx {
+            cache: None,
+            opts,
+            plan: crate::plan::PlanBuilder::new("t", "test").finish(),
+            src: work.join("src"),
+            step_dirs: vec![work.join("home")],
+            work,
+            store,
+            fetcher,
+            registry,
+            exec,
+            out: Mutex::new(HashMap::from([("node".to_string(), tool)])),
+            base_copy: Mutex::new(None),
+            late: Mutex::new(HashMap::new()),
+            system_layers: Mutex::new(HashMap::new()),
+            gates: Gates::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_install_script_does_not_start_in_a_package_directory_swapped_for_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let targets = [
+            base.join("var-tmp/secrets"),
+            base.join("masked/inner"),
+            home.join("cache/apps/other/home"),
+        ];
+        for target in &targets {
+            std::fs::create_dir_all(target).unwrap();
+            let target = target.clone();
+            let (exec, seen) = Recorder::new(move |cmd| {
+                if cmd.env["npm_lifecycle_event"] == "preinstall" {
+                    std::fs::rename(&cmd.cwd, cmd.cwd.with_extension("real")).unwrap();
+                    std::os::unix::fs::symlink(&target, &cmd.cwd).unwrap();
+                }
+            });
+            let ctx = test_ctx(&app, &home, exec);
+            let pkg = ctx.src.join("vendor/xnode_modules/b");
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+            let mut b = crate::plan::PlanBuilder::new("t", "test");
+            b.step("install", "install", run_in("."), &[]);
+            let step = b.finish().steps.remove(0);
+            let job = |commands: &[&str]| layerpack_npm::scripts::ScriptJob {
+                path: "vendor/xnode_modules/b".into(),
+                name: "b".into(),
+                commands: commands.iter().map(|c| (c.to_string(), "true".to_string())).collect(),
+            };
+            let err = run_lifecycle(&ctx, &step, &ctx.src, &[job(&["preinstall", "postinstall"])])
+                .await
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("postinstall script of b") && text.contains("not a directory of the install tree"),
+                "{text}"
+            );
+            assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::User);
+            let ran: Vec<String> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.env["npm_lifecycle_event"].clone())
+                .collect();
+            assert_eq!(ran, ["preinstall"]);
+            std::fs::remove_file(&pkg).unwrap();
+            std::fs::rename(pkg.with_extension("real"), &pkg).unwrap();
+            let parent = pkg.parent().unwrap();
+            std::fs::rename(parent, parent.with_extension("real")).unwrap();
+            std::os::unix::fs::symlink(parent.with_extension("real"), parent).unwrap();
+            let through = run_lifecycle(&ctx, &step, &ctx.src, &[job(&["install"])]).await;
+            assert!(through.is_err(), "a link above the package was followed");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            std::fs::remove_file(parent).unwrap();
+            std::fs::remove_dir_all(parent.with_extension("real")).unwrap();
+        }
+    }
+
     fn answering(response: &'static str) -> (u16, Arc<Mutex<usize>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3866,6 +3973,7 @@ mod tests {
                 assert!(!cmd.writable.contains(&cache.join(kept)), "{kept}");
                 assert!(!cmd.writable.contains(&work.join(kept)), "{kept}");
             }
+            assert_eq!(cmd.readonly, [work.clone()]);
             assert!(cmd.writable.contains(&cache.join("home")));
             assert!(cmd.writable.contains(&work.join("tmp")));
             assert!(cmd.writable.contains(&work.join("out")));

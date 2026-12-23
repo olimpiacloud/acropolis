@@ -82,6 +82,8 @@ const CONFIG: &[&str] = &[
     "holds an {env:} placeholder",
     "archive has more than",
     "uv wheel",
+    "which build steps do not see",
+    "has no mount_setattr",
 ];
 
 #[derive(Debug)]
@@ -217,6 +219,12 @@ mod tests {
             ErrorClass::Infra
         );
         assert_eq!(classify(&anyhow!("no Node version matches \"99\"")), ErrorClass::Config);
+        assert_eq!(
+            classify(&anyhow!(
+                "step build: preparing the sandbox of step build: the working directory /var/tmp/x is inside /var/tmp, which build steps do not see"
+            )),
+            ErrorClass::Config
+        );
         let failed = |code: i32, tail: &str| {
             use std::os::unix::process::ExitStatusExt;
             anyhow::Error::new(layerpack_exec::CommandFailed::new(
