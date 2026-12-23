@@ -1103,6 +1103,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     let tag = if spec.is_empty() || spec == "latest" {
                         github_latest_tag("jdx/mise").await?
                     } else {
+                        layerpack_toolchain::check_spec("mise", spec)?;
                         format!("v{}", spec.trim_start_matches('v'))
                     };
                     let dest = toolchain_dir(&ctx.opts.home, &format!("mise-{tag}"))?;
@@ -2005,7 +2006,7 @@ fn read_app_file(app_dir: &Path, rel: &str) -> Result<Vec<u8>> {
 }
 
 fn toolchain_dir(home: &Path, name: &str) -> Result<PathBuf> {
-    if name.contains(['/', '\0']) || name.starts_with('.') {
+    if name.contains(['/', '\0']) || name.starts_with('.') || name.contains("..") || name.len() > 200 {
         bail!("invalid toolchain version in {name:?}");
     }
     Ok(home.join("toolchains").join(name))
