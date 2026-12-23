@@ -2414,6 +2414,19 @@ fn repo_image(image: &str, env: &Env) -> Result<Reference> {
     Reference::parse_untrusted(image, env.flag("ALLOW_PRIVATE_REGISTRY"))
 }
 
+async fn layer_source(
+    registry: &Registry,
+    reference: &Reference,
+    digest: &str,
+    unpacked: bool,
+) -> Result<Option<(String, reqwest::header::HeaderMap)>> {
+    if unpacked && !reference.anonymous {
+        return Ok(None);
+    }
+    let location = registry.blob_location(reference, digest).await?;
+    Ok((!unpacked).then_some(location))
+}
+
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
     resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
 }
@@ -2445,12 +2458,12 @@ async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Ve
             let hex = d.digest.trim_start_matches("sha256:").to_string();
             let dir = rootfs_root.join(&hex);
             let marker = rootfs_root.join(format!("{hex}.complete"));
-            if marker.exists() {
+            let Some((url, headers)) = layer_source(&ctx.registry, &reference, &d.digest, marker.exists()).await?
+            else {
                 crate::gc::touch(&marker);
                 return Ok::<PathBuf, anyhow::Error>(dir);
-            }
+            };
             let staged = staging(&dir);
-            let (url, headers) = ctx.registry.blob_location(&reference, &d.digest).await?;
             let expected = layerpack_store::Integrity::parse_oci(&d.digest)?;
             let mt = d.media_type.clone();
             let dir2 = staged.clone();
@@ -3739,6 +3752,65 @@ mod tests {
             network: false,
             cwd: cwd.into(),
         }
+    }
+
+    fn answering(response: &'static str) -> (u16, Arc<Mutex<usize>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                *count.lock().unwrap() += 1;
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, asked)
+    }
+
+    #[tokio::test]
+    async fn an_unpacked_layer_is_reused_by_a_repo_named_image_only_when_its_registry_has_the_blob() {
+        layerpack_fetch::ensure_tls();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let registry = make_registry(client, &[]);
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let (missing, asked_missing) =
+            answering("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (present, asked_present) = answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let named = |port: u16| Reference::parse_untrusted(&format!("localhost:{port}/team/app:1"), true).unwrap();
+        let operator = Reference::parse(&format!("localhost:{missing}/team/app:1")).unwrap();
+        assert!(
+            layer_source(&registry, &operator, &digest, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*asked_missing.lock().unwrap(), 0);
+        let refused = layer_source(&registry, &named(missing), &digest, true).await;
+        assert!(refused.is_err(), "reused without an answer for the blob");
+        assert_eq!(*asked_missing.lock().unwrap(), 1);
+        assert!(
+            layer_source(&registry, &named(present), &digest, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*asked_present.lock().unwrap(), 1);
+        assert!(
+            layer_source(&registry, &named(present), &digest, false)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn real_directory(path: &Path) -> bool {
