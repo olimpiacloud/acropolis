@@ -11,6 +11,10 @@ on:
         description: Existing release tag to (re)build, e.g. v0.1.0
         required: true
         type: string
+      force:
+        description: Replace the assets and the image of a version that is already published
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -26,9 +30,11 @@ jobs:
     name: tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - id: tag
         env:
@@ -39,6 +45,22 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: commit
+        name: The tag must be on main
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   binaries:
     name: binaries (${{ matrix.target }})
@@ -61,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.tag.outputs.tag }}
+          ref: ${{ needs.tag.outputs.sha }}
           persist-credentials: false
       - name: Build
         env:
@@ -113,7 +135,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.tag.outputs.tag }}
-        run: gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+          FORCE: ${{ inputs.force && '1' || '' }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS ${FORCE:+--clobber}
 
   # One native runner per platform (Rust under QEMU is too slow), each pushing its image by digest only;
   # builder-image-manifest then tags the multi-arch index that references both.
@@ -138,13 +161,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.tag.outputs.tag }}
+          ref: ${{ needs.tag.outputs.sha }}
           persist-credentials: false
       # Only for the labels and manifest annotations: the tags go on the index.
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=${{ github.event_name == 'release' && 'auto' || 'false' }}
           tags: |
             type=semver,pattern={{version}},value=${{ needs.tag.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.tag.outputs.tag }}
@@ -202,6 +226,7 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=${{ github.event_name == 'release' && 'auto' || 'false' }}
           tags: |
             type=semver,pattern={{version}},value=${{ needs.tag.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.tag.outputs.tag }}
@@ -216,7 +241,12 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          FORCE: ${{ inputs.force }}
         run: |
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION is already published: run again with force to replace it"
+            exit 1
+          fi
           refs=()
           for digest in *; do refs+=("$IMAGE@sha256:$digest"); done
           test "${#refs[@]}" = 2
