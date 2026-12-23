@@ -62,8 +62,7 @@
    "action": {
     "after": null,
     "commands": [
-     "dotnet restore",
-     "dotnet publish --no-restore -c Release -o out"
+     "dotnet publish -c Release -o out"
     ],
     "env": {
      "DOTNET_CLI_TELEMETRY_OPTOUT": "1",

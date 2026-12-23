@@ -96,6 +96,113 @@ fn script_chain(app: &NodeApp, name: &str) -> Option<String> {
     Some(parts.join(" && "))
 }
 
+/// Packages the app takes from its own tree with `file:` or `link:`, as (name, root-relative dir).
+pub(crate) fn local_packages(root: &std::path::Path, dir: &std::path::Path, pj: &Value) -> Vec<(String, String)> {
+    let Ok(real_root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    ["dependencies", "optionalDependencies", "devDependencies"]
+        .iter()
+        .filter_map(|k| pj.get(k).and_then(|d| d.as_object()))
+        .flatten()
+        .filter_map(|(name, spec)| {
+            let spec = spec.as_str()?;
+            let path = spec.strip_prefix("file:").or_else(|| spec.strip_prefix("link:"))?;
+            let real = dir.join(path).canonicalize().ok()?;
+            let rel = real.strip_prefix(&real_root).ok()?.to_str()?.to_string();
+            (!rel.is_empty() && real.join("package.json").is_file()).then(|| (name.clone(), rel))
+        })
+        .collect()
+}
+
+/// Scripts that only matter on a developer's machine, or that the build repeats anyway.
+fn is_developer_hook(command: &str) -> bool {
+    [
+        "husky",
+        "lefthook",
+        "simple-git-hooks",
+        "only-allow",
+        "nuxt prepare",
+        "nuxi prepare",
+        "svelte-kit sync",
+    ]
+    .iter()
+    .any(|w| command.contains(w))
+}
+
+/// The app's own install scripts, which the package manager runs after installing: those of the workspace members and
+/// local packages first, then the root's. As a command to run from the app's directory.
+fn own_install_scripts(app: &NodeApp, patch_package: bool) -> Option<String> {
+    let root_pj = crate::detect::read_package_json(&app.root).unwrap_or(Value::Null);
+    let mut dirs: Vec<String> = match &app.member {
+        Some(rel) => {
+            let mut v = workspace_deps(
+                &app.root,
+                rel,
+                &["dependencies", "devDependencies", "optionalDependencies"],
+            );
+            v.push(rel.clone());
+            v
+        }
+        None => crate::detect::workspace_members(&app.root, &root_pj),
+    };
+    let mut local = local_packages(&app.root, &app.dir, &app.package_json);
+    local.extend(local_packages(&app.root, &app.root, &root_pj));
+    for (_, rel) in local {
+        if !dirs.contains(&rel) {
+            dirs.insert(0, rel);
+        }
+    }
+    dirs.push(String::new());
+    let here = app.member.clone().unwrap_or_default();
+    let up = "../".repeat(here.split('/').filter(|c| !c.is_empty()).count());
+    let mut out = Vec::new();
+    for rel in dirs {
+        let dir = app.root.join(&rel);
+        let pj = crate::detect::read_package_json(&dir).unwrap_or(Value::Null);
+        let script = |name: &str| {
+            pj.get("scripts")
+                .and_then(|s| s.get(name))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+        };
+        let mut commands: Vec<String> = Vec::new();
+        if script("install").is_none() && script("preinstall").is_none() && dir.join("binding.gyp").exists() {
+            commands.push("node \"$(dirname \"$(readlink -f \"$(command -v npm)\")\")/../node_modules/node-gyp/bin/node-gyp.js\" rebuild".to_string());
+        }
+        for name in ["install", "postinstall", "prepare"] {
+            let Some(s) = script(name) else { continue };
+            // `a || true` has to stay in one piece.
+            let kept: Vec<&str> = s
+                .split("&&")
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty() && !is_developer_hook(p) && !(patch_package && p.contains("patch-package")))
+                .collect();
+            if !kept.is_empty() {
+                commands.push(kept.join(" && "));
+            }
+        }
+        if commands.is_empty() {
+            continue;
+        }
+        let commands = commands
+            .iter()
+            .map(|c| format!("{{ {c}; }}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        if rel == here {
+            out.push(commands);
+        } else {
+            let to = format!("{up}{rel}");
+            let to = if to.is_empty() { "." } else { to.trim_end_matches('/') };
+            out.push(format!(
+                "(cd '{to}' && export PATH=\"$PWD/node_modules/.bin:$PATH\" && {commands})"
+            ));
+        }
+    }
+    (!out.is_empty()).then(|| out.join(" && "))
+}
+
 fn uses_npm_cli(s: &str) -> bool {
     s.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(')
         .any(|w| w == "npm" || w == "npx")
@@ -948,6 +1055,18 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
         layerpack_store::sha256_bytes(&std::fs::read(app.root.join(&lockfile))?).hex()
     };
     let rt = runtime(app, env)?;
+    let scripts_off = env
+        .config("INSTALL_SCRIPTS")
+        .is_some_and(|(v, _)| layerpack_npm::scripts::Policy::parse(&v) == layerpack_npm::scripts::Policy::None);
+    let own_scripts = if scripts_off {
+        None
+    } else {
+        own_install_scripts(app, crate::run::uses_patch_package(&app.root))
+    };
+    let rt = match rt {
+        Runtime::ServerNoBuild { start } if own_scripts.is_some() => Runtime::ServerBuilt { start },
+        rt => rt,
+    };
     let start_tools = dev_tools_of_start(app, env);
     let keep_dev = !start_tools.is_empty();
     if keep_dev {
@@ -1239,6 +1358,17 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                 }
                 None => build_cmd,
             };
+            let build_cmd = match &own_scripts {
+                Some(own) => {
+                    b.fact("own-install-scripts", own.clone());
+                    if build_cmd.is_empty() {
+                        own.clone()
+                    } else {
+                        format!("{own} && {build_cmd}")
+                    }
+                }
+                None => build_cmd,
+            };
             if let Runtime::Spa { out } = &rt
                 && let Some(checks) = native_bundle_eligible(app, env, &build_cmd, &lockfile)
             {
@@ -1265,7 +1395,8 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                     .iter()
                     .chain(prod_scripts.iter())
                     .all(|n| NO_GYP_SCRIPTS.contains(&n.as_str()));
-            if (dev_scripts || prod_needs_scripts) && !gyp_free {
+            let own_gyp = own_scripts.as_ref().is_some_and(|s| s.contains("node-gyp"));
+            if own_gyp || ((dev_scripts || prod_needs_scripts) && !gyp_free) {
                 parts.push("headers".to_string());
             }
             b.step(
@@ -2712,6 +2843,37 @@ mod tests {
         std::fs::write(dir.join("package.json"), pj.to_string()).unwrap();
         std::fs::write(dir.join("next.config.js"), config).unwrap();
         crate::detect::detect_node(dir, &Env::default()).unwrap()
+    }
+
+    #[test]
+    fn own_install_scripts_of_members_local_packages_and_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, v: Value| {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, v.to_string()).unwrap();
+        };
+        write(
+            "package.json",
+            serde_json::json!({
+                "workspaces": ["packages/*"],
+                "scripts": { "postinstall": "patch-package && prisma generate", "prepare": "husky || true" },
+                "dependencies": { "native": "file:./native", "outside": "file:../../etc" },
+            }),
+        );
+        write(
+            "packages/db/package.json",
+            serde_json::json!({ "name": "db", "scripts": { "postinstall": "node gen.js" } }),
+        );
+        write("native/package.json", serde_json::json!({ "name": "native" }));
+        std::fs::write(tmp.path().join("native/binding.gyp"), "{}").unwrap();
+        let app = crate::detect::detect_node(tmp.path(), &Env::default()).unwrap();
+        let scripts = own_install_scripts(&app, true).unwrap();
+        let at = |s: &str| scripts.find(s).unwrap_or_else(|| panic!("{s} is not in {scripts}"));
+        assert!(at("cd 'native'") < at("cd 'packages/db'"));
+        assert!(at("node gen.js") < at("prisma generate"));
+        assert!(!scripts.contains("husky") && !scripts.contains("patch-package"));
+        assert!(own_install_scripts(&app, false).unwrap().contains("patch-package"));
     }
 
     #[test]

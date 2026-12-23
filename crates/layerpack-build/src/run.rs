@@ -1202,7 +1202,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         );
                     }
                     let pj = crate::detect::read_package_json(&ctx.opts.app_dir)?;
-                    let ws = layerpack_npm::yarn::expand_workspaces(&ctx.opts.app_dir, &pj);
+                    let mut ws = layerpack_npm::yarn::expand_workspaces(&ctx.opts.app_dir, &pj);
+                    for (name, dir) in crate::providers::node::local_packages(&ctx.opts.app_dir, &ctx.opts.app_dir, &pj)
+                    {
+                        // Like npm: its dependencies, not its devDependencies, under the name the app gives it.
+                        let mut local = crate::detect::read_package_json(&ctx.opts.app_dir.join(&dir))?;
+                        if let Some(m) = local.as_object_mut() {
+                            m.remove("devDependencies");
+                            m.insert("name".into(), name.into());
+                        }
+                        ws.push((dir, local));
+                    }
                     layerpack_npm::resolve::plan_without_lockfile(&ctx.fetcher, &pj, &ws, &opts).await?
                 }
             };
@@ -1904,9 +1914,44 @@ pub fn patched_dependencies(app_dir: &Path) -> Vec<(String, String)> {
             }
         }
     }
+    if uses_patch_package(app_dir) {
+        let files = std::fs::read_dir(app_dir.join("patches"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        out.extend(
+            files
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter_map(|f| Some((patch_package_spec(&f)?, format!("patches/{f}")))),
+        );
+    }
     out.sort();
     out.dedup();
     out
+}
+
+/// `patch-package` in an install script, with its default directory.
+pub fn uses_patch_package(app_dir: &Path) -> bool {
+    let Ok(pj) = crate::detect::read_package_json(app_dir) else {
+        return false;
+    };
+    ["install", "postinstall", "prepare"]
+        .iter()
+        .filter_map(|k| pj.get("scripts")?.get(k)?.as_str())
+        .any(|s| s.contains("patch-package") && !s.contains("--patch-dir"))
+}
+
+/// `@scope+name+1.2.3.patch`, `outer++inner+1.2.3.patch` or `name+1.2.3+001+reason.patch` as `name@version`.
+fn patch_package_spec(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(".patch")?;
+    let last = stem.rsplit("++").next()?;
+    let parts: Vec<&str> = last.split('+').collect();
+    let at = parts
+        .iter()
+        .skip(1)
+        .position(|p| p.starts_with(|c: char| c.is_ascii_digit()))?
+        + 1;
+    Some(format!("{}@{}", parts[..at].join("/"), parts[at]))
 }
 
 fn apply_patched_dependencies(app_dir: &Path, plan: &InstallPlan, root: &Path) -> Result<Vec<String>> {
@@ -1917,6 +1962,7 @@ fn apply_patched_dependencies(app_dir: &Path, plan: &InstallPlan, root: &Path) -
             .and_then(|b| Ok(String::from_utf8(b)?))
             .with_context(|| format!("reading patch {file} for {spec}"))?;
         let (name, version) = layerpack_npm::patch::targets(&spec);
+        let diff = layerpack_npm::patch::relative_to_package(&diff, &name);
         let mut applied = 0;
         for p in plan
             .packages
@@ -2967,6 +3013,19 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_package_file_names() {
+        for (file, spec) in [
+            ("ms+2.1.3.patch", "ms@2.1.3"),
+            ("@scope+name+1.0.0-rc.1.patch", "@scope/name@1.0.0-rc.1"),
+            ("outer++@s+inner+4.5.6.patch", "@s/inner@4.5.6"),
+            ("ms+2.1.3+001+reason.patch", "ms@2.1.3"),
+        ] {
+            assert_eq!(patch_package_spec(file).as_deref(), Some(spec));
+        }
+        assert_eq!(patch_package_spec("README.md"), None);
+    }
 
     #[test]
     fn toolchain_versions_cannot_leave_the_toolchains_dir() {

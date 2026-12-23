@@ -23,7 +23,9 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
         Some("2021") => Some("1.84.0"),
         Some("2024") => Some("1.85.1"),
         _ => None,
-    };
+    }
+    // Without a lockfile cargo takes the newest crates, which need a recent compiler.
+    .filter(|_| dir.join("Cargo.lock").exists());
     let rust = if let Some(v) = crate::detect::tool_version(dir, "rust") {
         v
     } else if let Some(c) = layerpack_cargo::toolchain_file(dir) {
@@ -118,6 +120,19 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
     })
 }
 
+/// `raise-to-crates` for a build inside the rust image: the newest `rust-version` among the locked crates, or the
+/// default compiler when this one cannot even read their manifests.
+fn raise_in_image() -> String {
+    format!(
+        "have=$(rustc --version | cut -d' ' -f2) && \
+         need=$({{ cargo metadata --locked --format-version 1 2>/dev/null || echo '\"rust_version\":\"{DEFAULT_RUST}\"'; }} | \
+         grep -o '\"rust_version\":\"[0-9.]*\"' | cut -d'\"' -f4 | sort -V | tail -1) && \
+         if [ \"$(printf '%s\\n' \"$have\" \"$need\" | sort -V | tail -1)\" != \"$have\" ]; then \
+         echo \"the locked crates need rustc $need: using it instead of $have\" && \
+         CARGO_HOME=/usr/local/cargo rustup toolchain install \"$need\" --profile minimal && export RUSTUP_TOOLCHAIN=\"$need\"; fi"
+    )
+}
+
 fn normalize_channel(spec: &str) -> String {
     let s = spec.trim();
     let parts: Vec<&str> = s.split('.').collect();
@@ -154,6 +169,33 @@ fn needs_system_libs(dir: &Path) -> bool {
     }) && !toml.contains("vendored")
 }
 
+fn has_git_crates(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.lock")).is_ok_and(|l| l.contains("source = \"git+"))
+}
+
+/// Tools that the build scripts of some crates run and neither the rust image nor a host is sure to have.
+fn build_tools(dir: &Path) -> Vec<&'static str> {
+    let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+    // aws-lc-sys lists them too, but ships its own objects and bindings for linux.
+    let packages: Vec<&str> = lock
+        .split("[[package]]")
+        .filter(|p| !p.contains("name = \"aws-lc-sys\""))
+        .collect();
+    [
+        ("cmake", "cmake"),
+        ("prost-build", "protobuf-compiler"),
+        ("bindgen", "libclang-dev"),
+    ]
+    .into_iter()
+    .filter(|(krate, _)| {
+        packages
+            .iter()
+            .any(|p| p.contains(&format!(" \"{krate}\",")) || p.contains(&format!(" \"{krate} ")))
+    })
+    .map(|(_, package)| package)
+    .collect()
+}
+
 fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) -> Result<Plan> {
     let mut b = PlanBuilder::new(name, "rust");
     b.fact("rust", format!("{} ({})", app.rust.spec, app.rust.source));
@@ -188,6 +230,19 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) ->
         Some(p) => cmd.push_str(&format!(" --package {p}")),
         None => cmd.push_str(&format!(" --bin {}", app.bin)),
     }
+    let raise = dir.join("Cargo.lock").exists() && app.rust.source == "Cargo.toml edition";
+    let mut run = Vec::new();
+    let tools = build_tools(dir);
+    if !tools.is_empty() {
+        run.push(format!(
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {} >/dev/null",
+            tools.join(" ")
+        ));
+    }
+    if raise {
+        run.push(raise_in_image());
+    }
+    run.push(cmd.clone());
     let mut run_env = BTreeMap::new();
     run_env.insert("CARGO_HOME".to_string(), "/app/.layerpack-cargo".to_string());
     run_env.extend(crate::user_env(env));
@@ -196,7 +251,7 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) ->
         format!("{cmd} (in {image})"),
         Action::ImageRun {
             image,
-            commands: vec![cmd],
+            commands: vec![run.join(" && ")],
             env: run_env,
             network: true,
             mount_app: true,
@@ -232,6 +287,12 @@ fn plan_in_image(app: &RustApp, env: &Env, dir: &Path, name: &str, why: &str) ->
 pub fn plan(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
     if needs_system_libs(dir) {
         return plan_in_image(app, env, dir, name, "system libraries needed by -sys crates");
+    }
+    if has_git_crates(dir) {
+        return plan_in_image(app, env, dir, name, "crates from git repositories");
+    }
+    if !build_tools(dir).is_empty() {
+        return plan_in_image(app, env, dir, name, "tools that build scripts run");
     }
     let glibc = layerpack_cargo::host_glibc();
     let Some(base) = layerpack_cargo::runtime_base_for_glibc(glibc) else {

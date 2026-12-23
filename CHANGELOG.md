@@ -17,16 +17,19 @@ The tests that other builders publish now run on every change, at their current 
 - Nx no longer stops a build at random, Turborepo works with pnpm 11, and yarn works with `nodeLinker: pnpm`.
 - Without a lockfile, a package's optional dependencies for other systems no longer stop the build.
 - Cypress and Husky are not installed during a build.
+- **The app's own install scripts run**, as `npm install` does: `postinstall`, `install` and `prepare` of the root, the workspace members and the local packages. An app with `"postinstall": "prisma generate"` needed a build command before. `LAYERPACK_INSTALL_SCRIPTS=none` skips them.
+- `patch-package` patches reach the image, not only the build.
+- `file:` and `link:` packages are installed without a lockfile too, and the native ones are compiled.
 
 ### Other languages
 
-- **Java:** projects with the Maven wrapper build again. With several jars, the one with the dependencies inside is started.
-- **Python:** a package without a prebuilt version is compiled instead of failing. Flask and FastAPI start from `app.py` and other names, not only `main.py`. Django runs `collectstatic` when it has a `STATIC_ROOT`.
+- **Java:** projects with the Maven wrapper build again. With several jars, the one with the dependencies inside is started. Gradle projects without a wrapper, Maven projects with several modules and executable `.war` files work.
+- **Python:** a package without a prebuilt version is compiled instead of failing. Flask and FastAPI start from `app.py` and other names, not only `main.py`. Django runs `collectstatic` when it has a `STATIC_ROOT`. An outdated `pdm.lock` is a warning.
 - **Go:** libraries, tests and helper scripts at the root are no longer taken for the program. `LAYERPACK_GO_WORKSPACE_MODULE` picks a module of a `go.work`.
 - **PHP:** Symfony is supported. Apps with `public/index.php` are served from `public`. Errors are not shown to visitors.
 - **Ruby:** apps on Rack 3 start with puma, unicorn or thin when `rackup` is not there. `~> 3.4.0` uses the latest 3.4. ExecJS works with recent Node versions.
-- **.NET:** the app listens on `PORT`, reads its `appsettings.json` and honors `AssemblyName` and `LAYERPACK_DOTNET_VERSION`.
-- **Rust:** apps build on systems with a glibc newer than 2.41, such as Ubuntu 26.04.
+- **.NET:** what a project sets only for `Release` applies to the restore too. The app listens on `PORT`, reads its `appsettings.json` and honors `AssemblyName` and `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** crates from git repositories work. The build has `cmake`, `protoc` and `libclang` when a crate asks for them. The compiler is as recent as the locked crates need. Apps build on systems with a glibc newer than 2.41, such as Ubuntu 26.04.
 - A Procfile without `web` uses `worker`, or its first process.
 - Default versions: Go 1.26 and Rust 1.98.
 

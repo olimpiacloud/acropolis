@@ -296,8 +296,8 @@ fn dotnet(dir: &Path, env: &Env) -> Result<ImageBuild> {
         },
         build_image: format!("mcr.microsoft.com/dotnet/sdk:{sdk}"),
         commands: vec![
-            "dotnet restore".into(),
-            "dotnet publish --no-restore -c Release -o out".into(),
+            // Restores by itself, with what the project sets only for Release.
+            "dotnet publish -c Release -o out".into(),
         ],
         env: e,
         outputs: vec![("out".into(), "out".into())],
@@ -358,13 +358,14 @@ fn gradle_java(dir: &Path) -> Option<String> {
 /// Builds leave several jars: the one with the dependencies inside is the largest.
 fn runnable_jar(quarkus: &str, jars: &str) -> String {
     format!(
-        "java $JAVA_OPTS -jar $({{ ls -1 {quarkus}; ls -1S {jars}; }} 2>/dev/null | grep -vE '(-sources|-javadoc|-tests|-plain)[.]jar$|(^|/)original-|^buildSrc/' | head -1)"
+        "java $JAVA_OPTS -jar $({{ ls -1 {quarkus}; ls -1S {jars}; }} 2>/dev/null | grep -vE '(-sources|-javadoc|-tests|-plain)[.][jw]ar$|(^|/)original-|^buildSrc/' | head -1)"
     )
 }
 
 fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
     let pom = read(dir, "pom.xml");
-    let gradle = dir.join("gradlew").exists();
+    let wrapper = dir.join("gradlew").exists();
+    let gradle = wrapper || (pom.is_empty() && !dir.join("pom.xml").exists());
     // `<maven.compiler.release>${java.version}</maven.compiler.release>` is a property reference, not a version.
     let from_pom = [
         "maven.compiler.release",
@@ -407,15 +408,23 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
         super::tag_part("JDK", &jdk)?
     };
     let (build_image, commands, cmd) = if gradle {
+        const BUILD: &str = "clean build -x check -x test -Pproduction";
+        // Gradle 8 does not run on JDK 25 or later.
+        let major = if jdk.parse().is_ok_and(|v: u32| v > 24) { 9 } else { 8 };
+        let (image, commands) = if wrapper {
+            (
+                format!("eclipse-temurin:{jdk}-jdk"),
+                vec!["chmod +x gradlew".into(), format!("./gradlew {BUILD}")],
+            )
+        } else {
+            (format!("gradle:{major}-jdk{jdk}"), vec![format!("gradle {BUILD}")])
+        };
         (
-            format!("eclipse-temurin:{jdk}-jdk"),
-            vec![
-                "chmod +x gradlew".into(),
-                "./gradlew clean build -x check -x test -Pproduction".into(),
-            ],
+            image,
+            commands,
             runnable_jar(
                 "build/quarkus-app/quarkus-run.jar",
-                "*/build/libs/*.jar build/libs/*.jar",
+                "*/build/libs/*.[jw]ar build/libs/*.[jw]ar",
             ),
         )
     } else {
@@ -428,7 +437,10 @@ fn java(dir: &Path, env: &Env) -> Result<ImageBuild> {
         (
             format!("maven:3-eclipse-temurin-{jdk}"),
             vec![format!("{mvn} -B -DskipTests clean install -Pproduction")],
-            runnable_jar("target/quarkus-app/quarkus-run.jar", "target/*.jar"),
+            runnable_jar(
+                "target/quarkus-app/quarkus-run.jar */target/quarkus-app/quarkus-run.jar",
+                "target/*.[jw]ar */target/*.[jw]ar",
+            ),
         )
     };
     Ok(ImageBuild {

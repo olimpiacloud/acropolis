@@ -1,0 +1,14 @@
+{
+  "name": "patch-package-app",
+  "private": true,
+  "scripts": {
+    "postinstall": "patch-package",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "ms": "2.1.3"
+  },
+  "devDependencies": {
+    "patch-package": "8.0.1"
+  }
+}

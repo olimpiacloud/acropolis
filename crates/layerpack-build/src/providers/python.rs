@@ -422,7 +422,8 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
         ],
         Manager::Pdm => vec![
             "uv venv /app/.venv".into(),
-            "uv tool run --from pdm pdm install --check --prod --no-editable --no-self".into(),
+            // `--check` refuses an outdated pdm.lock, which `pdm install` only warns about.
+            "uv tool run --from pdm pdm install --frozen-lockfile --prod --no-editable --no-self".into(),
         ],
         Manager::Pipenv => {
             let cmd = if dir.join("Pipfile.lock").exists() {

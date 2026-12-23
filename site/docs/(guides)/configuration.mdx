@@ -55,6 +55,7 @@ They go with `-e`. They also work with the prefix `RAILPACK_`.
 | `LAYERPACK_BUILD_APT_PACKAGES`, `LAYERPACK_DEPLOY_APT_PACKAGES` | Debian packages for the build and for the image. |
 | `LAYERPACK_<LANGUAGE>_VERSION` | A version: `NODE`, `BUN`, `GO`, `RUST`, `PYTHON`, `UV`, `RUBY`, `PHP`, `JDK`, `DOTNET`, `ELIXIR`, `GLEAM`, `DENO`. |
 | `LAYERPACK_GO_BIN`, `LAYERPACK_GO_WORKSPACE_MODULE` | Which command under `cmd/`, or which module of a `go.work`, to build. |
+| `LAYERPACK_INSTALL_SCRIPTS` | Which npm install scripts run: `all`, `none`, a list of packages, or `!package` for all but one. `none` also skips the app's own `postinstall`. |
 | `LAYERPACK_CONFIG_FILE` | Another configuration file. |
 | `LAYERPACK_SKIP_MIGRATIONS` | `true` starts Laravel and Symfony without running migrations. Goes on the container. |
 | `DISABLE_COLLECTSTATIC` | `1` skips Django's `collectstatic`. |

@@ -1,0 +1,16 @@
+{
+  "name": "own-install-scripts",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "postinstall": "node -e \"require('fs').writeFileSync('root.txt', 'root')\"",
+    "prepare": "husky",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "ms": "2.1.3",
+    "db": "*"
+  }
+}

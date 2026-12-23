@@ -22,16 +22,19 @@ Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su 
 - Nx ya no corta un build al azar, Turborepo funciona con pnpm 11 y yarn funciona con `nodeLinker: pnpm`.
 - Sin lockfile, las dependencias opcionales de un paquete para otros sistemas ya no detienen el build.
 - Cypress y Husky no se instalan durante un build.
+- **Se ejecutan los scripts de instalación de la propia app**, como hace `npm install`: `postinstall`, `install` y `prepare` de la raíz, de los miembros del workspace y de los paquetes locales. Antes, una app con `"postinstall": "prisma generate"` necesitaba un comando de build. `LAYERPACK_INSTALL_SCRIPTS=none` los omite.
+- Los parches de `patch-package` llegan a la imagen, no solo al build.
+- Los paquetes `file:` y `link:` se instalan también sin lockfile, y los nativos se compilan.
 
 ### Otros lenguajes
 
-- **Java:** los proyectos con el wrapper de Maven vuelven a construirse. Si hay varios jar, se inicia el que trae las dependencias.
-- **Python:** un paquete sin versión precompilada se compila en lugar de fallar. Flask y FastAPI arrancan desde `app.py` y otros nombres, no solo `main.py`. Django ejecuta `collectstatic` cuando tiene un `STATIC_ROOT`.
+- **Java:** los proyectos con el wrapper de Maven vuelven a construirse. Si hay varios jar, se inicia el que trae las dependencias. Funcionan los proyectos Gradle sin wrapper, los de Maven con varios módulos y los `.war` ejecutables.
+- **Python:** un paquete sin versión precompilada se compila en lugar de fallar. Flask y FastAPI arrancan desde `app.py` y otros nombres, no solo `main.py`. Django ejecuta `collectstatic` cuando tiene un `STATIC_ROOT`. Un `pdm.lock` desactualizado es una advertencia.
 - **Go:** las librerías, las pruebas y los scripts auxiliares de la raíz ya no se confunden con el programa. `LAYERPACK_GO_WORKSPACE_MODULE` elige un módulo de un `go.work`.
 - **PHP:** se soporta Symfony. Las apps con `public/index.php` se sirven desde `public`. Los errores no se muestran a los visitantes.
 - **Ruby:** las apps con Rack 3 arrancan con puma, unicorn o thin si falta `rackup`. `~> 3.4.0` usa la última 3.4. ExecJS funciona con versiones recientes de Node.
-- **.NET:** la app escucha en `PORT`, lee su `appsettings.json` y respeta `AssemblyName` y `LAYERPACK_DOTNET_VERSION`.
-- **Rust:** las apps se construyen en sistemas con una glibc posterior a la 2.41, como Ubuntu 26.04.
+- **.NET:** lo que un proyecto define solo para `Release` se aplica también al restaurar los paquetes. La app escucha en `PORT`, lee su `appsettings.json` y respeta `AssemblyName` y `LAYERPACK_DOTNET_VERSION`.
+- **Rust:** funcionan los crates que vienen de un repositorio git. El build tiene `cmake`, `protoc` y `libclang` cuando un crate los pide. El compilador es tan reciente como necesitan los crates del lockfile. Las apps se construyen en sistemas con una glibc posterior a la 2.41, como Ubuntu 26.04.
 - Un Procfile sin `web` usa `worker`, o su primer proceso.
 - Versiones por defecto: Go 1.26 y Rust 1.98.
 

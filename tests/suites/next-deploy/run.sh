@@ -27,7 +27,7 @@ if [ ! -d "$src/.git" ]; then
   # (Next 15) wants on disk even with `--filter .`.
   git -C "$src" sparse-checkout set --no-cone '/*' '!/*/' '/scripts/' '/patches/' '/test/' '!/test/*/' \
     '/test/lib/' '/test/__mocks__/' '/test/e2e/app-dir/' '/packages/*/package.json' \
-    '/packages/next/src/compiled/react-server-dom-*/' '/.github/actions/next-stats-action/'
+    '/packages/next/src/compiled/react-server-dom-*/' '/packages/next/src/shared/lib/app-router-types.ts' '/.github/actions/next-stats-action/'
   if [ "$major" = 15 ]; then
     git -C "$src" apply "$suite/next15-custom-deploy.patch"
   fi
@@ -46,6 +46,8 @@ if [ ! -f packages/next/dist/server/next.js ]; then
   (cd "$tmp" && npm pack -q "next@$version" >/dev/null && tar -xzf next-*.tgz)
   # Outside the checkout: npm would take the monorepo root (and its `workspace:` specs) for the project.
   (cd "$tmp/package" && npm install -q --omit=dev --omit=peer --no-package-lock --ignore-scripts --no-audit --no-fund >&2)
+  # Some tests import types and enums straight from Next's sources.
+  [ ! -d packages/next/src/shared ] || { mkdir -p "$tmp/package/src" && cp -r packages/next/src/shared "$tmp/package/src/"; }
   rm -rf packages/next
   mv "$tmp/package" packages/next
   rm -rf "$tmp"
