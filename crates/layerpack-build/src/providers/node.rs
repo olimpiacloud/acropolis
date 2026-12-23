@@ -41,6 +41,7 @@ const NO_GYP_SCRIPTS: &[&str] = &[
 const BUN_BASE: &str = "gcr.io/distroless/cc-debian12:debug";
 const CC_BASE_DEBIAN13: &str = "gcr.io/distroless/cc-debian13:debug";
 const SHIM: &str = "layer-shim";
+const PRISMA: &str = "layer-prisma";
 const NODE_BIN: &str = "layer-node-bin";
 pub const CADDY_IMAGE: &str = "caddy:2-alpine";
 
@@ -928,6 +929,8 @@ fn apply_member(plan: &mut Plan, app: &NodeApp, rel: &str) {
                 mount_app: true,
                 ..
             } => commands.insert(0, format!("cd /app/{rel}")),
+            // Its paths already start at the root, where the packages are.
+            Action::Layer { .. } if s.id == PRISMA => {}
             Action::Layer { from, .. } => match from {
                 LayerFrom::WorkDir { path, .. } if path == "." => whole_tree = true,
                 LayerFrom::WorkDir { path, .. } if !path.starts_with("@work/") => *path = format!("{rel}/{path}"),
@@ -1721,20 +1724,30 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                     );
                     let mut layers = vec!["layer-deps".to_string(), "layer-app".to_string()];
                     let mut push_deps = vec!["base", "copy-base", "layer-deps", "layer-app"];
-                    if app.has_dep("@prisma/client") {
+                    // `prisma generate` writes next to each installed @prisma/client.
+                    let mut generated: Vec<String> = prod_plan
+                        .packages
+                        .iter()
+                        .filter_map(|p| p.path.strip_suffix("@prisma/client"))
+                        .map(|dir| format!("{dir}.prisma"))
+                        .collect();
+                    if generated.is_empty() && app.has_dep("@prisma/client") {
+                        generated.push("node_modules/.prisma".into());
+                    }
+                    if !generated.is_empty() {
                         b.step(
-                            "layer-prisma",
+                            PRISMA,
                             "layer generated prisma client",
                             Action::Layer {
                                 dest: "app".into(),
                                 from: LayerFrom::Paths {
-                                    items: vec![("node_modules/.prisma".into(), "node_modules/.prisma".into())],
+                                    items: generated.into_iter().map(|p| (p.clone(), p)).collect(),
                                 },
                             },
                             &["build"],
                         );
-                        layers.push("layer-prisma".into());
-                        push_deps.push("layer-prisma");
+                        layers.push(PRISMA.into());
+                        push_deps.push(PRISMA);
                     }
                     if uses_bun(&start) {
                         add_bun_layer(&mut b, app, env);
