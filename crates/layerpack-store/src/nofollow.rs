@@ -331,6 +331,38 @@ impl Dir {
         Ok(Dir(cur.expect("at least one component")))
     }
 
+    fn unblock(&self, rel: &Path) -> io::Result<bool> {
+        let mut at = self.try_clone()?;
+        for name in names(rel)? {
+            match at.kind(name)? {
+                Some(Kind::Dir) => at = at.open_dir(name)?,
+                Some(_) => {
+                    at.remove_file(name)?;
+                    return Ok(true);
+                }
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    fn past_a_link<T>(&self, rel: &Path, op: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        match op() {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) && self.unblock(rel)? => op(),
+            other => other,
+        }
+    }
+
+    pub fn create_dir_all_replacing(&self, rel: impl AsRef<Path>) -> io::Result<Dir> {
+        let rel = rel.as_ref();
+        self.past_a_link(rel, || self.create_dir_all(rel))
+    }
+
+    pub fn replace_dir(&self, rel: impl AsRef<Path>) -> io::Result<Dir> {
+        let rel = rel.as_ref();
+        self.past_a_link(rel, || self.remove_all(rel).and_then(|()| self.create_dir_all(rel)))
+    }
+
     pub fn create_file(&self, rel: impl AsRef<Path>, mode: u32) -> io::Result<File> {
         let names = names(rel.as_ref())?;
         let replace = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(libc::ELOOP);
@@ -712,6 +744,32 @@ mod tests {
             assert_eq!(root.read_to_string("config").unwrap().len() as u64, MAX_FILE);
             let app = Root::open(&f.root).unwrap();
             assert!(app.read_capped("over", 64).is_err() && app.read_capped("exact", 64).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_tree_layerpack_owns_is_written_past_a_link_by_removing_it() {
+        both(|| {
+            let f = fixture();
+            let root = Dir::open(&f.root).unwrap();
+            symlink(&f.outside, f.root.join("real/host")).unwrap();
+            assert!(root.create_dir_all("real/host/mod/v1").is_err());
+            root.create_dir_all_replacing("real/host/mod/v1")
+                .unwrap()
+                .write("file", "x", 0o644)
+                .unwrap();
+            assert!(std::fs::symlink_metadata(f.root.join("real/host")).unwrap().is_dir());
+            std::fs::write(f.root.join("real/host/mod/v2"), "a file in the way").unwrap();
+            symlink("/", f.root.join("real/host/mod/v3")).unwrap();
+            for blocked in ["real/host/mod/v2", "real/host/mod/v3"] {
+                root.replace_dir(format!("{blocked}/pkg")).unwrap();
+                assert!(std::fs::symlink_metadata(f.root.join(blocked)).unwrap().is_dir());
+            }
+            root.replace_dir("real/host/mod/v1").unwrap();
+            assert_eq!(std::fs::read_dir(f.root.join("real/host/mod/v1")).unwrap().count(), 0);
+            assert!(root.replace_dir("../outside").is_err());
+            assert_eq!(std::fs::read_to_string(f.outside.join("secret")).unwrap(), "secret");
+            assert_eq!(std::fs::read_dir(&f.outside).unwrap().count(), 1);
         });
     }
 

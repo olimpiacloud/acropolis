@@ -345,8 +345,7 @@ pub async fn vendor(fetcher: &Fetcher, lock: &CargoLock, vendor_dir: &Path) -> R
             }
             let expected = Integrity::parse_hex(Algo::Sha256, &checksum)?;
             let dir = vendor
-                .remove_all(&rel)
-                .and_then(|()| vendor.create_dir_all(&rel))
+                .replace_dir(&rel)
                 .with_context(|| format!("replacing {rel} in the vendor directory"))?;
             let url = format!("https://static.crates.io/crates/{0}/{0}-{1}.crate", p.name, p.version);
             let headers = HeaderMap::new();

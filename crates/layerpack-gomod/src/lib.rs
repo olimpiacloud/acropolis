@@ -197,8 +197,7 @@ fn extract_verified(root: &Dir, e: &SumEntry, zip_bytes: &[u8]) -> Result<u64> {
     }
     let rel = module_rel(&e.module, &e.version);
     let in_cache = |err: std::io::Error| anyhow!("{}@{}: writing the module cache: {err}", e.module, e.version);
-    root.remove_all(&rel).map_err(in_cache)?;
-    let dir = root.create_dir_all(&rel).map_err(in_cache)?;
+    let dir = root.replace_dir(&rel).map_err(in_cache)?;
     let mut dirs = DirCache::new(&dir);
     let mut total = 0u64;
     for (name, data) in &files {
@@ -206,7 +205,7 @@ fn extract_verified(root: &Dir, e: &SumEntry, zip_bytes: &[u8]) -> Result<u64> {
         parent.write(file, data, 0o666).map_err(in_cache)?;
         total += data.len() as u64;
     }
-    root.create_dir_all(download_rel(&e.module))
+    root.create_dir_all_replacing(download_rel(&e.module))
         .and_then(|dl| dl.write(format!("{}.ziphash", escape(&e.version)), &e.h1, 0o666))
         .map_err(in_cache)?;
     dir.write(MARKER, &e.h1, 0o666).map_err(in_cache)?;
@@ -248,7 +247,7 @@ pub async fn download_all(fetcher: &Fetcher, sum: &GoSum, cache: &ModCache, prox
         let name = format!("{}.mod", escape(&e.version));
         let in_cache =
             |err: std::io::Error| anyhow!("{}@{}/go.mod: writing the module cache: {err}", e.module, e.version);
-        if root.is_file(format!("{dl}/{name}")).map_err(in_cache)? {
+        if root.is_file(format!("{dl}/{name}")).unwrap_or(false) {
             return Ok::<u64, anyhow::Error>(0);
         }
         let url = format!("{proxy}/{}/@v/{}.mod", escape(&e.module), escape(&e.version));
@@ -263,7 +262,7 @@ pub async fn download_all(fetcher: &Fetcher, sum: &GoSum, cache: &ModCache, prox
                 got
             ));
         }
-        root.create_dir_all(&dl)
+        root.create_dir_all_replacing(&dl)
             .and_then(|dir| dir.write(&name, &bytes, 0o666))
             .map_err(in_cache)?;
         Ok::<u64, anyhow::Error>(bytes.len() as u64)
@@ -477,9 +476,19 @@ mod tests {
         };
 
         symlink(&outside, cache.join("example.com")).unwrap();
-        assert!(extract_verified(&root, &e, &zip).is_err());
+        std::fs::create_dir_all(cache.join("cache/download")).unwrap();
+        symlink(&outside, cache.join("cache/download/example.com")).unwrap();
+        extract_verified(&root, &e, &zip).unwrap();
         assert_eq!(listing(), ["keep"]);
-        std::fs::remove_file(cache.join("example.com")).unwrap();
+        for replaced in ["example.com", "cache/download/example.com"] {
+            assert!(std::fs::symlink_metadata(cache.join(replaced)).unwrap().is_dir());
+        }
+        assert_eq!(
+            std::fs::read(cache.join("example.com/m@v1.0.0/sub/a.go")).unwrap(),
+            b"package a"
+        );
+        std::fs::remove_dir_all(cache.join("example.com")).unwrap();
+        std::fs::remove_dir_all(cache.join("cache")).unwrap();
 
         std::fs::create_dir_all(cache.join("example.com")).unwrap();
         symlink(&outside, cache.join("example.com/m@v1.0.0")).unwrap();
@@ -627,7 +636,16 @@ mod tests {
 
         std::fs::remove_dir_all(cache.join("cache/download")).unwrap();
         symlink(&outside, cache.join("cache/download")).unwrap();
-        assert!(download_all(&f, &sum, &mods, &p.url).await.is_err());
+        assert_eq!(
+            download_all(&f, &sum, &mods, &p.url).await.unwrap().bytes,
+            body.len() as u64
+        );
+        assert!(
+            std::fs::symlink_metadata(cache.join("cache/download"))
+                .unwrap()
+                .is_dir()
+        );
+        assert_eq!(std::fs::read(dl.join("v1.0.0.mod")).unwrap(), body);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
         let linked = ModCache {
