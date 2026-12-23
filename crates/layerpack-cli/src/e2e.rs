@@ -103,6 +103,7 @@ pub struct E2eConfig {
     pub isolated: bool,
     pub only: Option<std::collections::BTreeSet<(String, usize)>>,
     pub shard: Option<(usize, usize)>,
+    pub retry: bool,
 }
 
 fn docker(args: &[&str]) -> Result<String> {
@@ -902,9 +903,9 @@ pub fn run(cfg: E2eConfig) -> Result<Vec<CaseResult>> {
                 if heavy.contains(&(name.clone(), idx)) {
                     *heavy_running.lock().unwrap() -= 1;
                 }
-                if r.status == "fail" && !retried && infra_failure(&r.detail) {
+                if r.status == "fail" && !retried && (cfg.retry || infra_failure(&r.detail)) {
                     eprintln!(
-                        "[e2e] retry  {}/case-{} after infra failure: {}",
+                        "[e2e] retry  {}/case-{} after: {}",
                         r.example,
                         r.case,
                         r.detail

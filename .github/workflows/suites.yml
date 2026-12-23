@@ -95,8 +95,10 @@ jobs:
         run: |
           examples=$(scripts/suite.sh "$SUITE")
           mkdir -p results
+          # TechEmpower's many known failures would all run twice.
+          retry=--retry; [ "$SUITE" != techempower ] || retry=
           sudo -E "$RUNNER_TEMP/bin/layerpack" --home /var/lib/layerpack-e2e \
-            e2e --examples "$examples" --shard "$SHARD" --jobs 2 --out "results/$ID.jsonl" || true
+            e2e --examples "$examples" --shard "$SHARD" --jobs 2 $retry --out "results/$ID.jsonl" || true
           sudo chown -R "$USER" results
           test -s "results/$ID.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

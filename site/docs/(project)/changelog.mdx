@@ -37,8 +37,15 @@ The tests that other builders publish now run on every change, at their current 
 - A Procfile without `web` uses `worker`, or its first process.
 - Default versions: Go 1.26 and Rust 1.98.
 
+### Speed
+
+- Rust apps that build inside the Rust image, because of OpenSSL or crates from git, keep cargo's cache. A rebuild of our test API went from 41 to 6 seconds.
+- In a Rust workspace, only the crates that changed are compiled. One with five crates went from 105 to 3 seconds.
+- Node tools start a little faster in a rebuild, because their compiled code is kept.
+
 ### Images
 
+- `deploy.inputs` can name the files of the build that go into the image, as in Railpack. Without `"..."`, nothing else goes in.
 - `docker load` reads the `--oci` file with Docker's classic image store too, not only with containerd's.
 - Base images that repeat a layer no longer fail with `Too many levels of symbolic links`.
 

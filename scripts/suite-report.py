@@ -42,6 +42,9 @@ if new:
         print(f"| {k} | `{cell(last[k]['detail'])}` |")
 if infra:
     print("\nA package registry did not answer: " + ", ".join(infra))
+second = [k for k in by["pass"] if last[k].get("retried")]
+if second:
+    print("\nPassed only on the second try: " + ", ".join(second))
 if fixed:
     print("\nKnown failures that pass now: " + ", ".join(fixed))
 if any(k in known for k in by["fail"]):

@@ -39,8 +39,15 @@ Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su 
 - Un Procfile sin `web` usa `worker`, o su primer proceso.
 - Versiones por defecto: Go 1.26 y Rust 1.98.
 
+### Velocidad
+
+- Las apps de Rust que se construyen dentro de la imagen de Rust, por OpenSSL o por crates de git, conservan la caché de cargo. Reconstruir nuestra API de prueba pasó de 41 a 6 segundos.
+- En un workspace de Rust solo se compilan los crates que cambiaron. Uno con cinco crates pasó de 105 a 3 segundos.
+- Las herramientas de Node arrancan un poco más rápido al reconstruir, porque se conserva su código compilado.
+
 ### Imágenes
 
+- `deploy.inputs` puede nombrar los archivos del build que van en la imagen, como en Railpack. Sin `"..."`, no entra nada más.
 - `docker load` lee el archivo de `--oci` también con el almacén clásico de Docker, no solo con el de containerd.
 - Las imágenes base que repiten una capa ya no fallan con `Too many levels of symbolic links`.
 

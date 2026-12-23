@@ -206,8 +206,8 @@ pub fn apply(cfg: &Config, env: &mut Env) -> Result<()> {
         if !apt.is_empty() {
             env.vars.insert("LAYERPACK_DEPLOY_APT_PACKAGES".into(), apt.join(" "));
         }
-        let inputs: Vec<&Value> = d.inputs.iter().filter(|i| i.is_object()).collect();
-        if !inputs.is_empty() {
+        let inputs: Vec<&Value> = d.inputs.iter().filter(|i| i.is_object() || *i == "...").collect();
+        if inputs.iter().any(|i| i.is_object()) {
             env.vars
                 .insert("LAYERPACK_DEPLOY_INPUTS".into(), serde_json::to_string(&inputs)?);
         }

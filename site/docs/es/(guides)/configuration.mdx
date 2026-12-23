@@ -34,7 +34,7 @@ La mayoría de las apps no necesita nada. Si el plan está mal, corrige solo esa
 | `deploy.startCommand` | Cómo arranca la imagen. |
 | `deploy.aptPackages` | Paquetes de Debian en la imagen. |
 | `deploy.paths` | Carpetas que se suman al `PATH` de la imagen. |
-| `deploy.inputs` | Archivos que se copian de otras imágenes o pasos. |
+| `deploy.inputs` | Qué recibe la imagen: del build, de otros pasos o de otras imágenes. Agrega `"..."` para conservar lo que Layerpack pone por su cuenta. |
 | `deploy.variables` | Variables que quedan en la imagen. |
 | `exclude` | Archivos que quedan fuera. |
 

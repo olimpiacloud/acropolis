@@ -532,12 +532,40 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
     Ok(())
 }
 
+/// A list of inputs without `"..."` is everything the image gets, as in Railpack: what the provider would have put in
+/// `/app` goes away, with the steps that only served it.
+fn drop_default_app_layers(plan: &mut Plan) {
+    let mut gone: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|s| plan.image.layers.contains(&s.id))
+        .filter(|s| matches!(&s.action, Action::Layer { dest, .. } if dest == "app" || dest.starts_with("app/")))
+        .map(|s| s.id.clone())
+        .collect();
+    plan.image.layers.retain(|l| !gone.contains(l));
+    loop {
+        plan.steps.retain(|s| !gone.contains(&s.id));
+        for s in plan.steps.iter_mut() {
+            s.deps.retain(|d| !gone.contains(d));
+        }
+        gone = ["install-prod", "npm-fetch-prod"]
+            .iter()
+            .filter(|id| plan.step(id).is_some() && !plan.steps.iter().any(|s| s.deps.iter().any(|d| d == *id)))
+            .map(|id| id.to_string())
+            .collect();
+        if gone.is_empty() {
+            break;
+        }
+    }
+}
+
 pub fn apply_deploy_inputs(plan: &mut Plan, env: &Env) -> Result<()> {
     let Some(raw) = env.vars.get("LAYERPACK_DEPLOY_INPUTS") else {
         return Ok(());
     };
     let inputs: Vec<Value> = serde_json::from_str(raw)?;
-    for input in inputs {
+    let keeps_default = inputs.iter().any(|i| i == "...");
+    for input in inputs.into_iter().filter(|i| i.is_object()) {
         let include: Vec<String> = input
             .get("include")
             .and_then(|v| v.as_array())
@@ -611,6 +639,38 @@ pub fn apply_deploy_inputs(plan: &mut Plan, env: &Env) -> Result<()> {
                                 },
                             },
                             vec![sid],
+                        ),
+                    );
+                    add_push_dep(plan, &id);
+                    plan.image.layers.push(id);
+                }
+                None if from == "build" && plan.step("build").is_some() && !include.is_empty() => {
+                    if !keeps_default {
+                        drop_default_app_layers(plan);
+                    }
+                    let member = plan.facts.get("workspace-member").cloned();
+                    let items = include
+                        .iter()
+                        .map(|p| {
+                            let p = p
+                                .trim_start_matches("./")
+                                .trim_start_matches("/app/")
+                                .trim_end_matches('/');
+                            let path = member.as_ref().map_or(p.to_string(), |rel| format!("{rel}/{p}"));
+                            (path.clone(), path)
+                        })
+                        .collect();
+                    let id = unique_id(plan, "layer-input-build");
+                    insert_before_push(
+                        plan,
+                        step(
+                            &id,
+                            format!("layer {} of the build", include.join(", ")),
+                            Action::Layer {
+                                dest: "app".into(),
+                                from: LayerFrom::Paths { items },
+                            },
+                            vec!["build".into()],
                         ),
                     );
                     add_push_dep(plan, &id);
@@ -700,6 +760,31 @@ pub fn install_missing_debs(list: &str, skip: &[&str]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inputs_of_the_build_replace_the_default_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pj = serde_json::json!({
+            "scripts": { "build": "node build.js", "start": "node dist/server.js" },
+            "dependencies": { "ms": "2.1.3" },
+        });
+        std::fs::write(tmp.path().join("package.json"), pj.to_string()).unwrap();
+        let layers = |inputs: Value| {
+            let mut env = Env::default();
+            env.vars.insert("LAYERPACK_DEPLOY_INPUTS".into(), inputs.to_string());
+            let app = crate::detect::detect_node(tmp.path(), &env).unwrap();
+            let mut plan = crate::providers::node::plan(&app, &env, "app").unwrap();
+            apply_deploy_inputs(&mut plan, &env).unwrap();
+            assert!(plan.steps.iter().all(|s| s.deps.iter().all(|d| plan.step(d).is_some())));
+            plan.image.layers
+        };
+        let dist = serde_json::json!({ "step": "build", "include": ["dist"] });
+        let only = layers(serde_json::json!([dist]));
+        assert!(only.contains(&"layer-input-build".to_string()));
+        assert!(!only.iter().any(|l| l == "layer-deps" || l == "layer-app"));
+        let both = layers(serde_json::json!(["...", dist]));
+        assert!(both.contains(&"layer-deps".to_string()) && both.contains(&"layer-input-build".to_string()));
+    }
 
     #[test]
     fn commands() {

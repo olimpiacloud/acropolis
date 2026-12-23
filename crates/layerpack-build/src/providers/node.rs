@@ -123,6 +123,8 @@ fn is_developer_hook(command: &str) -> bool {
         "lefthook",
         "simple-git-hooks",
         "only-allow",
+        "core.hooksPath",
+        "vp config",
         "nuxt prepare",
         "nuxi prepare",
         "svelte-kit sync",
@@ -2870,7 +2872,7 @@ mod tests {
             "package.json",
             serde_json::json!({
                 "workspaces": ["packages/*"],
-                "scripts": { "postinstall": "patch-package && prisma generate", "prepare": "husky || true" },
+                "scripts": { "postinstall": "patch-package && prisma generate", "prepare": "husky || true && vp config --no-agent" },
                 "dependencies": { "native": "file:./native", "outside": "file:../../etc" },
             }),
         );
@@ -2885,7 +2887,11 @@ mod tests {
         let at = |s: &str| scripts.find(s).unwrap_or_else(|| panic!("{s} is not in {scripts}"));
         assert!(at("cd 'native'") < at("cd 'packages/db'"));
         assert!(at("node gen.js") < at("prisma generate"));
-        assert!(!scripts.contains("husky") && !scripts.contains("patch-package"));
+        assert!(
+            !["husky", "vp config", "patch-package"]
+                .iter()
+                .any(|w| scripts.contains(w))
+        );
         assert!(own_install_scripts(&app, false).unwrap().contains("patch-package"));
     }
 

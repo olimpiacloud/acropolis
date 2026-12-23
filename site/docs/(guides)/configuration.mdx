@@ -34,7 +34,7 @@ Most apps need nothing. When the plan is wrong, correct only the part that is wr
 | `deploy.startCommand` | How the image starts. |
 | `deploy.aptPackages` | Debian packages in the image. |
 | `deploy.paths` | Folders added to the image's `PATH`. |
-| `deploy.inputs` | Files copied from other images or steps. |
+| `deploy.inputs` | What the image gets, from the build, other steps or other images. Add `"..."` to keep what Layerpack puts there by itself. |
 | `deploy.variables` | Variables stored in the image. |
 | `exclude` | Files that stay out. |
 
