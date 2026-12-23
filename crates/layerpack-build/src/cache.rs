@@ -42,11 +42,7 @@ fn key_dir(home: &Path, key: &str) -> Result<PathBuf> {
 
 fn lock(dir: &Path) -> Result<File> {
     std::fs::create_dir_all(dir)?;
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".lock"))?;
+    let f = crate::dirs::open_lock(dir)?;
     // A process that is being started holds a copy of the lock for an instant, until it executes its program.
     for _ in 0..20 {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {

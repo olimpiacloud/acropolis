@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub fn touch(path: &Path) {
-    if let Ok(f) = File::options().write(true).open(path) {
+    if let Ok(f) = crate::dirs::open_regular(path, true) {
         let _ = f.set_modified(SystemTime::now());
     }
 }
@@ -142,7 +142,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
 }
 
 fn try_lock(lock: &Path) -> Result<Option<File>, ()> {
-    let Ok(f) = File::options().write(true).open(lock) else {
+    let Ok(f) = crate::dirs::open_regular(lock, true) else {
         return Ok(None);
     };
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

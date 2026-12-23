@@ -476,9 +476,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 let target = tag.as_deref().map(Reference::parse).transpose()?;
                 let abs_home = std::path::absolute(&home)?;
-                // The whole home (store, toolchains, rootfs, other apps' caches) is read-only for steps;
-                // the build re-opens its own work dir and app cache for writing.
-                let mut readonly = vec![abs_home.clone()];
+                let app_dir = std::fs::canonicalize(&dir).with_context(|| format!("{} not found", dir.display()))?;
+                // The whole home (store, toolchains, rootfs, other apps' caches) and the app are read-only for
+                // steps; the build re-opens the directories of its work dir and app cache that steps write.
+                let mut readonly = vec![abs_home.clone(), app_dir.clone()];
                 if let Some(rootfs) = std::env::var_os("LAYERPACK_ROOTFS") {
                     readonly.push(PathBuf::from(rootfs));
                 }
@@ -492,7 +493,7 @@ async fn run(cli: Cli) -> Result<()> {
                     Arc::new(e.with_readonly(readonly))
                 };
                 let opts = BuildOptions {
-                    app_dir: std::fs::canonicalize(&dir).with_context(|| format!("{} not found", dir.display()))?,
+                    app_dir,
                     home,
                     target,
                     env: env.clone(),

@@ -1,4 +1,5 @@
 use crate::detect::Env;
+use crate::dirs::{self, Gates, Party};
 use crate::ignore::Ignore;
 use crate::plan::{Action, LayerFrom, Plan, Step};
 use crate::source;
@@ -14,6 +15,7 @@ use layerpack_oci::layer::{self, Layer, LayerOptions};
 use layerpack_oci::tar::TarWriter;
 use layerpack_oci::{Reference, Registry, ResolvedImage};
 use layerpack_store::Store;
+use layerpack_store::nofollow::Dir;
 use layerpack_toolchain::Installed;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -63,25 +65,41 @@ enum Out {
 
 struct AppCache {
     dir: PathBuf,
+    root: Dir,
     _lock: std::fs::File,
 }
 
-fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
-    if opts.env.flag("NO_CACHE") {
+fn drop_foreign_entries(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| !t.is_dir() && !t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn cache_key(app_dir: &Path, env: &Env) -> Option<String> {
+    if env.flag("NO_CACHE") {
         return None;
     }
-    let key = opts.env.config("CACHE_KEY").map(|(v, _)| v).unwrap_or_else(|| {
-        let canon = std::fs::canonicalize(&opts.app_dir).unwrap_or_else(|_| opts.app_dir.clone());
+    Some(env.config("CACHE_KEY").map(|(v, _)| v).unwrap_or_else(|| {
+        let canon = std::fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
         layerpack_store::sha256_bytes(canon.to_string_lossy().as_bytes()).hex()[..16].to_string()
-    });
-    let dir = crate::cache::app_dir(&opts.home, &key);
-    std::fs::create_dir_all(&dir).ok()?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".lock"))
-        .ok()?;
+    }))
+}
+
+pub fn step_readonly(home: &Path, app_dir: &Path, env: &Env) -> Vec<PathBuf> {
+    let Some(key) = cache_key(app_dir, env) else {
+        return Vec::new();
+    };
+    let dir = crate::cache::app_dir(home, &key);
+    vec![dir.join("gomodcache"), dir.join("cargo-vendor")]
+}
+
+fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
+    let key = cache_key(&opts.app_dir, &opts.env)?;
+    let dir = dirs::canonical_dir(&crate::cache::app_dir(&opts.home, &key)).ok()?;
+    let lock = dirs::open_lock(&dir).ok()?;
     let rc = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         layerpack_events::log(
@@ -91,7 +109,9 @@ fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
         return None;
     }
     crate::gc::touch(&dir.join(".lock"));
-    Some(AppCache { dir, _lock: lock })
+    drop_foreign_entries(&dir);
+    let root = Dir::open(&dir).ok()?;
+    Some(AppCache { dir, root, _lock: lock })
 }
 
 /// sha256 of `packages/yarnpkg-cli/bin/yarn.js` for every yarn 2.x tag on repo.yarnpkg.com
@@ -286,27 +306,25 @@ const YARN2_SHA256: &[(&str, &str)] = &[
 
 const NODE_CACHE_DIRS: &[&str] = &[".next/cache", "node_modules/.cache"];
 
-fn restore_node_caches(cache: &Path, cwd: &Path) {
+fn restore_node_caches(base: &Path, cache: &Path, cwd: &Path) {
     for rel in NODE_CACHE_DIRS {
         let saved = cache.join("node").join(rel.replace('/', "__"));
         let live = cwd.join(rel);
-        if saved.is_dir() && !symlink_on_the_way(cwd, rel) && std::fs::symlink_metadata(&live).is_err() {
-            if let Some(parent) = live.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::rename(&saved, &live);
+        if std::fs::symlink_metadata(&saved).is_ok_and(|m| m.is_dir()) && std::fs::symlink_metadata(&live).is_err() {
+            let _ = dirs::rename_below(base, &saved, &live);
         }
     }
 }
 
-fn save_node_caches(cache: &Path, cwd: &Path) {
+fn save_node_caches(base: &Path, cache: &Path, cwd: &Path) {
     for rel in NODE_CACHE_DIRS {
         let live = cwd.join(rel);
-        if !symlink_on_the_way(cwd, rel) && std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_dir()) {
-            let saved = cache.join("node").join(rel.replace('/', "__"));
-            let _ = std::fs::create_dir_all(cache.join("node"));
-            let _ = std::fs::remove_dir_all(&saved);
-            let _ = std::fs::rename(&live, &saved);
+        if std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_dir()) {
+            let name = rel.replace('/', "__");
+            if let Ok(node) = Dir::open(cache).and_then(|c| c.create_dir_all("node")) {
+                let _ = node.remove_all(&name);
+            }
+            let _ = dirs::rename_below(base, &live, &cache.join("node").join(name));
         }
     }
 }
@@ -342,7 +360,12 @@ fn find_node_modules(root: &Path) -> Vec<String> {
             if !ft.is_dir() {
                 continue;
             }
-            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if name.chars().any(char::is_control) {
+                continue;
+            }
             let r = if rel.is_empty() {
                 name.clone()
             } else {
@@ -358,58 +381,68 @@ fn find_node_modules(root: &Path) -> Vec<String> {
     out
 }
 
-fn stash_node_modules(cache: &Path, src: &Path) {
-    let prev = cache.join("nm-prev");
-    if prev.exists() {
-        let old = cache.join(format!(".nm-old-{}", std::process::id()));
-        if std::fs::rename(&prev, &old).is_ok() {
+fn stash_node_modules(cache: &Dir, src: &Path) {
+    if cache.exists("nm-prev").unwrap_or(true) {
+        let old = format!(".nm-old-{}", std::process::id());
+        let _ = cache.remove_all(&old);
+        if cache.rename("nm-prev", &old).is_ok()
+            && let Ok(dir) = cache.try_clone()
+        {
             std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(old);
+                let _ = dir.remove_all(&old);
             });
         }
     }
-    let Ok(key) = std::fs::read_to_string(cache.join("nm.key")) else {
+    let Ok(key) = cache.read_to_string("nm.key") else {
         return;
     };
-    let _ = std::fs::remove_file(cache.join("nm.key"));
-    let dirs = find_node_modules(src);
-    if dirs.is_empty() || std::fs::create_dir_all(&prev).is_err() {
+    let _ = cache.remove_file("nm.key");
+    let found = find_node_modules(src);
+    if found.is_empty() || cache.create_dir_all("nm-prev").is_err() {
         return;
     }
     let mut list = Vec::new();
-    for (i, rel) in dirs.iter().enumerate() {
-        if std::fs::rename(src.join(rel), prev.join(i.to_string())).is_ok() {
+    for (i, rel) in found.iter().enumerate() {
+        if cache.rename(format!("src/{rel}"), format!("nm-prev/{i}")).is_ok() {
             list.push(format!("{i}\t{rel}"));
         }
     }
-    let _ = std::fs::write(prev.join(".list"), list.join("\n"));
-    let _ = std::fs::write(prev.join(".key"), key);
+    let _ = cache.write("nm-prev/.list", list.join("\n"), 0o644);
+    let _ = cache.write("nm-prev/.key", key, 0o644);
 }
 
-fn restore_node_modules(cache: &Path, src: &Path, key: &str) -> bool {
-    let prev = cache.join("nm-prev");
-    if std::fs::read_to_string(prev.join(".key")).ok().as_deref() != Some(key) {
+fn restore_node_modules(cache: &Dir, key: &str) -> bool {
+    if cache.read_to_string("nm-prev/.key").ok().as_deref() != Some(key) {
         return false;
     }
-    let Ok(list) = std::fs::read_to_string(prev.join(".list")) else {
+    let Ok(list) = cache.read_to_string("nm-prev/.list") else {
         return false;
     };
     for line in list.lines() {
         let Some((i, rel)) = line.split_once('\t') else {
             continue;
         };
-        if clean_relative(rel).is_err() || symlink_on_the_way(src, rel) {
+        if i.is_empty()
+            || !i.bytes().all(|b| b.is_ascii_digit())
+            || rel.chars().any(char::is_control)
+            || clean_relative(rel).is_err()
+        {
             return false;
         }
-        let dest = src.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let (from, dest) = (format!("nm-prev/{i}"), format!("src/{rel}"));
+        if !cache.is_dir(&from).unwrap_or(false) {
+            return false;
         }
-        if dest.exists() || std::fs::rename(prev.join(i), &dest).is_err() {
+        if let Some(parent) = Path::new(&dest).parent()
+            && cache.create_dir_all(parent).is_err()
+        {
+            return false;
+        }
+        if cache.exists(&dest).unwrap_or(true) || cache.rename(&from, &dest).is_err() {
             return false;
         }
     }
-    let _ = std::fs::remove_dir_all(&prev);
+    let _ = cache.remove_all("nm-prev");
     true
 }
 
@@ -428,6 +461,8 @@ struct Ctx {
     late: Mutex<HashMap<String, Vec<StepFuture>>>,
     /// Layer steps whose result goes to the app's cache, with its key.
     system_layers: Mutex<HashMap<String, String>>,
+    step_dirs: Vec<PathBuf>,
+    gates: Gates,
 }
 
 type StepFuture = Shared<BoxFuture<'static, Result<(), Arc<anyhow::Error>>>>;
@@ -451,19 +486,12 @@ impl std::error::Error for StepError {
 
 impl Ctx {
     fn cache_path(&self, kind: &str) -> PathBuf {
-        match &self.cache {
-            Some(c) => c.dir.join(kind),
-            None => self.work.join(kind),
-        }
+        cache_or_work(&self.cache, &self.work, kind)
     }
 
-    /// What a host step may write: this build's work dir and this app's cache. The rest of the
-    /// builder (the app dir, other apps' caches, the store, /usr, /etc) is read-only for it.
-    fn step_writable(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![self.work.clone()];
-        if let Some(c) = &self.cache {
-            dirs.push(c.dir.clone());
-        }
+    fn step_writable(&self, tree: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = self.step_dirs.clone();
+        dirs.extend(tree.map(Path::to_path_buf));
         dirs
     }
 
@@ -556,6 +584,65 @@ impl Ctx {
     }
 }
 
+fn cache_or_work(cache: &Option<AppCache>, work: &Path, kind: &str) -> PathBuf {
+    match cache {
+        Some(c) => c.dir.join(kind),
+        None => work.join(kind),
+    }
+}
+
+fn step_dirs(plan: &Plan, cache: &Option<AppCache>, work: &Path, src: &Path) -> Result<Vec<PathBuf>> {
+    let tool = |name: &str| {
+        plan.steps
+            .iter()
+            .any(|s| matches!(&s.action, Action::Toolchain { tool, .. } if tool == name))
+    };
+    let yarn = plan
+        .steps
+        .iter()
+        .any(|s| matches!(&s.action, Action::Run { env, .. } if env.values().any(|v| v.starts_with("{work}/yarn"))));
+    let mut out = vec![
+        cache_or_work(cache, work, "home"),
+        work.join("home"),
+        work.join("tmp"),
+        work.join("out"),
+    ];
+    if tool("go") {
+        out.push(cache_or_work(cache, work, "gocache"));
+        out.push(work.join("gopath"));
+    }
+    if tool("rust") {
+        out.push(cache_or_work(cache, work, "cargo-home"));
+        out.push(cache_or_work(cache, work, "cargo-target"));
+    }
+    if tool("node") && cache.is_some() {
+        out.push(cache_or_work(cache, work, "node-compile"));
+    }
+    if yarn {
+        out.push(work.join("yarn"));
+    }
+    out.sort();
+    out.dedup();
+    for dir in out.iter().map(PathBuf::as_path).chain([src]) {
+        dirs::real_dir(dir)?;
+    }
+    Ok(out)
+}
+
+fn work_tree(work: &Path, target: &str) -> Result<PathBuf> {
+    const TAKEN: &[&str] = &["src", "home", "tmp", "out", "step-tmp", "bundle", "gopath", "yarn"];
+    let plain = !target.is_empty()
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !plain || TAKEN.contains(&target) || target.starts_with("run-") {
+        bail!("invalid install target {target:?}");
+    }
+    let dir = work.join(target);
+    dirs::real_dir(&dir)?;
+    Ok(dir)
+}
+
 pub fn make_registry(client: reqwest::Client, mirrors: &[(String, String)]) -> Registry {
     let mut reg = Registry::new(client);
     for (from, to) in mirrors {
@@ -567,16 +654,19 @@ pub fn make_registry(client: reqwest::Client, mirrors: &[(String, String)]) -> R
 pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) -> Result<BuildResult> {
     let start = Instant::now();
     let mut opts = opts;
-    opts.home = std::path::absolute(&opts.home)?;
+    opts.home = dirs::canonical_dir(&std::path::absolute(&opts.home)?)?;
     opts.app_dir = std::path::absolute(&opts.app_dir)?;
     let store = Arc::new(Store::open(opts.home.join("store"))?);
     let fetcher = Fetcher::new(store.clone(), opts.concurrency)?;
     let registry = Arc::new(make_registry(fetcher.client().clone(), &opts.mirrors));
-    let work = opts
-        .home
-        .join("work")
-        .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
-    std::fs::create_dir_all(&work)?;
+    let work =
+        dirs::canonical_dir(&opts.home.join("work"))?.join(format!("{}-{}", &plan.hash[..12], std::process::id()));
+    match std::fs::symlink_metadata(&work) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&work)?,
+        Ok(_) => std::fs::remove_file(&work)?,
+        Err(_) => {}
+    }
+    std::fs::create_dir(&work)?;
 
     layerpack_events::emit(layerpack_events::Event::PlanReady {
         hash: plan.hash.clone(),
@@ -589,8 +679,8 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         Some(c) => {
             layerpack_events::log("cache", format!("using app cache {}", c.dir.display()));
             let src = c.dir.join("src");
-            if src.exists() {
-                stash_node_modules(&c.dir, &src);
+            if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                stash_node_modules(&c.root, &src);
                 let old = c.dir.join(format!(".src-old-{}", std::process::id()));
                 if std::fs::rename(&src, &old).is_ok() {
                     std::thread::spawn(move || {
@@ -617,6 +707,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         }
         None => work.join("src"),
     };
+    let step_dirs = step_dirs(&plan, &cache, &work, &src)?;
     let ctx = Arc::new(Ctx {
         cache,
         opts: opts.clone(),
@@ -631,6 +722,8 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         base_copy: Mutex::new(None),
         late: Mutex::new(HashMap::new()),
         system_layers: Mutex::new(HashMap::new()),
+        step_dirs,
+        gates: Gates::default(),
     });
     let secs = |name: &str| {
         opts.env
@@ -774,9 +867,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         .config("CACHE_MAX")
         .and_then(|(v, _)| crate::gc::parse_size(&v))
     {
-        let rootfs = std::env::var_os("LAYERPACK_ROOTFS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| opts.home.join("rootfs"));
+        let rootfs = rootfs_path(&opts.home);
         let home = opts.home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::collect(&home, &rootfs, max)).await;
     }
@@ -1157,6 +1248,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                             .context("Cargo.lock is not UTF-8")?;
                         let lock = layerpack_cargo::parse_lock(&text)?;
                         let vendor_dir = ctx.cache_path("cargo-vendor");
+                        dirs::real_dir(&vendor_dir)?;
                         let need =
                             tokio::task::spawn_blocking(move || layerpack_cargo::max_rust_version(&lock, &vendor_dir))
                                 .await?;
@@ -1270,6 +1362,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             // Only cargo looks at them.
             let rust = ctx.plan.facts.contains_key("rust");
             let times = ctx.cache.as_ref().filter(|_| rust).map(|c| c.dir.join("src.times"));
+            let _pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
             let n = tokio::task::spawn_blocking(move || {
                 let ig = Ignore::load(&app, &ex);
                 let n = source::copy_tree(&app, &src, &ig)?;
@@ -1297,17 +1390,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let root = if target == "src" {
                 ctx.src.clone()
             } else {
-                ctx.work.join(target)
+                work_tree(&ctx.work, target)?
             };
-            std::fs::create_dir_all(&root)?;
             let reuse = ctx
                 .cache
                 .as_ref()
-                .filter(|c| target == "src" && ctx.src.starts_with(&c.dir))
-                .map(|c| c.dir.clone());
+                .filter(|c| target == "src" && ctx.src == c.dir.join("src"));
             if reuse.is_some() {
                 ctx.await_late(step).await?;
             }
+            let pass = ctx.gates.enter(&root, Party::Layerpack).await;
             let mut versions: Vec<String> = ctx
                 .dep_outputs(step)
                 .into_iter()
@@ -1323,29 +1415,31 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             // The release salts the key: a newer install plan (more links, other paths) must not reuse the tree an
             // older Layerpack materialized from the same lockfile.
             let key = format!("{} {} {}", env!("CARGO_PKG_VERSION"), step.hash, versions.join(" "));
-            if let Some(cache_dir) = &reuse {
-                if restore_node_modules(cache_dir, &root, &key) {
-                    std::fs::write(cache_dir.join("nm.key"), &key)?;
+            if let Some(cache) = reuse {
+                if restore_node_modules(&cache.root, &key) {
+                    cache.root.write("nm.key", &key, 0o644)?;
                     layerpack_events::log(
                         &step.id,
                         "reused node_modules from the previous build (same lockfile and toolchains)",
                     );
                     return Ok(Out::None);
                 }
-                let prev = cache_dir.join("nm-prev");
-                if prev.exists() {
-                    let old = cache_dir.join(format!(".nm-old-{}-{}", std::process::id(), step.id));
-                    if std::fs::rename(&prev, &old).is_ok() {
+                if cache.root.exists("nm-prev").unwrap_or(true) {
+                    let old = format!(".nm-old-{}-{}", std::process::id(), step.id);
+                    if cache.root.rename("nm-prev", &old).is_ok()
+                        && let Ok(dir) = cache.root.try_clone()
+                    {
                         std::thread::spawn(move || {
-                            let _ = std::fs::remove_dir_all(old);
+                            let _ = dir.remove_all(&old);
                         });
                     }
                 }
             }
+            let tree = Dir::open(&root)?;
             if target != "src"
                 && let Ok(pj) = read_app_file(&ctx.opts.app_dir, "package.json")
             {
-                std::fs::write(root.join("package.json"), pj)?;
+                tree.write("package.json", pj, 0o644)?;
             }
             let r2 = root.clone();
             let s2 = state.clone();
@@ -1358,14 +1452,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             for line in apply_patched_dependencies(&ctx.opts.app_dir, &state.plan, &root)? {
                 layerpack_events::log(&step.id, line);
             }
-            if manager == "pnpm"
-                && !symlink_on_the_way(&root, "node_modules/.modules.yaml")
-                && !root.join("node_modules/.modules.yaml").exists()
-            {
-                std::fs::create_dir_all(root.join("node_modules"))?;
-                std::fs::write(
-                    root.join("node_modules/.modules.yaml"),
+            if manager == "pnpm" && matches!(tree.exists("node_modules/.modules.yaml"), Ok(false)) {
+                tree.create_dir_all("node_modules")?.write(
+                    ".modules.yaml",
                     "hoistPattern:\n  - '*'\nhoistedDependencies: {}\nincluded:\n  dependencies: true\n  devDependencies: true\n  optionalDependencies: true\nlayoutVersion: 5\nnodeLinker: isolated\npendingBuilds: []\npublicHoistPattern: []\nregistries:\n  default: https://registry.npmjs.org/\nskipped: []\nvirtualStoreDir: .pnpm\n",
+                    0o644,
                 )?;
             }
             ctx.await_late(step).await?;
@@ -1382,19 +1473,20 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         commands: vec![("install".into(), "node cli.js install --only-shell".into())],
                     });
                 }
+                drop(pass);
                 run_lifecycle(ctx, step, &root, &jobs).await?;
             }
-            if let Some(cache_dir) = &reuse {
-                std::fs::write(cache_dir.join("nm.key"), &key)?;
+            if let Some(cache) = reuse {
+                cache.root.write("nm.key", &key, 0o644)?;
             }
             Ok(Out::None)
         }
         Action::GoModules { .. } => {
             let text = String::from_utf8(read_app_file(&ctx.opts.app_dir, "go.sum")?).context("go.sum is not UTF-8")?;
             let sum = layerpack_gomod::parse_go_sum(&text)?;
-            let cache = layerpack_gomod::ModCache {
-                root: ctx.cache_path("gomodcache"),
-            };
+            let root = ctx.cache_path("gomodcache");
+            dirs::real_dir(&root)?;
+            let cache = layerpack_gomod::ModCache { root };
             let proxy = ctx
                 .opts
                 .env
@@ -1424,6 +1516,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             check_package_urls(&plan, &ctx.opts.env)?;
             let out = clean_relative(out)?.trim_end_matches('/').to_string();
             let root = ctx.work.join("bundle");
+            dirs::real_dir(&root)?;
             let app = ctx.opts.app_dir.clone();
             let r2 = root.clone();
             tokio::task::spawn_blocking(move || {
@@ -1438,11 +1531,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             if matches!(out.as_str(), "" | ".") || symlink_on_the_way(&root, &out) {
                 bail!("output directory {out:?} must stay inside the app directory");
             }
-            match std::fs::symlink_metadata(&out_dir) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&out_dir)?,
-                Ok(_) => std::fs::remove_file(&out_dir)?,
-                Err(_) => {}
-            }
+            Dir::open(&root)?.remove_all(&out)?;
             let env = ctx
                 .opts
                 .env
@@ -1480,13 +1569,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 .context("Cargo.lock is not UTF-8")?;
             let lock = layerpack_cargo::parse_lock(&text)?;
             let vendor_dir = ctx.cache_path("cargo-vendor");
+            dirs::real_dir(&vendor_dir)?;
             let stats = layerpack_cargo::vendor(&ctx.fetcher, &lock, &vendor_dir).await?;
             let cargo_home = ctx.cache_path("cargo-home");
-            std::fs::create_dir_all(&cargo_home)?;
-            std::fs::write(
-                cargo_home.join("config.toml"),
-                layerpack_cargo::cargo_config(&vendor_dir),
-            )?;
+            dirs::real_dir(&cargo_home)?;
+            Dir::open(&cargo_home)?.write("config.toml", layerpack_cargo::cargo_config(&vendor_dir), 0o644)?;
             layerpack_events::log(
                 &step.id,
                 format!("{} crates, {:.1} MB", stats.crates, stats.bytes as f64 / 1e6),
@@ -1520,9 +1607,6 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
             let home = ctx.cache_path("home");
             let tmp = ctx.work.join("tmp");
-            std::fs::create_dir_all(&home)?;
-            std::fs::create_dir_all(&tmp)?;
-            std::fs::create_dir_all(ctx.work.join("out"))?;
             let mut full_env: BTreeMap<String, String> = BTreeMap::new();
             full_env.insert("PATH".into(), path.join(":"));
             full_env.insert("HOME".into(), home.to_string_lossy().into_owned());
@@ -1534,10 +1618,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             if tools.iter().any(|t| t.name == "npm:pnpm") {
                 // node_modules comes from Layerpack, so pnpm must not check or reinstall it. A file because Turborepo
                 // does not pass the variables on to its tasks.
-                let config = home.join(".config/pnpm");
-                std::fs::create_dir_all(&config)?;
-                std::fs::write(config.join("config.yaml"), "verifyDepsBeforeRun: false\n")?;
-                std::fs::write(config.join("rc"), "verify-deps-before-run=false\n")?;
+                write_pnpm_config(&home)?;
             }
             let pnpm_hoisted = ctx.src.join("node_modules/.pnpm/node_modules");
             if pnpm_hoisted.is_dir() {
@@ -1547,6 +1628,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 if env.get("CGO_ENABLED").map(|v| v == "0").unwrap_or(false) {
                     seed_go_cache(&go.root, &ctx.cache_path("gocache"));
                 }
+                dirs::real_dir(&ctx.cache_path("gomodcache"))?;
                 full_env.insert("GOPATH".into(), ctx.work.join("gopath").to_string_lossy().into_owned());
                 full_env.insert(
                     "GOMODCACHE".into(),
@@ -1563,7 +1645,6 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             }
             if tools.iter().any(|t| t.name == "rust") {
                 let cargo_home = ctx.cache_path("cargo-home");
-                std::fs::create_dir_all(&cargo_home)?;
                 full_env.insert("CARGO_HOME".into(), cargo_home.to_string_lossy().into_owned());
                 full_env.insert(
                     "CARGO_TARGET_DIR".into(),
@@ -1593,24 +1674,33 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 full_env.insert(k.clone(), ctx.subst(v));
             }
             if env.contains_key("LAYERPACK_NFT_CACHE") {
-                std::fs::write(ctx.work.join("layerpack-nft-cache.js"), NFT_CACHE_HOOK)?;
+                Dir::open(&ctx.work)?.write("layerpack-nft-cache.js", NFT_CACHE_HOOK, 0o644)?;
             }
             let argv: Vec<String> = argv.iter().map(|a| ctx.subst(a)).collect();
             let goflags_vendor = argv.iter().any(|a| a == "-mod=vendor");
             if goflags_vendor {
                 full_env.remove("GOFLAGS");
             }
+            let tree = (cwd != "@app").then_some(ctx.src.as_path());
             let node_cache = ctx
                 .cache
                 .as_ref()
-                .filter(|_| {
-                    (cwd_path.starts_with(&ctx.src) || cwd_path.starts_with(&ctx.work))
-                        && cwd_path.join("package.json").exists()
-                })
-                .map(|c| c.dir.clone());
-            if let Some(c) = &node_cache {
-                restore_node_caches(c, &cwd_path);
+                .filter(|_| tree.is_some() && cwd_path.join("package.json").exists())
+                .map(|c| {
+                    let base = if cwd_path.starts_with(&c.dir) {
+                        c.dir.clone()
+                    } else {
+                        ctx.opts.home.clone()
+                    };
+                    (base, c.dir.clone())
+                });
+            if let Some((base, c)) = &node_cache {
+                restore_node_caches(base, c, &cwd_path);
             }
+            let pass = match tree {
+                Some(t) => Some(ctx.gates.enter(t, Party::Steps).await),
+                None => None,
+            };
             let res = ctx
                 .exec
                 .run(Cmd {
@@ -1619,12 +1709,13 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     cwd: cwd_path.clone(),
                     env: full_env,
                     network: *network,
-                    writable: ctx.step_writable(),
+                    writable: ctx.step_writable(tree),
                     tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await;
-            if let Some(c) = &node_cache {
-                save_node_caches(c, &cwd_path);
+            drop(pass);
+            if let Some((base, c)) = &node_cache {
+                save_node_caches(base, c, &cwd_path);
             }
             res?;
             Ok(Out::None)
@@ -1715,26 +1806,15 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 full_env.insert("PATH".into(), format!("{}:{p}", extra_path.join(":")));
             }
             if *mount_app {
-                std::fs::create_dir_all(&ctx.src)?;
                 binds.push(layerpack_exec::rootfs::Bind {
                     host: ctx.src.clone(),
                     guest: "/app".into(),
                     readonly: false,
                 });
                 if let Some(c) = &ctx.cache {
-                    for (name, guest) in [
-                        ("root-cache", "/root/.cache"),
-                        ("m2", "/root/.m2"),
-                        ("gradle", "/root/.gradle"),
-                        ("nuget", "/root/.nuget"),
-                        ("hex", "/root/.hex"),
-                        ("mix", "/root/.mix"),
-                        ("image-cargo-home", "/root/.cargo"),
-                        ("image-cargo-target", "/root/.cargo-target"),
-                        ("gem-cache", "/usr/local/bundle/cache"),
-                    ] {
+                    for (name, guest) in dirs::IMAGE_CACHES.iter().copied() {
                         let host = c.dir.join(name);
-                        std::fs::create_dir_all(&host)?;
+                        dirs::real_dir(&host)?;
                         binds.push(layerpack_exec::rootfs::Bind {
                             host,
                             guest: guest.into(),
@@ -1767,6 +1847,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 env: full_env,
                 cwd: if *mount_app { "/app".into() } else { "/".into() },
                 network: *network,
+            };
+            let _pass = match mount_app {
+                true => Some(ctx.gates.enter(&ctx.src, Party::Steps).await),
+                false => None,
             };
             layerpack_exec::rootfs::run(spec).await?;
             Ok(Out::Upper(upper))
@@ -2182,12 +2266,13 @@ async fn run_lifecycle(
         .ok_or_else(|| anyhow!("install scripts need the node toolchain"))?;
     let npm_dir = node.root.join("lib/node_modules/npm");
     let home = ctx.work.join("home");
-    std::fs::create_dir_all(&home)?;
+    let tree = Dir::open(root)?;
     for job in jobs {
         let pkg_dir = root.join(&job.path);
-        let version = std::fs::read(pkg_dir.join("package.json"))
+        let version = tree
+            .open_file(Path::new(&job.path).join("package.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|f| serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(f, 4 << 20)).ok())
             .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .unwrap_or_default();
         for (stage, command) in &job.commands {
@@ -2248,6 +2333,7 @@ async fn run_lifecycle(
             );
             env.insert("NODE_ENV".to_string(), "production".to_string());
             layerpack_events::log(&step.id, format!("{} {stage}: {command}", job.name));
+            let _pass = ctx.gates.enter(root, Party::Steps).await;
             ctx.exec
                 .run(Cmd {
                     step: step.id.clone(),
@@ -2255,7 +2341,7 @@ async fn run_lifecycle(
                     cwd: pkg_dir.clone(),
                     env,
                     network: true,
-                    writable: ctx.step_writable(),
+                    writable: ctx.step_writable(Some(root)),
                     tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await
@@ -2314,20 +2400,17 @@ async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Ve
             }
         }
     }
+    let rootfs_root = rootfs_root(&ctx.opts.home)?;
     let futs = resolved.manifest.layers.iter().map(|d| {
         let ctx = ctx.clone();
         let reference = resolved.reference.clone();
         let d = d.clone();
+        let rootfs_root = rootfs_root.clone();
         async move {
             if !layerpack_oci::reference::valid_digest(&d.digest) {
                 bail!("invalid layer digest {:?} in {}", d.digest, reference);
             }
             let hex = d.digest.trim_start_matches("sha256:").to_string();
-            let rootfs_root = std::env::var("LAYERPACK_ROOTFS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| ctx.opts.home.join("rootfs"));
-            std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
-                .create(&rootfs_root)?;
             let dir = rootfs_root.join(&hex);
             let marker = rootfs_root.join(format!("{hex}.complete"));
             if marker.exists() {
@@ -2382,6 +2465,32 @@ fn npm_lock_out_of_sync(app_dir: &Path, root: Option<&serde_json::Value>) -> boo
                     .any(|(name, range)| have.and_then(|h| h.get(name)) != Some(range))
             })
         })
+}
+
+fn write_pnpm_config(home: &Path) -> Result<()> {
+    let config = Dir::open(home)
+        .and_then(|h| h.create_dir_all(".config/pnpm"))
+        .with_context(|| format!("{}/.config/pnpm must be a directory", home.display()))?;
+    config.write("config.yaml", "verifyDepsBeforeRun: false\n", 0o644)?;
+    config.write("rc", "verify-deps-before-run=false\n", 0o644)?;
+    Ok(())
+}
+
+fn rootfs_path(home: &Path) -> PathBuf {
+    std::env::var_os("LAYERPACK_ROOTFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("rootfs"))
+}
+
+fn rootfs_root(home: &Path) -> Result<PathBuf> {
+    canonical_rootfs(rootfs_path(home))
+}
+
+fn canonical_rootfs(root: PathBuf) -> Result<PathBuf> {
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&root)
+        .with_context(|| format!("creating {}", root.display()))?;
+    std::fs::canonicalize(&root).with_context(|| format!("resolving {}", root.display()))
 }
 
 fn with_config_excludes(ctx: &Ctx, base: &[String]) -> Vec<String> {
@@ -2459,8 +2568,11 @@ fn seed_go_cache(go_root: &Path, gocache: &Path) {
     if !empty {
         return;
     }
+    let staged = staging(gocache);
     let ig = crate::ignore::Ignore::new(&[".complete".to_string()]);
-    let _ = source::copy_tree(&std_cache, gocache, &ig);
+    if source::copy_tree(&std_cache, &staged, &ig).is_err() || std::fs::rename(&staged, gocache).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+    }
 }
 
 fn publish(staged: &Path, dest: &Path) -> Result<()> {
@@ -3340,17 +3452,344 @@ mod tests {
     #[test]
     fn node_modules_restore_stays_inside_src() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cache, src) = (tmp.path().join("cache"), tmp.path().join("src"));
-        std::fs::create_dir_all(cache.join("nm-prev/0")).unwrap();
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(cache.join("nm-prev/.key"), "k").unwrap();
-        std::fs::write(cache.join("nm-prev/.list"), "0\t../escape/node_modules").unwrap();
-        assert!(!restore_node_modules(&cache, &src, "k"));
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir_all(dir.join("nm-prev/0")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let cache = Dir::open(&dir).unwrap();
+        std::fs::write(dir.join("nm-prev/.key"), "k").unwrap();
+        std::fs::write(dir.join("nm-prev/.list"), "0\t../escape/node_modules").unwrap();
+        assert!(!restore_node_modules(&cache, "k"));
         assert!(!tmp.path().join("escape").exists());
-        std::os::unix::fs::symlink(tmp.path(), src.join("pkg")).unwrap();
-        std::fs::write(cache.join("nm-prev/.list"), "0\tpkg/node_modules").unwrap();
-        assert!(!restore_node_modules(&cache, &src, "k"));
+        std::os::unix::fs::symlink(tmp.path(), dir.join("src/pkg")).unwrap();
+        std::fs::write(dir.join("nm-prev/.list"), "0\tpkg/node_modules").unwrap();
+        assert!(!restore_node_modules(&cache, "k"));
         assert!(!tmp.path().join("node_modules").exists());
+        std::fs::write(dir.join("nm-prev/.list"), "0\tweb/node_modules").unwrap();
+        assert!(restore_node_modules(&cache, "k"));
+        assert!(dir.join("src/web/node_modules").is_dir());
+        assert!(!dir.join("nm-prev").exists());
+    }
+
+    #[test]
+    fn the_node_modules_list_cannot_name_a_path_outside_the_stash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let secret = tmp.path().join("secret");
+        std::fs::create_dir_all(secret.join("keys")).unwrap();
+        for index in [
+            secret.to_str().unwrap().to_string(),
+            "../../secret".to_string(),
+            "0/../../../secret".to_string(),
+            "link".to_string(),
+            "1".to_string(),
+            "2".to_string(),
+            String::new(),
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("nm-prev/0")).unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::os::unix::fs::symlink(&secret, dir.join("nm-prev/link")).unwrap();
+            std::os::unix::fs::symlink(&secret, dir.join("nm-prev/1")).unwrap();
+            std::fs::write(dir.join("nm-prev/2"), "a file").unwrap();
+            std::fs::write(dir.join("nm-prev/.key"), "k").unwrap();
+            std::fs::write(dir.join("nm-prev/.list"), format!("{index}\tnode_modules")).unwrap();
+            assert!(!restore_node_modules(&Dir::open(&dir).unwrap(), "k"), "{index:?}");
+            assert!(secret.join("keys").is_dir(), "{index:?}");
+            assert!(!dir.join("src/node_modules").exists(), "{index:?}");
+        }
+    }
+
+    #[test]
+    fn folders_with_control_characters_are_not_stashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir_all(dir.join("src/web/node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("src/a\n/root/.docker\tx/node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("src/b\tc/node_modules")).unwrap();
+        assert_eq!(find_node_modules(&dir.join("src")), ["web/node_modules"]);
+        std::fs::write(dir.join("nm.key"), "k").unwrap();
+        let cache = Dir::open(&dir).unwrap();
+        stash_node_modules(&cache, &dir.join("src"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nm-prev/.list")).unwrap(),
+            "0\tweb/node_modules"
+        );
+        assert!(dir.join("nm-prev/0").is_dir());
+        assert!(!dir.join("nm.key").exists());
+    }
+
+    type Seen = Arc<Mutex<Vec<Cmd>>>;
+
+    struct Recorder {
+        seen: Seen,
+        during: Box<dyn Fn(&Cmd) + Send + Sync>,
+    }
+
+    impl Recorder {
+        fn new(during: impl Fn(&Cmd) + Send + Sync + 'static) -> (Arc<Self>, Seen) {
+            let seen = Seen::default();
+            let exec = Recorder {
+                seen: seen.clone(),
+                during: Box::new(during),
+            };
+            (Arc::new(exec), seen)
+        }
+    }
+
+    impl Executor for Recorder {
+        fn name(&self) -> &'static str {
+            "recorder"
+        }
+        fn hermetic(&self) -> bool {
+            true
+        }
+        fn run(&self, cmd: Cmd) -> BoxFuture<'_, Result<layerpack_exec::Output>> {
+            Box::pin(async move {
+                (self.during)(&cmd);
+                self.seen.lock().unwrap().push(cmd);
+                Ok(layerpack_exec::Output { tail: vec![] })
+            })
+        }
+    }
+
+    fn test_options(app: &Path, home: &Path, cache_key: Option<&str>) -> BuildOptions {
+        let mut env = Env::default();
+        match cache_key {
+            Some(key) => env.vars.insert("LAYERPACK_CACHE_KEY".into(), key.into()),
+            None => env.vars.insert("LAYERPACK_NO_CACHE".into(), "1".into()),
+        };
+        BuildOptions {
+            app_dir: app.to_path_buf(),
+            home: home.to_path_buf(),
+            target: None,
+            env,
+            layer: LayerOptions::default(),
+            mirrors: vec![],
+            concurrency: 2,
+            keep_work: true,
+            platform: layerpack_oci::image::host_platform(),
+            oci_out: None,
+        }
+    }
+
+    fn run_in(cwd: &str) -> Action {
+        Action::Run {
+            argv: vec!["true".into()],
+            env: BTreeMap::new(),
+            network: false,
+            cwd: cwd.into(),
+        }
+    }
+
+    fn real_directory(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) && std::fs::canonicalize(path).unwrap() == path
+    }
+
+    #[tokio::test]
+    async fn host_steps_write_their_own_directories_and_never_the_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home, outside) = (base.join("app"), base.join("home"), base.join("outside"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(app.join("main.go"), "package main").unwrap();
+        let cache = crate::cache::app_dir(&home, "app");
+        std::fs::create_dir_all(cache.join("gomodcache")).unwrap();
+        for planted in ["home", "src", "m2", "root-cache", "node", "nm-prev", "nm.key", ".lock"] {
+            std::os::unix::fs::symlink(&outside, cache.join(planted)).unwrap();
+        }
+        let pipe = std::ffi::CString::new(cache.join("src.times").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        b.step("compile", "compile", run_in("@app"), &[]);
+        let plan = b.finish();
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(plan.clone(), test_options(&app, &home, Some("app")), exec)
+            .await
+            .unwrap();
+        let work = home
+            .join("work")
+            .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
+        let seen = seen.lock().unwrap();
+        let of = |step: &str| seen.iter().find(|c| c.step == step).unwrap();
+        for cmd in seen.iter() {
+            assert!(!cmd.writable.is_empty());
+            for dir in &cmd.writable {
+                assert!(real_directory(dir), "{}", dir.display());
+                assert!(!cache.starts_with(dir) && !work.starts_with(dir), "{}", dir.display());
+                let parent = dir.parent().unwrap();
+                assert!(parent == cache || parent == work, "{}", dir.display());
+            }
+            for kept in [
+                "gomodcache",
+                "cargo-vendor",
+                "nm-prev",
+                "node",
+                "m2",
+                "root-cache",
+                "bundle",
+            ] {
+                assert!(!cmd.writable.contains(&cache.join(kept)), "{kept}");
+                assert!(!cmd.writable.contains(&work.join(kept)), "{kept}");
+            }
+            assert!(cmd.writable.contains(&cache.join("home")));
+            assert!(cmd.writable.contains(&work.join("tmp")));
+            assert!(cmd.writable.contains(&work.join("out")));
+        }
+        assert_eq!(of("build").cwd, cache.join("src"));
+        assert!(of("build").writable.contains(&cache.join("src")));
+        assert!(!of("compile").writable.contains(&cache.join("src")));
+        assert_eq!(
+            std::fs::read_to_string(cache.join("src/main.go")).unwrap(),
+            "package main"
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        for gone in ["m2", "root-cache", "node", "nm-prev", "nm.key", "src.times"] {
+            assert!(std::fs::symlink_metadata(cache.join(gone)).is_err(), "{gone}");
+        }
+        assert!(std::fs::symlink_metadata(cache.join(".lock")).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_steps_get_directories_of_the_work_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let plan = b.finish();
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(plan.clone(), test_options(&app, &home, None), exec)
+            .await
+            .unwrap();
+        let work = home
+            .join("work")
+            .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].cwd, work.join("src"));
+        assert!(!seen[0].writable.contains(&work));
+        for dir in &seen[0].writable {
+            assert_eq!(dir.parent(), Some(work.as_path()));
+            assert!(real_directory(dir));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_home_behind_a_link_is_used_by_its_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, real, link) = (base.join("app"), base.join("disk/home"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(b.finish(), test_options(&app, &link, Some("app")), exec)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].cwd.starts_with(&real), "{}", seen[0].cwd.display());
+        assert!(seen[0].tmp.as_ref().unwrap().starts_with(&real));
+        assert!(seen[0].writable.iter().all(|d| d.starts_with(&real)));
+        let rootfs = base.join("rootfs-link");
+        std::os::unix::fs::symlink(real.join("layers"), &rootfs).unwrap();
+        std::fs::create_dir_all(real.join("layers")).unwrap();
+        assert_eq!(canonical_rootfs(rootfs).unwrap(), real.join("layers"));
+        assert_eq!(rootfs_root(&real).unwrap(), real.join("rootfs"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_source_copy_never_runs_under_a_step_that_writes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        for i in 0..40 {
+            std::fs::create_dir_all(app.join(format!("d{i}"))).unwrap();
+            for j in 0..50 {
+                std::fs::write(app.join(format!("d{i}/f{j}")), "x").unwrap();
+            }
+        }
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("early", "runs without waiting for the copy", run_in("."), &[]);
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        let count = |dir: &Path| {
+            let mut n = 0;
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    n += 1;
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(e.path());
+                    }
+                }
+            }
+            n
+        };
+        let changed = Arc::new(Mutex::new(None));
+        let c2 = changed.clone();
+        let (exec, _) = Recorder::new(move |cmd| {
+            let before = count(&cmd.cwd);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            *c2.lock().unwrap() = Some((before, count(&cmd.cwd)));
+        });
+        execute(b.finish(), test_options(&app, &home, None), exec)
+            .await
+            .unwrap();
+        let (before, after) = changed.lock().unwrap().unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn the_pnpm_config_is_not_written_through_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, victim) = (tmp.path().join("home"), tmp.path().join("victim"));
+        std::fs::create_dir_all(home.join(".config/pnpm")).unwrap();
+        std::fs::write(&victim, "builder file").unwrap();
+        std::os::unix::fs::symlink(&victim, home.join(".config/pnpm/rc")).unwrap();
+        std::os::unix::fs::symlink(&victim, home.join(".config/pnpm/config.yaml")).unwrap();
+        write_pnpm_config(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "builder file");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/pnpm/rc")).unwrap(),
+            "verify-deps-before-run=false\n"
+        );
+        std::fs::remove_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), home.join(".config")).unwrap();
+        assert!(write_pnpm_config(&home).is_err());
+        assert!(
+            std::fs::read_dir(tmp.path().join("elsewhere"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn install_targets_are_plain_names_of_the_work_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(work_tree(tmp.path(), "prod").unwrap(), tmp.path().join("prod"));
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "/etc",
+            "home",
+            "tmp",
+            "out",
+            "bundle",
+            "run-build",
+            ".x",
+        ] {
+            assert!(work_tree(tmp.path(), bad).is_err(), "{bad}");
+        }
     }
 
     struct Sleeper;

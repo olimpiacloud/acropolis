@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod detect;
+mod dirs;
 pub mod errors;
 pub mod extend;
 pub mod gc;
