@@ -3994,7 +3994,7 @@ mod tests {
                 assert!(!cmd.writable.contains(&cache.join(kept)), "{kept}");
                 assert!(!cmd.writable.contains(&work.join(kept)), "{kept}");
             }
-            assert_eq!(cmd.readonly, [work.clone()]);
+            assert_eq!(cmd.readonly, std::slice::from_ref(&work));
             assert!(cmd.writable.contains(&cache.join("home")));
             assert!(cmd.writable.contains(&work.join("tmp")));
             assert!(cmd.writable.contains(&work.join("out")));

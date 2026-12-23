@@ -790,8 +790,8 @@ impl Mounts {
         for (path, w) in wanted {
             let parent = placed.iter().rposition(|p| path.starts_with(p));
             let above = parent.map(|i| mounts[i].kind);
-            match w.kind {
-                Kind::Mask => match (above, parent) {
+            if w.kind == Kind::Mask {
+                match (above, parent) {
                     (Some(Kind::Mask), _) => continue,
                     (Some(Kind::Tmp | Kind::TmpFs), _) if !given.iter().any(|g| g.starts_with(&path)) => continue,
                     (Some(Kind::Writable), Some(i)) => bail!(
@@ -800,8 +800,7 @@ impl Mounts {
                         placed[i].display()
                     ),
                     _ => {}
-                },
-                _ => {}
+                }
             }
             let below = match parent {
                 Some(i) => path.strip_prefix(&placed[i])?,
