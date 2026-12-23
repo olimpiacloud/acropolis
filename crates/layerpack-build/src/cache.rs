@@ -9,6 +9,7 @@ const SKIP: &[&str] = &[
     ".lock",
     "src",
     "nm-prev",
+    "nm.key",
     ".src-old-*",
     ".nm-old-*",
     "*.staging-*",
@@ -53,16 +54,17 @@ fn lock(dir: &Path) -> Result<File> {
     bail!("the cache of {} is in use by a running build", dir.display())
 }
 
+fn skipped() -> Ignore {
+    Ignore::new(&SKIP.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+}
+
 pub fn export(home: &Path, key: &str, out: &Path) -> Result<u64> {
     let dir = key_dir(home, key)?;
     if !dir.is_dir() {
         bail!("no cache for {key}");
     }
     let _lock = lock(&dir)?;
-    let entries = crate::source::walk(
-        &dir,
-        &Ignore::new(&SKIP.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
-    )?;
+    let entries = crate::source::walk(&dir, &skipped())?;
     let tmp = out.with_extension(format!("tmp-{}", std::process::id()));
     let file = BufWriter::with_capacity(
         1 << 20,
@@ -129,11 +131,12 @@ pub fn import(home: &Path, key: &str, input: &Path) -> Result<u64> {
     ))?;
     let n = layerpack_oci::unpack::unpack_plain(reader, &staging.0)?;
     drop_escaping_links(&staging.0)?;
+    let skip = skipped();
     for e in std::fs::read_dir(&staging.0)? {
         let e = e?;
         let target = dir.join(e.file_name());
         let kind = e.file_type()?;
-        if target.file_name().is_some_and(|n| n == ".lock") || !(kind.is_dir() || kind.is_file()) {
+        if skip.excluded(&e.file_name().to_string_lossy()) || !(kind.is_dir() || kind.is_file()) {
             continue;
         }
         match std::fs::symlink_metadata(&target) {
@@ -189,7 +192,7 @@ mod tests {
         let dir = app_dir(&a, "app");
         std::fs::create_dir_all(dir.join("home/deep")).unwrap();
         std::fs::write(dir.join("home/file"), b"x").unwrap();
-        std::fs::write(dir.join("nm.key"), b"k").unwrap();
+        std::fs::write(dir.join("src.times"), b"k").unwrap();
         let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, dir.join(at)).unwrap();
         link("/", "root-cache");
         link("home", "m2");
@@ -213,7 +216,56 @@ mod tests {
             PathBuf::from("file")
         );
         assert!(std::fs::symlink_metadata(got.join("home/dangling")).is_ok());
-        assert_eq!(std::fs::read(got.join("nm.key")).unwrap(), b"k");
+        assert_eq!(std::fs::read(got.join("src.times")).unwrap(), b"k");
+    }
+
+    #[test]
+    fn an_import_takes_nothing_an_export_leaves_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crafted = tmp.path().join("crafted.tar.zst");
+        let mut tar = layerpack_oci::tar::TarWriter::new(Vec::new());
+        for dir in [
+            "src",
+            "src/node_modules",
+            "nm-prev",
+            "nm-prev/0",
+            "gocache",
+            "x.staging-1",
+        ] {
+            tar.dir(dir, 0o755).unwrap();
+        }
+        for file in [
+            "src/node_modules/planted.js",
+            "nm-prev/.list",
+            "nm-prev/.key",
+            "nm.key",
+            ".lock",
+            "gocache/obj",
+            "old.stale",
+        ] {
+            tar.file_bytes(file, 0o644, b"x").unwrap();
+        }
+        let mut enc = zstd::stream::write::Encoder::new(File::create(&crafted).unwrap(), 3).unwrap();
+        enc.write_all(&tar.finish().unwrap()).unwrap();
+        enc.write_all(&[0u8; 1024]).unwrap();
+        enc.finish().unwrap();
+        let got = app_dir(tmp.path(), "app");
+        std::fs::create_dir_all(got.join("src")).unwrap();
+        std::fs::write(got.join("src/own.js"), b"own").unwrap();
+        import(tmp.path(), "app", &crafted).unwrap();
+        assert_eq!(std::fs::read(got.join("gocache/obj")).unwrap(), b"x");
+        for left_out in ["src/node_modules", "nm-prev", "nm.key", "x.staging-1", "old.stale"] {
+            assert!(std::fs::symlink_metadata(got.join(left_out)).is_err(), "{left_out}");
+        }
+        assert_eq!(std::fs::read(got.join("src/own.js")).unwrap(), b"own");
+        assert_eq!(std::fs::read(got.join(".lock")).unwrap(), b"");
+        std::fs::write(got.join("nm.key"), b"k").unwrap();
+        let exported = tmp.path().join("exported.tar.zst");
+        export(tmp.path(), "app", &exported).unwrap();
+        let again = app_dir(&tmp.path().join("b"), "app");
+        import(&tmp.path().join("b"), "app", &exported).unwrap();
+        assert!(again.join("gocache/obj").exists());
+        assert!(!again.join("nm.key").exists() && !again.join("src").exists());
     }
 
     #[test]
