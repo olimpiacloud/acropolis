@@ -29,19 +29,45 @@ Our own test apps would only show the mistakes we already thought of, so every c
 
 ## How it compares
 
-First build of each app with 2 CPUs, median of two runs, October 2026. Docker uses a multi-stage Dockerfile written for each app.
+Builds on a clean GitHub machine with 2 CPUs, median of three runs, December 2026. Docker uses a multi-stage Dockerfile written for each app. More in [Benchmarks](https://layerpack.olimpia.dev/benchmarks).
 
-| app | cold time (Docker / Railpack / **Layerpack**) | image (Docker / Railpack / **Layerpack**) | peak RAM (Docker / Railpack / **Layerpack**) |
-|---|---|---|---|
-| Express | 16.1 s / 53.7 s / **6.6 s** | 81.2 / 147.5 / **54.6 MB** | 562 / 2955 / **83 MB** |
-| Go | 77.9 s / 85.3 s / **41.7 s** | 4.3 / 40.8 / **4.2 MB** | 2221 / 2944 / **1088 MB** |
-| Rust | 75.3 s / 112.4 s / **48.2 s** | 10.0 / 38.0 / **11.4 MB** | 2910 / 4523 / **1509 MB** |
-| Vite + React | 23.0 s / 55.3 s / **5.2 s** | 26.4 / 54.7 / **25.0 MB** | 933 / 2863 / **594 MB** |
-| Vite + MUI | 48.3 s / 77.8 s / **8.4 s** | 26.5 / 54.7 / **25.0 MB** | 1329 / 3262 / **898 MB** |
-| TanStack Start | 26.8 s / 78.1 s / **8.1 s** | 80.1 / 203.0 / **53.6 MB** | 1242 / 3575 / **960 MB** |
-| Next 15 | 118.1 s / 170.5 s / **47.5 s** | 105.4 / 345.6 / **69.8 MB** | 3075 / 4560 / **1936 MB** |
+**First build**
 
-The conditions, the rebuilds and a real monorepo are in [Benchmarks](https://layerpack.olimpia.dev/benchmarks). Why it is built this way, with each measurement and what was discarded, is in [`docs/decisions.md`](docs/decisions.md).
+| app | Docker | Railpack | **Layerpack** |
+| --- | --- | --- | --- |
+| Express | 7.1 s | 35 s | **1.1 s** |
+| Go | 44 s | 57 s | **26 s** |
+| Rust | 43 s | 53 s | **22 s** |
+| Vite + React | 12.5 s | 32 s | **3.2 s** |
+| Vite + MUI | 17.7 s | 34 s | **3.6 s** |
+| TanStack Start | 13.3 s | 47 s | **3.8 s** |
+| Next 15 | 61 s | 100 s | **37 s** |
+
+**After changing one file**
+
+| app | Docker | Railpack | **Layerpack** |
+| --- | --- | --- | --- |
+| Express | 0.3 s | 1.3 s | **0.1 s** |
+| Go | 26 s | 2.5 s | **0.5 s** |
+| Rust | 29 s | 4.9 s | **2.9 s** |
+| Vite + React | 4.5 s | 4.9 s | **1.8 s** |
+| Vite + MUI | 5.5 s | 5.8 s | **2.1 s** |
+| TanStack Start | 2.9 s | 4.5 s | **2.0 s** |
+| Next 15 | 41 s | 39 s | **14.9 s** |
+
+**Image size**
+
+| app | Docker | Railpack | **Layerpack** |
+| --- | --- | --- | --- |
+| Express | 82 MB | 166 MB | **55 MB** |
+| Go | 4.3 MB | 41 MB | **4.2 MB** |
+| Rust | 10.0 MB | 38 MB | **11.4 MB** |
+| Vite + React | 29 MB | 56 MB | **25 MB** |
+| Vite + MUI | 29 MB | 56 MB | **25 MB** |
+| TanStack Start | 80 MB | 204 MB | **54 MB** |
+| Next 15 | 106 MB | 317 MB | **70 MB** |
+
+Why it is built this way, with each measurement and what was discarded, is in [`docs/decisions.md`](docs/decisions.md).
 
 ## Security
 

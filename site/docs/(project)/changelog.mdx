@@ -42,6 +42,7 @@ The tests that other builders publish now run on every change, at their current 
 - Rust apps that build inside the Rust image, because of OpenSSL or crates from git, keep cargo's cache. A rebuild of our test API went from 41 to 6 seconds.
 - In a Rust workspace, only the crates that changed are compiled. One with five crates went from 105 to 3 seconds.
 - Node tools start a little faster in a rebuild, because their compiled code is kept.
+- System packages, such as `ffmpeg`, are installed once a week and not in every build.
 
 ### Images
 
