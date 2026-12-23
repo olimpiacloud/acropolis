@@ -1,1 +1,16 @@
-{"name":"mono","private":true,"packageManager":"pnpm@10.24.0","pnpm":{"onlyBuiltDependencies":["prisma","@prisma/client","@prisma/engines"]}}
+{
+  "name": "mono",
+  "private": true,
+  "packageManager": "pnpm@10.24.0",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "prisma",
+      "@prisma/client",
+      "@prisma/engines"
+    ],
+    "overrides": {
+      "effect": "^3.22.1",
+      "deepmerge-ts": "^8.0.0"
+    }
+  }
+}
