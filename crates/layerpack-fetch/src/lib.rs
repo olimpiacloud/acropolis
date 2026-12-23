@@ -488,6 +488,70 @@ impl Fetcher {
         });
         Ok((out, blob))
     }
+
+    pub async fn stream_verified<T, F>(
+        &self,
+        what: &str,
+        url: &str,
+        headers: &HeaderMap,
+        expected: Integrity,
+        consumer: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn Read) -> Result<T> + Send + 'static,
+    {
+        let _permit = self.limit.acquire().await?;
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel::<Bytes>(256);
+        let handle = tokio::task::spawn_blocking(move || -> Result<T> {
+            let mut reader = ChannelReader { rx, cur: Bytes::new() };
+            let out = consumer(&mut reader)?;
+            let mut sink = [0u8; 64 * 1024];
+            while reader.read(&mut sink)? > 0 {}
+            Ok(out)
+        });
+        struct HashSink {
+            hasher: layerpack_store::Hasher,
+            tx: Option<mpsc::Sender<Bytes>>,
+        }
+        impl AsyncSink for HashSink {
+            async fn push(&mut self, b: Bytes) -> Result<()> {
+                self.hasher.update(&b);
+                if let Some(tx) = &self.tx
+                    && tx.send(b).await.is_err()
+                {
+                    self.tx = None;
+                }
+                Ok(())
+            }
+        }
+        let mut sink = HashSink {
+            hasher: layerpack_store::Hasher::new(expected.algo),
+            tx: Some(tx),
+        };
+        let res = self.stream_chunks(url, headers, MAX_STREAMED, &mut sink).await;
+        let HashSink { hasher, tx } = sink;
+        drop(tx);
+        let out = handle.await;
+        let n = res?;
+        let actual = hasher.finish();
+        if actual != expected {
+            return Err(layerpack_store::Error::IntegrityMismatch {
+                what: what.to_string(),
+                expected: expected.to_sri(),
+                actual: actual.to_sri(),
+            }
+            .into());
+        }
+        let out = out?.with_context(|| format!("processing {what}"))?;
+        layerpack_events::emit(layerpack_events::Event::Downloaded {
+            what: what.to_string(),
+            bytes: n,
+            ms: start.elapsed().as_millis() as u64,
+        });
+        Ok(out)
+    }
 }
 
 #[derive(Debug)]
@@ -756,6 +820,60 @@ mod tests {
         assert_eq!(std::fs::read_dir(f.store().tmp_dir()).unwrap().count(), 0);
         let blob = f.blob_capped("fits", &url, None, body.len() as u64).await.unwrap();
         assert_eq!(blob.size, body.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verified_stream_is_downloaded_and_never_touches_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fetcher(dir.path());
+        let kept = f
+            .store()
+            .put_bytes("kept", b"the blob of another reference", None)
+            .unwrap();
+        let wanted = kept.integrity.clone();
+        let other = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n",
+            b"not these".to_vec(),
+        );
+        fn read_all(r: &mut dyn Read) -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            r.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        let (from_store, _) = f
+            .blob_streaming("kept", &other, &HeaderMap::new(), Some(wanted.clone()), read_all)
+            .await
+            .unwrap();
+        assert_eq!(from_store, b"the blob of another reference");
+        let err = f
+            .stream_verified("kept", &other, &HeaderMap::new(), wanted.clone(), read_all)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<layerpack_store::Error>(),
+                Some(layerpack_store::Error::IntegrityMismatch { .. })
+            ),
+            "{err:#}"
+        );
+        let same = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n",
+            b"the blob of another reference".to_vec(),
+        );
+        let got = f
+            .stream_verified("kept", &same, &HeaderMap::new(), wanted.clone(), read_all)
+            .await
+            .unwrap();
+        assert_eq!(got, b"the blob of another reference");
+        let fresh = layerpack_store::sha256_bytes(b"not these");
+        let got = f
+            .stream_verified("fresh", &other, &HeaderMap::new(), fresh.clone(), read_all)
+            .await
+            .unwrap();
+        assert_eq!(got, b"not these");
+        assert!(f.store().get(&fresh).is_none());
+        assert!(f.store().get(&wanted).is_some());
+        assert_eq!(std::fs::read_dir(f.store().tmp_dir()).unwrap().count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

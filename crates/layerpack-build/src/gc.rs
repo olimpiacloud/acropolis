@@ -44,7 +44,7 @@ struct Unit {
     size: u64,
     last_use: SystemTime,
     lock: Option<PathBuf>,
-    marker: Option<PathBuf>,
+    markers: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -98,7 +98,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
                     path: blob,
                     size,
                     lock: None,
-                    marker: None,
+                    markers: Vec::new(),
                 });
             }
         }
@@ -110,7 +110,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             last_use: mtime(&marker),
             path: t,
             lock: None,
-            marker: Some(marker),
+            markers: vec![marker],
         });
     }
     for r in entries(rootfs) {
@@ -127,7 +127,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             last_use: mtime(&marker),
             path: r,
             lock: None,
-            marker: Some(marker),
+            markers: vec![rootfs.join(format!("{name}.anonymous")), marker],
         });
     }
     for a in entries(&home.join("cache").join("apps")) {
@@ -137,7 +137,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             last_use: mtime(&lock),
             path: a,
             lock: Some(lock),
-            marker: None,
+            markers: Vec::new(),
         });
     }
     out
@@ -256,8 +256,8 @@ pub fn collect(home: &Path, rootfs: &Path, max_size: u64) -> Result<GcReport> {
         let Ok(_held) = u.lock.as_deref().map_or(Ok(None), try_lock) else {
             continue;
         };
-        if let Some(m) = &u.marker {
-            let _ = std::fs::remove_file(m);
+        for marker in &u.markers {
+            let _ = std::fs::remove_file(marker);
         }
         remove(&u.path);
         total = total.saturating_sub(u.size);
@@ -324,6 +324,26 @@ mod tests {
         assert!(!old.exists());
         assert!(new.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_evicted_image_layer_takes_both_of_its_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        std::fs::create_dir_all(rootfs.join("abcd/etc")).unwrap();
+        std::fs::write(rootfs.join("abcd/etc/os-release"), vec![0u8; 4096]).unwrap();
+        for marker in ["abcd.complete", "abcd.anonymous"] {
+            std::fs::write(rootfs.join(marker), "").unwrap();
+        }
+        File::options()
+            .write(true)
+            .open(rootfs.join("abcd.complete"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        let report = collect(&home, &rootfs, 0).unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
     }
 
     #[test]

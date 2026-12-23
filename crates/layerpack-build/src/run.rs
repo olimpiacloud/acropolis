@@ -2429,17 +2429,80 @@ fn repo_image(image: &str, env: &Env) -> Result<Reference> {
     Reference::parse_untrusted(image, env.flag("ALLOW_PRIVATE_REGISTRY"))
 }
 
-async fn layer_source(
+async fn image_layer(
+    fetcher: &Fetcher,
     registry: &Registry,
+    rootfs_root: &Path,
     reference: &Reference,
-    digest: &str,
-    unpacked: bool,
-) -> Result<Option<(String, reqwest::header::HeaderMap)>> {
-    if unpacked && !reference.anonymous {
-        return Ok(None);
+    layer: &layerpack_oci::image::Descriptor,
+) -> Result<PathBuf> {
+    if !layerpack_oci::reference::valid_digest(&layer.digest) {
+        bail!("invalid layer digest {:?} in {}", layer.digest, reference);
     }
-    let location = registry.blob_location(reference, digest).await?;
-    Ok((!unpacked).then_some(location))
+    let hex = layer.digest.trim_start_matches("sha256:");
+    let dir = rootfs_root.join(hex);
+    let marker = rootfs_root.join(format!("{hex}.complete"));
+    let anonymous = reference
+        .anonymous
+        .then(|| rootfs_root.join(format!("{hex}.anonymous")));
+    let unpacked = marker.exists();
+    if unpacked && anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
+        crate::gc::touch(&marker);
+        return Ok(dir);
+    }
+    let (url, headers) = registry.blob_location(reference, &layer.digest).await?;
+    let staged = staging(&dir);
+    let expected = layerpack_store::Integrity::parse_oci(&layer.digest)?;
+    let (media_type, into) = (layer.media_type.clone(), staged.clone());
+    let unpack = move |r: &mut dyn std::io::Read| -> Result<u64> {
+        if unpacked {
+            return Ok(std::io::copy(r, &mut std::io::sink())?);
+        }
+        let reader: Box<dyn std::io::Read + '_> = if media_type.contains("zstd") {
+            Box::new(zstd::stream::read::Decoder::new(r)?)
+        } else if media_type.contains("gzip") {
+            Box::new(flate2::read::MultiGzDecoder::new(r))
+        } else {
+            Box::new(std::io::Read::take(r, u64::MAX))
+        };
+        layerpack_oci::unpack::unpack_for_overlay(reader, &into)
+    };
+    let downloaded = if anonymous.is_some() {
+        fetcher
+            .stream_verified(&layer.digest, &url, &headers, expected, unpack)
+            .await
+            .map(|_| None)
+    } else {
+        let kept = fetcher.store().get(&expected).is_some();
+        fetcher
+            .blob_streaming(&layer.digest, &url, &headers, Some(expected), unpack)
+            .await
+            .map(|(_, stored)| (!kept).then_some(stored))
+    };
+    let downloaded = match downloaded {
+        Ok(blob) => blob,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+    };
+    if !unpacked {
+        if std::fs::rename(&staged, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        if !dir.is_dir() {
+            bail!("could not place image layer {} at {}", layer.digest, dir.display());
+        }
+    }
+    std::fs::write(&marker, "")?;
+    if let Some(pulled) = anonymous {
+        std::fs::write(pulled, "")?;
+    }
+    if let Some(blob) = downloaded {
+        let _ = std::fs::remove_file(&blob.path);
+        let _ = std::fs::remove_file(blob.path.with_extension("sha256"));
+    }
+    Ok(dir)
 }
 
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
@@ -2461,51 +2524,10 @@ async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Ve
         }
     }
     let rootfs_root = rootfs_root(&ctx.opts.home)?;
-    let futs = resolved.manifest.layers.iter().map(|d| {
+    let futs = resolved.manifest.layers.iter().map(|layer| {
         let ctx = ctx.clone();
-        let reference = resolved.reference.clone();
-        let d = d.clone();
         let rootfs_root = rootfs_root.clone();
-        async move {
-            if !layerpack_oci::reference::valid_digest(&d.digest) {
-                bail!("invalid layer digest {:?} in {}", d.digest, reference);
-            }
-            let hex = d.digest.trim_start_matches("sha256:").to_string();
-            let dir = rootfs_root.join(&hex);
-            let marker = rootfs_root.join(format!("{hex}.complete"));
-            let Some((url, headers)) = layer_source(&ctx.registry, &reference, &d.digest, marker.exists()).await?
-            else {
-                crate::gc::touch(&marker);
-                return Ok::<PathBuf, anyhow::Error>(dir);
-            };
-            let staged = staging(&dir);
-            let expected = layerpack_store::Integrity::parse_oci(&d.digest)?;
-            let mt = d.media_type.clone();
-            let dir2 = staged.clone();
-            let (_, stored) = ctx
-                .fetcher
-                .blob_streaming(&d.digest, &url, &headers, Some(expected), move |r| {
-                    let reader: Box<dyn std::io::Read + '_> = if mt.contains("zstd") {
-                        Box::new(zstd::stream::read::Decoder::new(r)?)
-                    } else if mt.contains("gzip") {
-                        Box::new(flate2::read::MultiGzDecoder::new(r))
-                    } else {
-                        Box::new(std::io::Read::take(r, u64::MAX))
-                    };
-                    layerpack_oci::unpack::unpack_for_overlay(reader, &dir2)
-                })
-                .await?;
-            if std::fs::rename(&staged, &dir).is_err() {
-                let _ = std::fs::remove_dir_all(&staged);
-            }
-            if !dir.is_dir() {
-                bail!("could not place image layer {} at {}", d.digest, dir.display());
-            }
-            std::fs::write(&marker, "")?;
-            let _ = std::fs::remove_file(&stored.path);
-            let _ = std::fs::remove_file(stored.path.with_extension("sha256"));
-            Ok(dir)
-        }
+        async move { image_layer(&ctx.fetcher, &ctx.registry, &rootfs_root, &resolved.reference, layer).await }
     });
     let dirs = futures::future::try_join_all(futs).await?;
     Ok((dirs, env))
@@ -3917,40 +3939,116 @@ mod tests {
         (port, asked)
     }
 
-    #[tokio::test]
-    async fn an_unpacked_layer_is_reused_by_a_repo_named_image_only_when_its_registry_has_the_blob() {
+    fn layer_with(name: &str, text: &str) -> (layerpack_oci::image::Descriptor, &'static str, String) {
+        let mut tar = layerpack_oci::tar::TarWriter::new(Vec::new());
+        tar.file_bytes(name, 0o644, text.as_bytes()).unwrap();
+        let body = String::from_utf8(tar.finish().unwrap()).unwrap();
+        let layer = layerpack_oci::image::Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: layerpack_store::sha256_bytes(body.as_bytes()).to_oci(),
+            size: body.len() as u64,
+            platform: None,
+            annotations: None,
+            artifact_type: None,
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        (layer, Box::leak(response.into_boxed_str()), body)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repo_named_image_gets_only_the_layers_its_own_pull_downloaded() {
         layerpack_fetch::ensure_tls();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let registry = make_registry(client, &[]);
-        let digest = format!("sha256:{}", "ab".repeat(32));
-        let (missing, asked_missing) =
-            answering("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let (present, asked_present) = answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (private, private_response, _) = layer_with("secret.txt", "of the operator's image");
+        let (stored, _, stored_body) = layer_with("cached.txt", "a layer another build keeps in the store");
+        let (public, public_response, _) = layer_with("public.txt", "anyone can pull this");
+        let (has_private, asked_private) = answering(private_response);
+        let (has_public, asked_public) = answering(public_response);
+        let (claims, asked_claims) = answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let named = |port: u16| Reference::parse_untrusted(&format!("localhost:{port}/team/app:1"), true).unwrap();
-        let operator = Reference::parse(&format!("localhost:{missing}/team/app:1")).unwrap();
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let hex = |layer: &layerpack_oci::image::Descriptor| layer.digest.trim_start_matches("sha256:").to_string();
+
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("secret.txt")).unwrap(),
+            "of the operator's image"
+        );
+        assert!(!rootfs.join(format!("{}.anonymous", hex(&private))).exists());
+        let asked = *asked_private.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert_eq!(
+            *asked_private.lock().unwrap(),
+            asked,
+            "an unpacked layer was asked for again"
+        );
+
+        let taken = image_layer(&fetcher, &registry, &rootfs, &named(claims), &private).await;
+        assert!(taken.is_err(), "reused a layer that the named registry never served");
+        assert!(*asked_claims.lock().unwrap() >= 2);
+        assert!(dir.join("secret.txt").is_file());
+
+        let kept = store.put_bytes("cached", stored_body.as_bytes(), None).unwrap();
+        assert_eq!(kept.integrity.to_oci(), stored.digest);
+        let taken = image_layer(&fetcher, &registry, &rootfs, &named(claims), &stored).await;
+        assert!(taken.is_err(), "served a blob of the store without a download");
+        assert!(kept.path.is_file());
+        assert!(!rootfs.join(hex(&stored)).exists());
+        image_layer(&fetcher, &registry, &rootfs, &operator(claims), &stored)
+            .await
+            .unwrap();
         assert!(
-            layer_source(&registry, &operator, &digest, true)
-                .await
-                .unwrap()
+            kept.path.is_file(),
+            "deleted a blob that was in the store before the pull"
+        );
+        assert!(rootfs.join(hex(&stored)).join("cached.txt").is_file());
+
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_public), &public)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public.txt")).unwrap(),
+            "anyone can pull this"
+        );
+        assert!(rootfs.join(format!("{}.anonymous", hex(&public))).is_file());
+        assert!(
+            store
+                .get(&layerpack_store::Integrity::parse_oci(&public.digest).unwrap())
                 .is_none()
         );
-        assert_eq!(*asked_missing.lock().unwrap(), 0);
-        let refused = layer_source(&registry, &named(missing), &digest, true).await;
-        assert!(refused.is_err(), "reused without an answer for the blob");
-        assert_eq!(*asked_missing.lock().unwrap(), 1);
+        let asked = *asked_public.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &named(claims), &public)
+            .await
+            .unwrap();
+        assert_eq!(*asked_public.lock().unwrap(), asked);
+
+        let asked = *asked_private.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &named(has_private), &private)
+            .await
+            .unwrap();
         assert!(
-            layer_source(&registry, &named(present), &digest, true)
-                .await
-                .unwrap()
-                .is_none()
+            *asked_private.lock().unwrap() > asked,
+            "the named registry was not asked for the bytes"
         );
-        assert_eq!(*asked_present.lock().unwrap(), 1);
-        assert!(
-            layer_source(&registry, &named(present), &digest, false)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(rootfs.join(format!("{}.anonymous", hex(&private))).is_file());
+        assert!(dir.parent().unwrap().join(hex(&private)).join("secret.txt").is_file());
+        let leftovers = std::fs::read_dir(&rootfs)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".staging-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     fn real_directory(path: &Path) -> bool {
