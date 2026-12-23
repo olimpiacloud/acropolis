@@ -28,7 +28,7 @@ impl Ignore {
 
     pub fn load(dir: &Path, extra: &[String]) -> Self {
         let mut pats: Vec<String> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(dir.join(".dockerignore")) {
+        if let Ok(text) = crate::detect::app_text(dir, ".dockerignore") {
             pats.extend(text.lines().map(|l| l.to_string()));
         }
         pats.extend(extra.iter().cloned());

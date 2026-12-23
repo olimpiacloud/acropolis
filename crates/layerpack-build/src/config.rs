@@ -94,7 +94,7 @@ pub fn load(dir: &Path, env: &Env) -> Result<Option<Config>> {
     {
         anyhow::bail!("config file {} resolves outside the app directory", path.display());
     }
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading config {}", path.display()))?;
+    let text = crate::detect::app_text(dir, &path).with_context(|| format!("reading config {}", path.display()))?;
     let value: Value = json5::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))?;
     let cfg: Config = serde_json::from_value(value)
         .with_context(|| format!("{} does not match the config schema", path.display()))?;

@@ -195,11 +195,34 @@ impl App {
 /// Reads `dir/rel` only if it resolves to a regular file inside `dir`: a repo symlink to
 /// /proc/self/environ or a host secret must not end up in the plan or in the image.
 pub fn read_app_file(dir: &Path, rel: &str) -> Option<String> {
-    let real = std::fs::canonicalize(dir.join(rel)).ok()?;
-    if !real.starts_with(std::fs::canonicalize(dir).ok()?) || !real.is_file() {
-        return None;
+    app_text(dir, rel).ok()
+}
+
+pub const MAX_APP_FILE: u64 = 32 << 20;
+
+pub fn app_bytes(dir: impl AsRef<Path>, rel: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = layerpack_store::nofollow::Root::open(dir.as_ref())?.open_file(rel.as_ref())?;
+    let mut out = Vec::new();
+    let fits = file.metadata()?.len() <= MAX_APP_FILE;
+    if fits {
+        file.take(MAX_APP_FILE + 1).read_to_end(&mut out)?;
     }
-    std::fs::read_to_string(real).ok()
+    if !fits || out.len() as u64 > MAX_APP_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than the {} MiB limit for files of the app",
+                rel.as_ref().display(),
+                MAX_APP_FILE >> 20
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+pub fn app_text(dir: impl AsRef<Path>, rel: impl AsRef<Path>) -> std::io::Result<String> {
+    String::from_utf8(app_bytes(dir, rel)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn read_trim(dir: &Path, rel: &str) -> Option<String> {
@@ -531,7 +554,7 @@ pub fn detect_node(dir: &Path, env: &Env) -> Result<NodeApp> {
     }
     if pm == PackageManager::Yarn1
         && pm_field.is_none()
-        && let Ok(text) = std::fs::read_to_string(root.join("yarn.lock"))
+        && let Ok(text) = crate::detect::app_text(&root, "yarn.lock")
         && text.contains("__metadata:")
     {
         pm = PackageManager::YarnBerry;
@@ -665,7 +688,7 @@ pub fn detect_go(dir: &Path, env: &Env) -> Result<GoApp> {
             spec: g,
             source: "go.mod go".into(),
         }
-    } else if let Some(g) = std::fs::read_to_string(dir.join("go.work")).ok().and_then(|t| {
+    } else if let Some(g) = crate::detect::app_text(dir, "go.work").ok().and_then(|t| {
         t.lines()
             .find_map(|l| l.trim().strip_prefix("go ").map(|v| v.trim().to_string()))
     }) {
@@ -709,7 +732,7 @@ pub fn detect_go(dir: &Path, env: &Env) -> Result<GoApp> {
 }
 
 fn workspace_main(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("go.work")).ok()?;
+    let text = crate::detect::app_text(dir, "go.work").ok()?;
     let mut uses = Vec::new();
     let mut in_block = false;
     for line in text.lines() {
@@ -735,7 +758,7 @@ fn workspace_main(dir: &Path) -> Option<String> {
             .map(|rd| {
                 rd.flatten().any(|e| {
                     e.file_name().to_string_lossy().ends_with(".go")
-                        && std::fs::read_to_string(e.path())
+                        && app_text(dir, e.path())
                             .map(|t| t.contains("package main"))
                             .unwrap_or(false)
                 })
@@ -851,6 +874,41 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_files_are_regular_files_of_the_app_below_the_size_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(app.join("sub")).unwrap();
+        std::fs::write(app.join("sub/ok.txt"), "inside").unwrap();
+        std::fs::write(tmp.path().join("secret"), "outside").unwrap();
+        assert_eq!(app_text(&app, "sub/ok.txt").unwrap(), "inside");
+        assert_eq!(app_text(&app, app.join("sub/ok.txt")).unwrap(), "inside");
+        std::os::unix::fs::symlink("sub/ok.txt", app.join("alias")).unwrap();
+        assert_eq!(app_text(&app, "alias").unwrap(), "inside");
+        std::os::unix::fs::symlink(tmp.path().join("secret"), app.join("link")).unwrap();
+        assert!(app_text(&app, "link").is_err());
+        assert!(app_text(&app, "../secret").is_err());
+        assert!(app_text(&app, tmp.path().join("secret")).is_err());
+        std::os::unix::fs::symlink("/dev/zero", app.join("zero")).unwrap();
+        assert!(app_bytes(&app, "zero").is_err());
+        let pipe = std::ffi::CString::new(app.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(app_bytes(&app, "pipe").is_err());
+        assert!(app_bytes(&app, "sub").is_err());
+        let big = std::fs::File::create(app.join("big")).unwrap();
+        big.set_len(MAX_APP_FILE + 1).unwrap();
+        let err = app_bytes(&app, "big").unwrap_err();
+        assert!(err.to_string().contains("limit for files of the app"), "{err}");
+        big.set_len(MAX_APP_FILE).unwrap();
+        assert_eq!(app_bytes(&app, "big").unwrap().len() as u64, MAX_APP_FILE);
+        std::fs::write(app.join(".dockerignore"), "kept\n").unwrap();
+        assert!(crate::ignore::Ignore::load(&app, &[]).excluded("kept"));
+        std::fs::remove_file(app.join(".dockerignore")).unwrap();
+        std::fs::write(tmp.path().join("patterns"), "kept\n").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("patterns"), app.join(".dockerignore")).unwrap();
+        assert!(!crate::ignore::Ignore::load(&app, &[]).excluded("kept"));
+    }
 
     #[test]
     fn go_program_in_its_own_folder() {

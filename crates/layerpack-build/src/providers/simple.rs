@@ -111,7 +111,7 @@ pub fn shell_script(dir: &Path, env: &Env) -> Option<String> {
 pub fn plan_shell(dir: &Path, env: &Env, name: &str, script: &str) -> Result<Plan> {
     let mut b = PlanBuilder::new(name, "shell");
     b.fact("script", script.to_string());
-    let first = std::fs::read_to_string(dir.join(script)).unwrap_or_default();
+    let first = crate::detect::app_text(dir, script).unwrap_or_default();
     let shebang = first.lines().next().unwrap_or("");
     let interp = if shebang.contains("bash") {
         "bash"

@@ -1878,9 +1878,7 @@ fn contained(base: &Path, path: &Path) -> Result<()> {
 }
 
 fn read_app_file(app_dir: &Path, rel: &str) -> Result<Vec<u8>> {
-    let path = app_dir.join(rel);
-    contained(app_dir, &path)?;
-    std::fs::read(&path).with_context(|| format!("reading {rel}"))
+    crate::detect::app_bytes(app_dir, rel).with_context(|| format!("reading {rel}"))
 }
 
 fn toolchain_dir(home: &Path, name: &str) -> Result<PathBuf> {

@@ -33,7 +33,7 @@ pub fn plan(app: &GoApp, env: &Env, name: &str) -> Result<Plan> {
     let vendored = app.dir.join("vendor").join("modules.txt").exists();
     let mut build_deps = vec!["go"];
     if app.has_sum && !vendored {
-        let sum = std::fs::read(app.dir.join("go.sum"))?;
+        let sum = crate::detect::app_bytes(&app.dir, "go.sum")?;
         b.step(
             "modules",
             "fetch Go modules",

@@ -11,7 +11,7 @@ pub fn is_php(dir: &Path) -> bool {
 }
 
 fn composer_json(dir: &Path) -> serde_json::Value {
-    std::fs::read(dir.join("composer.json"))
+    crate::detect::app_bytes(dir, "composer.json")
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(serde_json::Value::Null)
@@ -231,7 +231,7 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
     let mut app_dep = "php-setup".to_string();
     let pj = dir.join("package.json");
     if pj.exists() {
-        let pjv: serde_json::Value = std::fs::read(&pj)
+        let pjv: serde_json::Value = crate::detect::app_bytes(dir, &pj)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -252,7 +252,7 @@ pub fn plan(dir: &Path, env: &Env, name: &str) -> Result<Plan> {
                 },
                 &[],
             );
-            let lock = std::fs::read(dir.join("package-lock.json"))?;
+            let lock = crate::detect::app_bytes(dir, "package-lock.json")?;
             b.step(
                 "npm-fetch",
                 "fetch packages",
