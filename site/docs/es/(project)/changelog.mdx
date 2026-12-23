@@ -45,7 +45,7 @@ Las pruebas que publican otros builders ahora se ejecutan en cada cambio, en su 
 - Las apps de Rust que se construyen dentro de la imagen de Rust, por OpenSSL o por crates de git, conservan la caché de cargo. Reconstruir nuestra API de prueba pasó de 41 a 6 segundos.
 - En un workspace de Rust solo se compilan los crates que cambiaron. Uno con cinco crates pasó de 105 a 3 segundos.
 - Las herramientas de Node arrancan un poco más rápido al reconstruir, porque se conserva su código compilado.
-- Los paquetes del sistema, como `ffmpeg`, se instalan una vez por semana y no en cada build.
+- Los paquetes del sistema que solo necesita la imagen, como `ffmpeg`, se guardan hasta una semana en lugar de instalarse en cada build.
 
 ### Imágenes
 

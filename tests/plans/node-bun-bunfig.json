@@ -141,6 +141,10 @@
       [
        "bin/bun",
        "bun"
+      ],
+      [
+       "bin/bunx",
+       "bunx"
       ]
      ],
      "tool": "bun",

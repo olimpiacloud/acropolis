@@ -2132,7 +2132,7 @@ fn plan_bun_binary_lock(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<
             dest: "usr/local/bin".into(),
             from: LayerFrom::Tool {
                 tool: "bun".into(),
-                files: vec![("bin/bun".into(), "bun".into())],
+                files: vec![("bin/bun".into(), "bun".into()), ("bin/bunx".into(), "bunx".into())],
             },
         },
         &["bun"],
@@ -2493,17 +2493,29 @@ fn spa_fallback(app: &NodeApp, env: &Env) -> bool {
 
 /// `uses_bun` for the start command, looking inside the shell script it runs, such as `sh docker-entrypoint.sh`.
 fn start_uses_bun(app: &NodeApp, start: &str) -> bool {
-    let in_script = |word: &str| {
-        let path = word.trim_matches(['"', '\'']).trim_start_matches("./");
-        path.ends_with(".sh")
-            && crate::detect::read_app_file(&app.dir, path).is_some_and(|text| {
-                text.lines()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.starts_with('#'))
-                    .any(uses_bun)
-            })
+    let words: Vec<&str> = start
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '"' | '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    // `cd scripts && sh start.sh`
+    let dirs: Vec<&str> = std::iter::once(".")
+        .chain(words.windows(2).filter(|w| w[0] == "cd").map(|w| w[1]))
+        .collect();
+    let in_script = |word: &&str| {
+        word.ends_with(".sh")
+            && dirs
+                .iter()
+                .filter_map(|dir| crate::detect::read_app_file(&app.dir, &format!("{dir}/{word}")))
+                .any(|text| text.lines().any(|l| uses_bun(without_comment(l))))
     };
-    uses_bun(start) || start.split_whitespace().any(in_script)
+    uses_bun(start) || words.iter().any(in_script)
+}
+
+fn without_comment(line: &str) -> &str {
+    if line.trim_start().starts_with('#') {
+        return "";
+    }
+    line.split_once(" #").map_or(line, |(code, _)| code)
 }
 
 fn uses_bun(cmd: &str) -> bool {
@@ -2564,7 +2576,7 @@ fn add_bun_layer(b: &mut PlanBuilder, app: &NodeApp, env: &Env) {
             dest: "usr/local/bin".into(),
             from: LayerFrom::Tool {
                 tool: "bun".into(),
-                files: vec![("bin/bun".into(), "bun".into())],
+                files: vec![("bin/bun".into(), "bun".into()), ("bin/bunx".into(), "bunx".into())],
             },
         },
         &["bun"],
@@ -2915,11 +2927,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
         std::fs::write(tmp.path().join("a.sh"), "set -e\nexec bun server.js\n").unwrap();
+        std::fs::write(tmp.path().join("c.sh"), "exec node server.js # or bun\n").unwrap();
+        std::fs::create_dir(tmp.path().join("scripts")).unwrap();
+        std::fs::write(tmp.path().join("scripts/d.sh"), "bunx serve\n").unwrap();
         std::fs::write(tmp.path().join("b.sh"), "# not bun\nexec node server.js\n").unwrap();
         let app = crate::detect::detect_node(tmp.path(), &Env::default()).unwrap();
         assert!(start_uses_bun(&app, "./a.sh"));
         assert!(start_uses_bun(&app, "sh a.sh"));
         assert!(!start_uses_bun(&app, "sh b.sh"));
+        assert!(!start_uses_bun(&app, "sh c.sh"));
+        assert!(start_uses_bun(&app, "cd scripts && sh d.sh"));
         assert!(!start_uses_bun(&app, "sh ../a.sh"));
     }
 

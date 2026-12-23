@@ -81,7 +81,7 @@ Those Dockerfiles were already tuned and most of the time goes to the compilers,
 On GitHub, the [`bench`](https://github.com/olimpiacloud/layerpack/actions/workflows/bench.yml) workflow runs in a fork. On your machine:
 
 ```sh
-TOOLS=docker,railpack,layerpack scripts/bench.sh
+RUNS=3 TOOLS=docker,railpack,layerpack scripts/bench.sh
 ```
 
 What it needs is in [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).

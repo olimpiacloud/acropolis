@@ -1650,16 +1650,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             } else {
                 resolve_alias(ctx, image).await?
             };
+            let resolved = resolve_image(ctx, &image).await?;
             if let Some(layer) = system_layer_step(ctx, step) {
-                let digest = resolved_digest(ctx, &image).await?;
-                let key = system_layer_key(ctx, step, layer, &digest);
+                let key = system_layer_key(ctx, step, layer, &resolved.manifest_digest);
                 if let Some(l) = load_system_layer(ctx, &layer.id, &key).await {
                     layerpack_events::log(&step.id, "reused from the previous build");
                     return Ok(Out::Layer(l));
                 }
                 ctx.system_layers.lock().unwrap().insert(layer.id.clone(), key);
             }
-            let (mut lower, image_env) = image_rootfs(ctx, &image).await?;
+            let (mut lower, image_env) = resolved_rootfs(ctx, &resolved).await?;
             for prev in after.iter().chain(lowers.iter()) {
                 match ctx.get(prev) {
                     Out::Upper(p) => lower.push(p),
@@ -2284,9 +2284,17 @@ async fn resolve_alias(ctx: &Arc<Ctx>, image: &str) -> Result<String> {
     bail!("could not determine the Debian release of {build_image} for a slim runtime image")
 }
 
+async fn resolve_image(ctx: &Arc<Ctx>, image: &str) -> Result<ResolvedImage> {
+    ctx.registry
+        .resolve(&Reference::parse(image)?, &ctx.opts.platform)
+        .await
+}
+
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
-    let r = Reference::parse(image)?;
-    let resolved = ctx.registry.resolve(&r, &ctx.opts.platform).await?;
+    resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
+}
+
+async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
     let mut env = BTreeMap::new();
     if let Some(list) = resolved
         .config
@@ -2696,16 +2704,6 @@ fn system_layer_step<'a>(ctx: &'a Ctx, step: &Step) -> Option<&'a Step> {
     (only && whole).then_some(layer)
 }
 
-async fn resolved_digest(ctx: &Arc<Ctx>, image: &str) -> Result<String> {
-    let reference = Reference::parse(image)?;
-    Ok(ctx
-        .registry
-        .resolve(&reference, &ctx.opts.platform)
-        .await?
-        .manifest_digest
-        .clone())
-}
-
 /// Changes with the image, the packages and the week: a rebuild days later gets the security updates.
 fn system_layer_key(ctx: &Ctx, step: &Step, layer: &Step, image: &str) -> String {
     let week = std::time::SystemTime::now()
@@ -2723,18 +2721,33 @@ fn system_layer_key(ctx: &Ctx, step: &Step, layer: &Step, image: &str) -> String
     layerpack_store::sha256_bytes(text.as_bytes()).hex()
 }
 
+/// The app's build steps can write in its cache, so a file there may be a link to another app's: these never follow one.
+pub(crate) fn open_in_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(crate) fn create_in_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(path);
+    std::fs::File::options().write(true).create_new(true).open(path)
+}
+
 async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer> {
-    let dir = ctx.cache.as_ref()?.dir.join("system-layers");
-    let text = std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = ctx.cache.as_ref()?.dir.clone();
+    let v: serde_json::Value =
+        serde_json::from_reader(open_in_cache(&dir.join(format!("system-{id}.json"))).ok()?).ok()?;
     if v["key"].as_str()? != key {
         return None;
     }
     let mut layer = layer_from_json(&v, PathBuf::new())?;
-    // The app's build steps can write in its cache: the store checks the digest while it takes the file.
-    let (store, digest, blob) = (ctx.store.clone(), layer.digest.clone(), dir.join(format!("{id}.blob")));
+    let (store, digest) = (ctx.store.clone(), layer.digest.clone());
+    let blob = dir.join(format!("system-{id}.blob"));
     let stored = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let mut file = std::fs::File::open(blob)?;
+        let mut file = open_in_cache(&blob)?;
+        // The store checks the digest while it takes the file.
         Ok(store.put_reader("system layer", &mut file, Some(digest))?.path)
     })
     .await
@@ -2745,15 +2758,16 @@ async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer>
 
 fn save_system_layer(ctx: &Ctx, id: &str, key: &str, layer: &Layer) {
     let Some(cache) = &ctx.cache else { return };
-    let dir = cache.dir.join("system-layers");
-    let (json, blob) = (dir.join(format!("{id}.json")), dir.join(format!("{id}.blob")));
     let mut v = layer_json(layer);
     v["key"] = key.into();
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::remove_file(&json);
-    let _ = std::fs::remove_file(&blob);
-    if std::fs::copy(&layer.path, &blob).is_ok() {
-        let _ = std::fs::write(&json, v.to_string());
+    let save = || -> Result<()> {
+        let mut blob = create_in_cache(&cache.dir.join(format!("system-{id}.blob")))?;
+        std::io::copy(&mut std::fs::File::open(&layer.path)?, &mut blob)?;
+        serde_json::to_writer(create_in_cache(&cache.dir.join(format!("system-{id}.json")))?, &v)?;
+        Ok(())
+    };
+    if let Err(e) = save() {
+        layerpack_events::log(id, format!("not kept for the next build: {e:#}"));
     }
 }
 
@@ -2994,6 +3008,13 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                         format!("{dest}/{to}")
                     };
                     let src = t.root.join(from);
+                    // `bunx` is a link to `bun`: a second copy would weigh as much as the first.
+                    if let Ok(target) = std::fs::read_link(&src)
+                        && let Some(target) = target.to_str().filter(|t| files.iter().any(|(_, to)| to == t))
+                    {
+                        tw.symlink(&full, target)?;
+                        continue;
+                    }
                     let mut f = std::fs::File::open(&src).with_context(|| format!("opening {}", src.display()))?;
                     let size = f.metadata()?.len();
                     tw.file_reader(&full, 0o755, size, &mut f)?;

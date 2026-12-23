@@ -47,10 +47,14 @@ fn lock(dir: &Path) -> Result<File> {
         .truncate(false)
         .write(true)
         .open(dir.join(".lock"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("the cache of {} is in use by a running build", dir.display());
+    // A process that is being started holds a copy of the lock for an instant, until it executes its program.
+    for _ in 0..20 {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Ok(f)
+    bail!("the cache of {} is in use by a running build", dir.display())
 }
 
 pub fn export(home: &Path, key: &str, out: &Path) -> Result<u64> {

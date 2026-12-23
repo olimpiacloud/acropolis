@@ -81,7 +81,7 @@ Esos Dockerfiles ya estaban optimizados y casi todo el tiempo es de los compilad
 En GitHub, el workflow [`bench`](https://github.com/olimpiacloud/layerpack/actions/workflows/bench.yml) se puede ejecutar en un fork. En tu máquina:
 
 ```sh
-TOOLS=docker,railpack,layerpack scripts/bench.sh
+RUNS=3 TOOLS=docker,railpack,layerpack scripts/bench.sh
 ```
 
 Lo que necesita está en [`CONTRIBUTING.md`](https://github.com/olimpiacloud/layerpack/blob/main/CONTRIBUTING.md).
