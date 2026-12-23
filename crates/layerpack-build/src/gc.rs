@@ -160,7 +160,7 @@ fn remove(path: &Path) {
     }
 }
 
-fn sweep_leftovers(home: &Path, older_than: Duration) {
+fn sweep_leftovers(home: &Path, rootfs: &Path, older_than: Duration) {
     let now = SystemTime::now();
     let old = |p: &Path| now.duration_since(mtime(p)).map(|d| d > older_than).unwrap_or(false);
     for work in crate::dirs::ownerless_work(&home.join("work"), older_than) {
@@ -171,7 +171,11 @@ fn sweep_leftovers(home: &Path, older_than: Duration) {
             remove(&p);
         }
     }
-    for dir in [home.join("toolchains"), home.join("cache").join("apps")] {
+    for dir in [
+        home.join("toolchains"),
+        home.join("cache").join("apps"),
+        rootfs.to_path_buf(),
+    ] {
         for p in entries(&dir) {
             let name = p
                 .file_name()
@@ -239,7 +243,7 @@ pub fn collect(home: &Path, rootfs: &Path, max_size: u64) -> Result<GcReport> {
     } else {
         SHARED_LEFTOVER_AGE
     };
-    sweep_leftovers(home, leftover_age);
+    sweep_leftovers(home, rootfs, leftover_age);
     let mut all = units(home, rootfs);
     let before: u64 = all.iter().map(|u| u.size).sum();
     let mut total = before;
@@ -344,6 +348,30 @@ mod tests {
         let report = collect(&home, &rootfs, 0).unwrap();
         assert_eq!(report.removed, 1);
         assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_staging_folder_a_cancelled_pull_left_is_swept_once_it_is_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        let (left, running) = (
+            rootfs.join(".abcd.staging-7-00000000000000ff"),
+            rootfs.join(".ef01.staging-7-00000000000000aa"),
+        );
+        for dir in [&left, &running, &rootfs.join("abcd")] {
+            std::fs::create_dir_all(dir.join("etc")).unwrap();
+            std::fs::write(dir.join("etc/os-release"), "x").unwrap();
+        }
+        std::fs::write(rootfs.join("abcd.complete"), "").unwrap();
+        File::open(&left)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        let report = collect(&home, &rootfs, u64::MAX).unwrap();
+        assert!(report.exclusive);
+        assert!(!left.exists(), "the leftover of a cancelled pull stayed");
+        assert!(running.join("etc/os-release").is_file());
+        assert!(rootfs.join("abcd/etc/os-release").is_file() && rootfs.join("abcd.complete").is_file());
     }
 
     #[test]

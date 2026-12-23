@@ -665,6 +665,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         hash: plan.hash.clone(),
         steps: plan.steps.len(),
     });
+    let _ = rootfs_root(&opts.home);
     for warning in exec.warnings() {
         layerpack_events::log("sandbox", format!("warning: {warning}"));
     }
@@ -2445,10 +2446,12 @@ async fn image_layer(
     let anonymous = reference
         .anonymous
         .then(|| rootfs_root.join(format!("{hex}.anonymous")));
-    let unpacked = marker.exists();
-    if unpacked && anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
+    let unpacked = marker.exists() && dir.is_dir();
+    if unpacked {
         crate::gc::touch(&marker);
-        return Ok(dir);
+        if anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
+            return Ok(dir);
+        }
     }
     let (url, headers) = registry.blob_location(reference, &layer.digest).await?;
     let staged = staging(&dir);
@@ -2486,13 +2489,11 @@ async fn image_layer(
             return Err(e);
         }
     };
-    if !unpacked {
-        if std::fs::rename(&staged, &dir).is_err() {
-            let _ = std::fs::remove_dir_all(&staged);
-        }
-        if !dir.is_dir() {
-            bail!("could not place image layer {} at {}", layer.digest, dir.display());
-        }
+    if !unpacked && std::fs::rename(&staged, &dir).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+    }
+    if !dir.is_dir() {
+        bail!("could not place image layer {} at {}", layer.digest, dir.display());
     }
     std::fs::write(&marker, "")?;
     if let Some(pulled) = anonymous {
@@ -3917,6 +3918,10 @@ mod tests {
     }
 
     fn answering(response: &'static str) -> (u16, Arc<Mutex<usize>>) {
+        answering_after(response, || {})
+    }
+
+    fn answering_after(response: &'static str, before: impl Fn() + Send + 'static) -> (u16, Arc<Mutex<usize>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3933,6 +3938,7 @@ mod tests {
                     }
                 }
                 *count.lock().unwrap() += 1;
+                before();
                 let _ = stream.write_all(response.as_bytes());
             }
         });
@@ -4049,6 +4055,126 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".staging-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    struct LooksForTheRootfs {
+        rootfs: PathBuf,
+        there: Mutex<Option<bool>>,
+    }
+
+    impl Executor for LooksForTheRootfs {
+        fn name(&self) -> &'static str {
+            "looks-for-the-rootfs"
+        }
+        fn hermetic(&self) -> bool {
+            true
+        }
+        fn run(&self, _cmd: Cmd) -> BoxFuture<'_, Result<layerpack_exec::Output>> {
+            Box::pin(async { Ok(layerpack_exec::Output { tail: vec![] }) })
+        }
+        fn warnings(&self) -> Vec<String> {
+            *self.there.lock().unwrap() = Some(self.rootfs.is_dir());
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rootfs_folder_exists_before_the_missing_masks_are_looked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.go"), "package main").unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let exec = Arc::new(LooksForTheRootfs {
+            rootfs: rootfs_path(&home),
+            there: Mutex::new(None),
+        });
+        execute(b.finish(), test_options(&app, &home, None), exec.clone())
+            .await
+            .unwrap();
+        assert_eq!(*exec.there.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_counts_as_unpacked_only_with_its_marker_and_its_folder() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (private, private_response, _) = layer_with("secret.txt", "of the operator's image");
+        let (public, public_response, _) = layer_with("public.txt", "anyone can pull this");
+        let named = |port: u16| Reference::parse_untrusted(&format!("localhost:{port}/team/app:1"), true).unwrap();
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let file = |layer: &layerpack_oci::image::Descriptor, suffix: &str| {
+            rootfs.join(format!("{}{suffix}", layer.digest.trim_start_matches("sha256:")))
+        };
+        let age = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap().elapsed().unwrap();
+
+        let (has_private, _) = answering(private_response);
+        let (has_public, _) = answering(public_response);
+        std::fs::write(file(&public, ".complete"), "").unwrap();
+        std::fs::write(file(&public, ".anonymous"), "").unwrap();
+        std::fs::write(file(&private, ".complete"), "").unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_public), &public)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public.txt")).unwrap(),
+            "anyone can pull this",
+            "markers without a folder were taken for an unpacked layer"
+        );
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert!(dir.join("secret.txt").is_file());
+
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let complete = file(&private, ".complete");
+        std::fs::File::options()
+            .write(true)
+            .open(&complete)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let (first, marker) = (seen.clone(), complete.clone());
+        let (verifies, _) = answering_after(private_response, move || {
+            first.lock().unwrap().get_or_insert_with(|| age(&marker));
+        });
+        image_layer(&fetcher, &registry, &rootfs, &named(verifies), &private)
+            .await
+            .unwrap();
+        let during = seen.lock().unwrap().unwrap();
+        assert!(
+            during < std::time::Duration::from_secs(3600),
+            "the marker was {during:?} old while its layer was being verified"
+        );
+        assert!(file(&private, ".anonymous").is_file() && dir.join("secret.txt").is_file());
+
+        std::fs::remove_file(file(&private, ".anonymous")).unwrap();
+        let collected = [complete.clone(), file(&private, ".anonymous"), dir.clone()];
+        let (collects, _) = answering_after(private_response, move || {
+            let _ = std::fs::remove_file(&collected[0]);
+            let _ = std::fs::remove_file(&collected[1]);
+            let _ = std::fs::remove_dir_all(&collected[2]);
+        });
+        let pulled = image_layer(&fetcher, &registry, &rootfs, &named(collects), &private).await;
+        assert!(pulled.is_err(), "a layer whose folder was collected was returned");
+        assert!(
+            !complete.exists() && !file(&private, ".anonymous").exists() && !dir.exists(),
+            "markers were written back for a layer without a folder"
+        );
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 3);
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_private), &private)
+            .await
+            .unwrap();
+        assert!(dir.join("secret.txt").is_file() && file(&private, ".anonymous").is_file());
     }
 
     fn real_directory(path: &Path) -> bool {
