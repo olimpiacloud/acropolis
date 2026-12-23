@@ -1325,11 +1325,13 @@ dependencies = [
  "layerpack-fetch",
  "layerpack-npm",
  "layerpack-oci",
+ "layerpack-store",
  "lightningcss",
  "rolldown",
  "rolldown_common",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
 ]
 
