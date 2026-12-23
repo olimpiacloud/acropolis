@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use layerpack_fetch::Fetcher;
 use layerpack_npm::install::Inside;
 use layerpack_npm::{InstallPackage, InstallPlan};
+use layerpack_store::nofollow::{Dir, Root};
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
     HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
@@ -10,6 +11,7 @@ use rolldown::{Bundler, BundlerOptions, InputItem, ModuleType, OutputFormat, Pla
 use rolldown_common::side_effects::HookSideEffects;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -125,7 +127,10 @@ impl LazyPackages {
                     ),
                     other => bail!("cannot lazily fetch {path}: {other:?}"),
                 };
-                let blob = self.fetcher.blob(&pkg.name, &url, integrity).await?;
+                let blob = self
+                    .fetcher
+                    .blob_capped(&pkg.name, &url, integrity, layerpack_npm::install::MAX_TARBALL)
+                    .await?;
                 let t0 = Instant::now();
                 let blob_path = blob.path.clone();
                 let entries = tokio::task::spawn_blocking(move || layerpack_npm::install::read_tarball(&blob_path)).await??;
@@ -194,7 +199,26 @@ struct LazyInstallPlugin {
     lazy: Arc<LazyPackages>,
     css: Arc<Mutex<HashMap<String, String>>>,
     base: String,
-    out_dir: PathBuf,
+    out: Arc<Dir>,
+    refused: Arc<Mutex<Vec<String>>>,
+}
+
+fn read_inside(inside: &Inside, path: &Path) -> Result<Vec<u8>> {
+    inside.read(path).map_err(|_| {
+        anyhow!(
+            "refusing to bundle {}: it is missing or resolves outside the app directory",
+            path.display()
+        )
+    })
+}
+
+fn text_inside(inside: &Inside, path: &Path) -> Result<String> {
+    String::from_utf8(read_inside(inside, path)?).map_err(|_| anyhow!("{} is not valid UTF-8", path.display()))
+}
+
+fn write_out(out: &Dir, name: &str, data: &[u8]) -> Result<()> {
+    out.write(name, data, 0o666)
+        .with_context(|| format!("writing {name} to the output directory"))
 }
 
 const ASSET_EXTS: &[&str] = &[
@@ -255,10 +279,7 @@ impl Plugin for LazyInstallPlugin {
             &["import", "module", "browser", "production", "default"]
         };
         let lazy = &self.lazy;
-        let (query, spec) = match args.specifier.find('?') {
-            Some(i) => (&args.specifier[i..], &args.specifier[..i]),
-            None => ("", args.specifier),
-        };
+        let spec = args.specifier.split('?').next().unwrap_or(args.specifier);
         let found: Option<(String, Arc<PkgIndex>, Option<String>)> = if let Some(name) = package_name(spec) {
             let Some(cand) = lazy
                 .candidates(args.importer, name)
@@ -313,7 +334,7 @@ impl Plugin for LazyInstallPlugin {
         match rel {
             Some(rel) => {
                 let id = lazy.write(&pkg, &idx, &rel)?;
-                let mut out = HookResolveIdOutput::from_id(format!("{id}{query}"));
+                let mut out = HookResolveIdOutput::from_id(id);
                 out.package_json_path = Some(lazy.root.join(&pkg).join("package.json").to_string_lossy().into_owned());
                 if let Some(se) = idx.side_effects(&rel) {
                     out.side_effects = Some(if se {
@@ -332,6 +353,18 @@ impl Plugin for LazyInstallPlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        self.load_module(args).inspect_err(|e| {
+            self.refused.lock().unwrap().push(format!("{e:#}"));
+        })
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::Load
+    }
+}
+
+impl LazyInstallPlugin {
+    fn load_module(&self, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if let Some(url) = args.id.strip_prefix(PUBLIC_PREFIX) {
             let url = url.trim_end_matches("#public");
             let base = self.base.trim_end_matches('/');
@@ -341,16 +374,20 @@ impl Plugin for LazyInstallPlugin {
                 ..Default::default()
             }));
         }
+        if args.id.starts_with('\0') || args.id.starts_with("rolldown:") {
+            return Ok(None);
+        }
         let path = args.id.split('?').next().unwrap_or(args.id);
-        if !args.id.starts_with('\0') && Path::new(path).is_absolute() && !self.lazy.inside.contains(Path::new(path)) {
+        if !Path::new(path).is_absolute() {
             bail!("refusing to bundle {path}: it is missing or resolves outside the app directory");
         }
+        let inside = &self.lazy.inside;
         let ext = Path::new(path)
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if ASSET_EXTS.contains(&ext.as_str()) && !args.id.starts_with('\0') {
-            let data = std::fs::read(path).with_context(|| format!("reading asset {path}"))?;
+        if ASSET_EXTS.contains(&ext.as_str()) {
+            let data = read_inside(inside, Path::new(path))?;
             let url = if data.len() < INLINE_LIMIT
                 && !matches!(ext.as_str(), "woff" | "woff2" | "ttf" | "otf" | "eot")
                 && !args.id.contains("?url")
@@ -367,8 +404,7 @@ impl Plugin for LazyInstallPlugin {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let name = format!("assets/{stem}-{}.{ext}", short_hash(&data));
-                std::fs::create_dir_all(self.out_dir.join("assets"))?;
-                std::fs::write(self.out_dir.join(&name), &data)?;
+                write_out(&self.out, &name, &data)?;
                 format!("{}/{name}", self.base.trim_end_matches('/'))
             };
             return Ok(Some(HookLoadOutput {
@@ -384,7 +420,7 @@ impl Plugin for LazyInstallPlugin {
                     args.id
                 );
             }
-            let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+            let text = text_inside(inside, Path::new(path))?;
             self.css.lock().unwrap().insert(args.id.to_string(), text);
             return Ok(Some(HookLoadOutput {
                 code: "export {};".into(),
@@ -393,11 +429,16 @@ impl Plugin for LazyInstallPlugin {
                 ..Default::default()
             }));
         }
-        Ok(None)
-    }
-
-    fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load
+        if args.id.contains('?') {
+            bail!(
+                "refusing to bundle {}: query imports of modules are not supported by the native bundler",
+                args.id
+            );
+        }
+        Ok(Some(HookLoadOutput {
+            code: text_inside(inside, Path::new(path))?.into(),
+            ..Default::default()
+        }))
     }
 }
 
@@ -486,8 +527,12 @@ fn remove_entry_scripts(html: &str, entries: &[String]) -> String {
 
 pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
     let start = Instant::now();
-    let html_path = input.root.join("index.html");
-    let html = std::fs::read_to_string(&html_path).context("reading index.html")?;
+    let inside = Inside::new(&input.root)?;
+    let html = inside
+        .read(Path::new("index.html"))
+        .map_err(|_| anyhow!("index.html is missing or resolves outside the app directory"))
+        .and_then(|data| String::from_utf8(data).context("index.html is not valid UTF-8"))
+        .context("reading index.html")?;
     let entries = html_entries(&html);
     if entries.is_empty() {
         bail!("index.html has no module script entry");
@@ -500,7 +545,7 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
     let lazy = Arc::new(LazyPackages {
         started: Instant::now(),
         root: input.root.clone(),
-        inside: Inside::new(&input.root)?,
+        inside,
         by_path,
         fetcher: input.fetcher.clone(),
         cells: Mutex::new(HashMap::new()),
@@ -511,13 +556,17 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
         }),
     });
     for l in &input.plan.links {
-        let dest = input.root.join(&l.path);
-        if let Some(parent) = dest.parent() {
-            lazy.inside.dir(parent)?;
-        }
-        let _ = std::fs::remove_file(&dest);
-        let _ = std::os::unix::fs::symlink(&l.target, &dest);
+        let (parent, name) = l.path.rsplit_once('/').unwrap_or(("", &l.path));
+        let _ = lazy.inside.dir(Path::new(parent))?.symlink(&l.target, name);
     }
+    let out = match input.out_dir.strip_prefix(&input.root) {
+        Ok(rel) => lazy.inside.top().create_dir_all(rel),
+        Err(_) => Dir::create(&input.out_dir),
+    }
+    .with_context(|| format!("opening the output directory {}", input.out_dir.display()))?;
+    out.create_dir_all("assets")
+        .context("creating assets in the output directory")?;
+    let out = Arc::new(out);
     let mut defines: Vec<(String, String)> = vec![
         ("process.env.NODE_ENV".into(), "\"production\"".into()),
         ("import.meta.env.MODE".into(), "\"production\"".into()),
@@ -570,14 +619,26 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
         ..Default::default()
     };
     let css_map: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let refused: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let plugin = rolldown::plugin::__inner::Pluginable::new_shared(LazyInstallPlugin {
         lazy: lazy.clone(),
         css: css_map.clone(),
         base: input.base.clone(),
-        out_dir: input.out_dir.clone(),
+        out: out.clone(),
+        refused: refused.clone(),
     });
     let mut bundler = Bundler::with_plugins(options, vec![plugin]).map_err(|e| anyhow!("{e:?}"))?;
-    let output = bundler.write().await.map_err(|e| anyhow!("bundling failed: {e:?}"))?;
+    let output = bundler.generate().await.map_err(|e| {
+        let reasons = refused.lock().unwrap().join("; ");
+        let sep = if reasons.is_empty() { "" } else { ": " };
+        anyhow!("bundling failed: {e}{sep}{reasons}")
+    })?;
+    for o in &output.assets {
+        match o {
+            rolldown_common::Output::Chunk(c) => write_out(&out, &c.filename, c.code.as_bytes())?,
+            rolldown_common::Output::Asset(a) => write_out(&out, &a.filename, a.source.as_bytes())?,
+        }
+    }
     let mut entry_js = None;
     let mut css = Vec::new();
     let mut chunks: Vec<&Arc<rolldown_common::OutputChunk>> = Vec::new();
@@ -619,7 +680,7 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
                 &lazy.inside,
                 &path,
                 &css_contents[id],
-                &input.out_dir,
+                &out,
                 &input.base,
                 &mut copied,
                 0,
@@ -627,8 +688,7 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
         }
         let hash = short_hash(combined.as_bytes());
         let name = format!("assets/index-{hash}.css");
-        std::fs::create_dir_all(input.out_dir.join("assets"))?;
-        std::fs::write(input.out_dir.join(&name), &combined)?;
+        write_out(&out, &name, combined.as_bytes())?;
         css.push(name);
     }
     let entry_js = entry_js.ok_or_else(|| anyhow!("bundle produced no entry chunk"))?;
@@ -644,10 +704,10 @@ pub async fn build_spa(input: SpaInput) -> Result<SpaOutput> {
         Some(i) => out_html.insert_str(i, &format!("  {head}\n  ")),
         None => out_html = format!("{head}\n{out_html}"),
     }
-    std::fs::write(input.out_dir.join("index.html"), out_html)?;
+    write_out(&out, "index.html", out_html.as_bytes())?;
     let public = input.root.join("public");
     if public.is_dir() {
-        copy_dir(&lazy.inside, &public, &input.out_dir, 0)?;
+        copy_dir(&lazy.inside, &public, &out, 0)?;
     }
     let stats = lazy.stats.lock().unwrap().clone();
     Ok(SpaOutput {
@@ -672,7 +732,7 @@ fn process_css(
     inside: &Inside,
     path: &Path,
     text: &str,
-    out_dir: &Path,
+    out: &Dir,
     base: &str,
     copied: &mut HashMap<PathBuf, String>,
     depth: usize,
@@ -713,15 +773,8 @@ fn process_css(
                     continue;
                 }
                 let target = dir.join(&imp.url);
-                if !inside.contains(&target) {
-                    bail!(
-                        "@import {} from {filename} is missing or resolves outside the app directory",
-                        imp.url
-                    );
-                }
-                let t =
-                    std::fs::read_to_string(&target).with_context(|| format!("@import {} from {filename}", imp.url))?;
-                prefix.push_str(&process_css(inside, &target, &t, out_dir, base, copied, depth + 1)?);
+                let t = text_inside(inside, &target).with_context(|| format!("@import {} from {filename}", imp.url))?;
+                prefix.push_str(&process_css(inside, &target, &t, out, base, copied, depth + 1)?);
             }
             Dependency::Url(u) => {
                 let url = u.url.clone();
@@ -738,10 +791,8 @@ fn process_css(
                     match copied.get(&src) {
                         Some(r) => r.clone(),
                         None => {
-                            if !inside.contains(&src) {
-                                bail!("url({url}) in {filename} is missing or resolves outside the app directory");
-                            }
-                            let data = std::fs::read(&src).with_context(|| format!("url({url}) in {filename}"))?;
+                            let data =
+                                read_inside(inside, &src).with_context(|| format!("url({url}) in {filename}"))?;
                             let stem = src
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
@@ -751,8 +802,7 @@ fn process_css(
                                 .map(|s| format!(".{}", s.to_string_lossy()))
                                 .unwrap_or_default();
                             let name = format!("assets/{stem}-{}{ext}", short_hash(&data));
-                            std::fs::create_dir_all(out_dir.join("assets"))?;
-                            std::fs::write(out_dir.join(&name), &data)?;
+                            write_out(out, &name, &data)?;
                             let r = format!("{}/{name}", base.trim_end_matches('/'));
                             copied.insert(src.clone(), r.clone());
                             r
@@ -766,32 +816,39 @@ fn process_css(
     Ok(format!("{prefix}{code}"))
 }
 
-fn copy_dir(inside: &Inside, from: &Path, to: &Path, depth: usize) -> Result<()> {
+fn copy_dir(inside: &Inside, from: &Path, to: &Dir, depth: usize) -> Result<()> {
     if depth > 32 {
         bail!("{} is nested too deep (symlink loop?)", from.display());
     }
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let p = e.path();
-        if !inside.contains(&p) {
-            bail!("{} is a broken link or points outside the app directory", p.display());
-        }
-        let t = to.join(e.file_name());
+    let broken = |p: &Path| anyhow!("{} is a broken link or points outside the app directory", p.display());
+    let dir = inside.existing_dir(from).map_err(|_| broken(from))?;
+    for name in dir.entries()? {
+        let p = from.join(&name);
         if p.is_dir() {
-            copy_dir(inside, &p, &t, depth + 1)?;
+            let below = to
+                .create_dir_all(&name)
+                .with_context(|| format!("creating {} in the output directory", p.display()))?;
+            copy_dir(inside, &p, &below, depth + 1)?;
         } else {
-            std::fs::copy(&p, &t)?;
+            let mut file = inside.open_file(&p).map_err(|_| broken(&p))?;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            let mut copy = to
+                .create_file(&name, mode)
+                .with_context(|| format!("writing {} to the output directory", p.display()))?;
+            std::io::copy(&mut file, &mut copy)?;
         }
     }
     Ok(())
 }
 
 pub fn simple_vite_config(root: &Path) -> bool {
-    let cfg = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts"]
-        .iter()
-        .find_map(|f| std::fs::read_to_string(root.join(f)).ok());
-    let Some(cfg) = cfg else { return true };
+    let names = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts"];
+    let Some(name) = names.iter().find(|f| root.join(f).symlink_metadata().is_ok()) else {
+        return true;
+    };
+    let Ok(cfg) = Root::open(root).and_then(|app| app.read_to_string(name)) else {
+        return false;
+    };
     let mut imports: Vec<String> = Vec::new();
     for line in cfg.lines() {
         let l = line.trim();
@@ -866,9 +923,11 @@ mod tests {
         std::fs::write(base.join("secret.png"), "s").unwrap();
         std::os::unix::fs::symlink(base.join("secret.png"), root.join("public/x.png")).unwrap();
         let inside = Inside::new(&root).unwrap();
-        let out = root.join("dist");
+        let out_path = root.join("dist");
+        let out = Dir::create(&out_path).unwrap();
+        out.create_dir_all("assets").unwrap();
         assert!(copy_dir(&inside, &root.join("public"), &out, 0).is_err());
-        assert!(!out.join("x.png").exists());
+        assert!(!out_path.join("x.png").exists());
         let mut copied = HashMap::new();
         assert!(
             process_css(
@@ -898,5 +957,189 @@ mod tests {
         std::os::unix::fs::symlink(&root, root.join("public/loop")).unwrap();
         assert!(copy_dir(&inside, &root.join("public"), &out, 0).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct App {
+        tmp: tempfile::TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn app(files: &[(&str, &str)]) -> App {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("app"), tmp.path().join("outside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "TOP-SECRET-TOKEN").unwrap();
+        std::fs::write(outside.join("secret.json"), r#"{"token":"TOP-SECRET-TOKEN"}"#).unwrap();
+        for (rel, data) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        App { tmp, root, outside }
+    }
+
+    async fn build(app: &App) -> Result<SpaOutput> {
+        let store = Arc::new(layerpack_store::Store::open(app.tmp.path().join("store")).unwrap());
+        build_spa(SpaInput {
+            root: app.root.clone(),
+            out_dir: app.root.join("dist"),
+            plan: Arc::new(InstallPlan::default()),
+            fetcher: Fetcher::new(store, 4).unwrap(),
+            base: "/".into(),
+            env: BTreeMap::new(),
+        })
+        .await
+    }
+
+    fn output(dir: &Path) -> String {
+        let mut all = String::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return all;
+        };
+        for e in entries.flatten() {
+            if e.file_type().unwrap().is_dir() {
+                all.push_str(&output(&e.path()));
+            } else if let Ok(data) = std::fs::read(e.path()) {
+                all.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        all
+    }
+
+    const INDEX: &str = r#"<html><head><script type="module" src="/src/main.js"></script></head><body></body></html>"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_in_a_module_id_cannot_reach_files_outside_the_app() {
+        use std::os::unix::fs::symlink;
+        let a = app(&[
+            ("index.html", INDEX),
+            (
+                "src/main.js",
+                "import leak from './a.js?/../x.txt';\nimport one from './a.js';\ndocument.title = leak + one;\n",
+            ),
+            ("src/a.js", "export default 'one';\n"),
+            ("src/a.js?/placeholder", ""),
+        ]);
+        symlink(a.outside.join("secret.txt"), a.root.join("src/x.txt")).unwrap();
+        let err = build(&a).await.err().expect("the build must fail");
+        assert!(format!("{err:#}").contains("refusing to bundle"), "{err:#}");
+        assert!(!output(&a.root.join("dist")).contains("TOP-SECRET-TOKEN"));
+
+        let json = "import leak from './a.js?/../../../outside/secret.json';\ndocument.title = leak.token;\n";
+        std::fs::write(a.root.join("src/main.js"), json).unwrap();
+        assert!(build(&a).await.is_err());
+        assert!(!output(&a.root.join("dist")).contains("TOP-SECRET-TOKEN"));
+
+        std::fs::create_dir_all(a.root.join("src/a.js#")).unwrap();
+        let fragment = "import leak from './a.js#/../x.txt';\ndocument.title = leak;\n";
+        std::fs::write(a.root.join("src/main.js"), fragment).unwrap();
+        assert!(build(&a).await.is_err());
+        assert!(!output(&a.root.join("dist")).contains("TOP-SECRET-TOKEN"));
+
+        std::fs::write(
+            a.root.join("src/main.js"),
+            "import leak from './x.txt';\ndocument.title = leak;\n",
+        )
+        .unwrap();
+        assert!(build(&a).await.is_err());
+        assert!(!output(&a.root.join("dist")).contains("TOP-SECRET-TOKEN"));
+
+        std::fs::write(
+            a.root.join("src/main.js"),
+            "import one from './a.js';\ndocument.title = one;\n",
+        )
+        .unwrap();
+        build(&a).await.unwrap();
+        assert!(output(&a.root.join("dist")).contains("one"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_output_directory_is_written_without_following_links() {
+        use std::os::unix::fs::symlink;
+        let a = app(&[
+            ("index.html", INDEX),
+            (
+                "src/main.js",
+                "import './style.css';\nimport logo from './logo.svg?url';\nimport data from './data.json';\nimport { join } from './helper.js';\ndocument.title = join(logo, data.name);\n",
+            ),
+            ("src/helper.js", "export function join(a, b) { return a + b; }\n"),
+            ("src/style.css", "body { background: url(./bg.png); }\n"),
+            ("src/bg.png", "not really a png"),
+            ("src/logo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            ("src/data.json", r#"{"name":"from-json"}"#),
+            ("public/favicon.ico", "icon"),
+            ("public/sub/robots.txt", "User-agent: *"),
+        ]);
+        let dist = a.root.join("dist");
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        symlink(a.outside.join("index.html"), dist.join("index.html")).unwrap();
+        symlink(a.outside.join("secret.txt"), dist.join("favicon.ico")).unwrap();
+        let res = build(&a).await.unwrap();
+        assert!(res.files >= 2);
+        assert_eq!(
+            std::fs::read_to_string(a.outside.join("secret.txt")).unwrap(),
+            "TOP-SECRET-TOKEN"
+        );
+        assert_eq!(std::fs::read_dir(&a.outside).unwrap().count(), 2);
+        let html = std::fs::read_to_string(dist.join("index.html")).unwrap();
+        assert!(std::fs::symlink_metadata(dist.join("index.html")).unwrap().is_file());
+        assert!(html.contains("/assets/index-") && html.contains(".css"), "{html}");
+        assert_eq!(std::fs::read(dist.join("favicon.ico")).unwrap(), b"icon");
+        assert!(std::fs::symlink_metadata(dist.join("favicon.ico")).unwrap().is_file());
+        assert_eq!(std::fs::read(dist.join("sub/robots.txt")).unwrap(), b"User-agent: *");
+        let names: Vec<String> = std::fs::read_dir(dist.join("assets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for ext in [".js", ".css", ".png", ".svg"] {
+            assert!(names.iter().any(|n| n.ends_with(ext)), "{ext} in {names:?}");
+        }
+        assert!(output(&dist).contains("from-json"));
+
+        std::fs::remove_dir_all(dist.join("sub")).unwrap();
+        symlink(&a.outside, dist.join("sub")).unwrap();
+        assert!(build(&a).await.is_err());
+        assert!(!a.outside.join("robots.txt").exists());
+        std::fs::remove_file(dist.join("sub")).unwrap();
+
+        std::fs::remove_dir_all(dist.join("assets")).unwrap();
+        symlink(&a.outside, dist.join("assets")).unwrap();
+        assert!(build(&a).await.is_err());
+        assert_eq!(std::fs::read_dir(&a.outside).unwrap().count(), 2);
+
+        std::fs::remove_dir_all(&dist).unwrap();
+        symlink(&a.outside, &dist).unwrap();
+        assert!(build(&a).await.is_err());
+        assert_eq!(std::fs::read_dir(&a.outside).unwrap().count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn index_html_and_the_vite_config_are_read_inside_the_app() {
+        use std::os::unix::fs::symlink;
+        let a = app(&[("src/main.js", "document.title = 'x';\n")]);
+        std::fs::write(a.outside.join("index.html"), INDEX).unwrap();
+        symlink(a.outside.join("index.html"), a.root.join("index.html")).unwrap();
+        let err = build(&a).await.err().expect("the build must fail");
+        assert!(format!("{err:#}").contains("reading index.html"), "{err:#}");
+        assert!(!a.root.join("dist/index.html").exists());
+
+        assert!(simple_vite_config(&a.root));
+        std::fs::write(
+            a.outside.join("vite.config.ts"),
+            "import { defineConfig } from 'vite'\n",
+        )
+        .unwrap();
+        symlink(a.outside.join("vite.config.ts"), a.root.join("vite.config.ts")).unwrap();
+        assert!(!simple_vite_config(&a.root));
+        std::fs::remove_file(a.root.join("vite.config.ts")).unwrap();
+        std::fs::write(a.root.join("vite.config.ts"), "import { defineConfig } from 'vite'\n").unwrap();
+        assert!(simple_vite_config(&a.root));
+        std::fs::write(
+            a.root.join("vite.config.ts"),
+            "import legacy from '@vitejs/plugin-legacy'\n",
+        )
+        .unwrap();
+        assert!(!simple_vite_config(&a.root));
     }
 }

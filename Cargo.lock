@@ -1325,11 +1325,13 @@ dependencies = [
  "layerpack-fetch",
  "layerpack-npm",
  "layerpack-oci",
+ "layerpack-store",
  "lightningcss",
  "rolldown",
  "rolldown_common",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
 ]
 
@@ -1341,12 +1343,14 @@ dependencies = [
  "flate2",
  "futures",
  "layerpack-fetch",
+ "layerpack-oci",
  "layerpack-store",
  "layerpack-toolchain",
  "liblzma",
  "reqwest",
  "serde",
  "tempfile",
+ "tokio",
  "toml",
 ]
 
@@ -1418,6 +1422,7 @@ dependencies = [
  "hex",
  "layerpack-events",
  "layerpack-fetch",
+ "layerpack-store",
  "sha2",
  "tempfile",
  "tokio",

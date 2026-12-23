@@ -1,5 +1,6 @@
 use crate::tar::{Kind, TarReader};
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -50,23 +51,35 @@ pub fn open_layer(path: &Path, media_type: &str) -> Result<Box<dyn Read>> {
 
 /// Unpacks an image layer for use as an overlay lowerdir: OCI whiteouts become overlay ones.
 pub fn unpack_for_overlay<R: Read>(reader: R, dest: &Path) -> Result<u64> {
-    unpack(reader, dest, true, MAX_UNPACKED)
+    unpack(reader, dest, true, MAX_UNPACKED, MAX_ENTRIES)
 }
 
 /// Unpacks a tar as plain files: `.wh.*` names are ordinary files (e.g. inside an app cache).
 pub fn unpack_plain<R: Read>(reader: R, dest: &Path) -> Result<u64> {
-    unpack(reader, dest, false, MAX_UNPACKED)
+    unpack(reader, dest, false, MAX_UNPACKED, MAX_ENTRIES)
 }
 
 /// Bytes one archive may unpack to, so a compression bomb fails before it fills the disk. The
 /// largest layers of public images (CUDA devel, PyTorch) unpack to a few GiB, a whole
 /// `dotnet/sdk` or `ruby` image to 1-2 GiB.
 const MAX_UNPACKED: u64 = 32 << 30;
+const MAX_ENTRIES: u64 = 2_000_000;
 
-fn unpack<R: Read>(reader: R, dest: &Path, whiteouts: bool, limit: u64) -> Result<u64> {
+fn remember_dir(modes: &mut Vec<(PathBuf, u32)>, index: &mut HashMap<PathBuf, usize>, path: &Path, mode: u32) {
+    match index.get(path) {
+        Some(&i) => modes[i].1 = mode,
+        None => {
+            index.insert(path.to_path_buf(), modes.len());
+            modes.push((path.to_path_buf(), mode));
+        }
+    }
+}
+
+fn unpack<R: Read>(reader: R, dest: &Path, whiteouts: bool, limit: u64, max_entries: u64) -> Result<u64> {
     std::fs::create_dir_all(dest)?;
     let mut tr = TarReader::new(BufReader::with_capacity(256 * 1024, reader));
     let mut total = 0u64;
+    let mut entries = 0u64;
     let within_limit = |total: u64| {
         if total > limit {
             bail!("archive unpacks to more than {limit} bytes");
@@ -75,11 +88,16 @@ fn unpack<R: Read>(reader: R, dest: &Path, whiteouts: bool, limit: u64) -> Resul
     };
     let mut buf = vec![0u8; 256 * 1024];
     let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut dir_index: HashMap<PathBuf, usize> = HashMap::new();
     // Parent directory of the last entry, checked by `symlinked_ancestor` and created by us: most
     // entries share it, which saves an lstat per path component. Only entries directly inside it
     // reuse it, and those change its children, never it or its ancestors.
     let mut verified: Option<PathBuf> = None;
     while let Some(e) = tr.next_entry()? {
+        entries += 1;
+        if entries > max_entries {
+            bail!("archive has more than {max_entries} entries");
+        }
         let Some(path) = safe_join(dest, &e.path) else { continue };
         let known_parent = path.parent().is_some() && path.parent() == verified.as_deref();
         if (!known_parent && symlinked_ancestor(dest, &path)) || (path == dest && e.kind != Kind::Dir) {
@@ -128,7 +146,7 @@ fn unpack<R: Read>(reader: R, dest: &Path, whiteouts: bool, limit: u64) -> Resul
         match e.kind {
             Kind::Dir => {
                 std::fs::create_dir_all(&path)?;
-                dir_modes.push((path.clone(), e.mode));
+                remember_dir(&mut dir_modes, &mut dir_index, &path, e.mode);
                 let p = cstr(&path);
                 unsafe {
                     libc::lchown(p.as_ptr(), e.uid, e.gid);
@@ -282,10 +300,43 @@ mod tests {
         tw.file_bytes("a", 0o644, &[b'a'; 10]).unwrap();
         tw.file_bytes("b", 0o644, &[b'b'; 10]).unwrap();
         let data = tw.finish().unwrap();
-        assert_eq!(unpack(std::io::Cursor::new(&data), &base, true, 20).unwrap(), 20);
-        let err = unpack(std::io::Cursor::new(&data), &base.join("capped"), true, 15).unwrap_err();
+        assert_eq!(unpack(std::io::Cursor::new(&data), &base, true, 20, 2).unwrap(), 20);
+        let err = unpack(std::io::Cursor::new(&data), &base.join("capped"), true, 15, 2).unwrap_err();
         assert!(err.to_string().contains("more than 15 bytes"), "{err}");
         assert!(!base.join("capped/b").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archives_with_too_many_entries_stop_unpacking() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tw = TarWriter::new(Vec::new());
+        for i in 0..5 {
+            tw.dir("d", 0o700 + i).unwrap();
+        }
+        tw.dir("d", 0o750).unwrap();
+        tw.file_bytes("d/a", 0o644, b"a").unwrap();
+        tw.symlink("d/l", "a").unwrap();
+        let data = tw.finish().unwrap();
+        let dest = base.path().join("ok");
+        unpack(std::io::Cursor::new(&data), &dest, false, 10, 8).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dest.join("d")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        let capped = base.path().join("capped");
+        let err = unpack(std::io::Cursor::new(&data), &capped, false, 10, 7).unwrap_err();
+        assert!(err.to_string().contains("more than 7 entries"), "{err}");
+        assert!(!capped.join("d/l").exists());
+    }
+
+    #[test]
+    fn repeated_directory_entries_are_remembered_once() {
+        let mut modes: Vec<(PathBuf, u32)> = Vec::new();
+        let mut index: HashMap<PathBuf, usize> = HashMap::new();
+        for mode in [0o700, 0o755, 0o711] {
+            remember_dir(&mut modes, &mut index, Path::new("/x/d"), mode);
+        }
+        remember_dir(&mut modes, &mut index, Path::new("/x/e"), 0o700);
+        assert_eq!(modes, [(PathBuf::from("/x/d"), 0o711), (PathBuf::from("/x/e"), 0o700)]);
     }
 }

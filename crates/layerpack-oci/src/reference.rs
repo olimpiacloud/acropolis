@@ -7,6 +7,7 @@ pub struct Reference {
     pub repository: String,
     pub tag: Option<String>,
     pub digest: Option<String>,
+    pub anonymous: bool,
 }
 
 impl Reference {
@@ -53,7 +54,28 @@ impl Reference {
             repository,
             tag,
             digest,
+            anonymous: false,
         })
+    }
+
+    pub fn parse_untrusted(s: &str, allow_private: bool) -> Result<Self> {
+        let r = Reference {
+            anonymous: true,
+            ..Self::parse(s)?
+        };
+        if !allow_private && (r.insecure() || layerpack_fetch::private_host(r.host())) {
+            bail!(
+                "image {r} points at a private or link-local address; set LAYERPACK_ALLOW_PRIVATE_REGISTRY=1 if this registry is intended"
+            );
+        }
+        Ok(r)
+    }
+
+    pub fn host(&self) -> &str {
+        match self.registry.rfind(':') {
+            Some(i) if !self.registry[i..].contains(']') => &self.registry[..i],
+            _ => &self.registry,
+        }
     }
 
     pub fn api_host(&self) -> &str {
@@ -76,7 +98,7 @@ impl Reference {
     }
 
     pub fn insecure(&self) -> bool {
-        let host = self.registry.split(':').next().unwrap_or("");
+        let host = self.host();
         host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost") || host == "[::1]"
     }
 }
@@ -144,6 +166,38 @@ mod tests {
         assert_eq!(r.tag.as_deref(), Some("1.0"));
         assert_eq!(Reference::parse(&r.to_string()).unwrap(), r);
         assert!(Reference::parse("my_org/my__app.v2/web-app---x:v1.2_rc-3").is_ok());
+    }
+
+    #[test]
+    fn references_from_the_repo_stay_public_and_anonymous() {
+        for private in [
+            "localhost:5000/app",
+            "127.0.0.1:5000/app",
+            "[::1]:5000/app",
+            "app.localhost/app",
+            "10.0.0.5/app",
+            "10.0.0.5:5000/app:1",
+            "192.168.1.10:443/app",
+            "169.254.169.254/latest",
+            "[fd00::1]:5000/app",
+            "[::ffff:10.0.0.1]/app",
+            "registry.internal/team/app",
+        ] {
+            let err = Reference::parse_untrusted(private, false).unwrap_err().to_string();
+            assert!(err.contains("private or link-local"), "{private}: {err}");
+            let r = Reference::parse_untrusted(private, true).unwrap();
+            assert!(r.anonymous, "{private}");
+            assert!(!Reference::parse(private).unwrap().anonymous);
+        }
+        for public in ["node:22", "ghcr.io/acme/app:1", "registry.example.com:5000/app"] {
+            let r = Reference::parse_untrusted(public, false).unwrap();
+            assert!(r.anonymous && r.with_digest(DIGEST).anonymous, "{public}");
+            assert_eq!(r.to_string(), Reference::parse(public).unwrap().to_string());
+        }
+        assert_eq!(Reference::parse("[::1]:5000/app").unwrap().host(), "[::1]");
+        assert_eq!(Reference::parse("[::1]/app").unwrap().host(), "[::1]");
+        assert_eq!(Reference::parse("localhost:5000/app").unwrap().host(), "localhost");
+        assert!(Reference::parse("[::1]:5000/app").unwrap().insecure());
     }
 
     #[test]

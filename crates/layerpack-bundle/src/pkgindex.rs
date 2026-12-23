@@ -1,7 +1,6 @@
 use layerpack_npm::install::Inside;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +12,7 @@ pub struct PkgIndex {
 }
 
 pub const EXTENSIONS: &[&str] = &["", ".mjs", ".js", ".jsx", ".ts", ".tsx", ".cjs", ".json"];
+const MAX_MAIN_HOPS: usize = 8;
 
 impl PkgIndex {
     pub fn new(entries: Vec<layerpack_npm::install::TarEntry>) -> Self {
@@ -53,17 +53,13 @@ impl PkgIndex {
         }
         let Some(data) = self.files.get(rel) else { return Ok(()) };
         let dest = pkg_root.join(rel);
-        if let Some(parent) = dest.parent() {
-            inside.dir(parent)?;
-        }
-        let tmp = dest.with_extension(format!("layerpack-tmp-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?
-            .write_all(data)?;
-        std::fs::rename(&tmp, &dest)?;
+        let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+            anyhow::bail!("{rel:?} is not a file path");
+        };
+        let dir = inside.dir(parent)?;
+        let tmp = format!(".{}.layerpack-tmp-{}", name.to_string_lossy(), std::process::id());
+        dir.write(&tmp, data.as_slice(), 0o666)?;
+        dir.rename(&tmp, name)?;
         done.insert(rel.to_string());
         Ok(())
     }
@@ -96,6 +92,10 @@ impl PkgIndex {
     }
 
     pub fn resolve_path(&self, rel: &str) -> Option<String> {
+        self.resolve_path_within(rel, MAX_MAIN_HOPS)
+    }
+
+    fn resolve_path_within(&self, rel: &str, hops: usize) -> Option<String> {
         let rel = normalize(rel)?;
         if let Some(f) = self.file(&rel) {
             return Some(f);
@@ -116,7 +116,9 @@ impl PkgIndex {
                         } else {
                             format!("{rel}/{m}")
                         };
-                        if let Some(f) = self.resolve_path(&target) {
+                        if hops > 0
+                            && let Some(f) = self.resolve_path_within(&target, hops - 1)
+                        {
                             return Some(f);
                         }
                     }
@@ -184,27 +186,33 @@ impl PkgIndex {
     }
 }
 
+fn wildcard<T>(pat: &[T], text: &[T], any: impl Fn(&T) -> bool, same: impl Fn(&T, &T) -> bool) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut retry: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pat.len() && any(&pat[p]) {
+            retry = Some((p, t));
+            p += 1;
+        } else if p < pat.len() && same(&pat[p], &text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((star, from)) = retry {
+            retry = Some((star, from + 1));
+            p = star + 1;
+            t = from + 1;
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(any)
+}
+
 fn glob_path(pat: &str, path: &str) -> bool {
     let p: Vec<&str> = pat.split('/').collect();
     let s: Vec<&str> = path.split('/').collect();
-    fn rec(p: &[&str], s: &[&str]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p[0] == "**" {
-            return rec(&p[1..], s) || (!s.is_empty() && rec(p, &s[1..]));
-        }
-        !s.is_empty() && seg(p[0].as_bytes(), s[0].as_bytes()) && rec(&p[1..], &s[1..])
-    }
-    fn seg(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => seg(&p[1..], s) || (!s.is_empty() && seg(p, &s[1..])),
-            (Some(a), Some(b)) if a == b || *a == b'?' => seg(&p[1..], &s[1..]),
-            _ => false,
-        }
-    }
-    rec(&p, &s)
+    let segment =
+        |p: &&str, s: &&str| wildcard(p.as_bytes(), s.as_bytes(), |c| *c == b'*', |a, b| a == b || *a == b'?');
+    wildcard(&p, &s, |seg| *seg == "**", segment)
 }
 
 pub fn normalize(rel: &str) -> Option<String> {
@@ -300,5 +308,65 @@ mod tests {
         assert!(resolve_exports(&json!({".": "./a.js"}), "./b", &c).is_none());
         assert!(glob_path("**/*.css", "esm/a/b.css"));
         assert_eq!(normalize("a/./b/../c").unwrap(), "a/c");
+    }
+
+    #[test]
+    fn globs_match_like_before_without_backtracking_blowup() {
+        for (pat, path, want) in [
+            ("**/*.css", "a.css", true),
+            ("**/*.css", "a/b/c.css", true),
+            ("**/*.css", "a/b/c.js", false),
+            ("*.css", "a/b.css", false),
+            ("dist/**", "dist", true),
+            ("dist/**", "dist/a/b.js", true),
+            ("dist/**/index.js", "dist/index.js", true),
+            ("dist/**/index.js", "dist/a/b/index.js", true),
+            ("dist/**/index.js", "dist/a/index.jsx", false),
+            ("src/*/x.js", "src/a/x.js", true),
+            ("src/*/x.js", "src/a/b/x.js", false),
+            ("a?c/*.js", "abc/x.js", true),
+            ("a?c/*.js", "ac/x.js", false),
+            ("**/a*b*c", "x/aXXbYYc", true),
+            ("**/a*b*c", "x/aXXcYYb", false),
+            ("**/a/**/b", "a/x/a/y/b", true),
+            ("**", "", true),
+            ("*", "", true),
+            ("", "", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(glob_path(pat, path), want, "{pat} on {path}");
+        }
+        let started = std::time::Instant::now();
+        let deep = format!("{}x", "**/".repeat(40));
+        let path = vec!["a"; 60].join("/");
+        assert!(!glob_path(&deep, &path));
+        let stars = format!("{}b", "*a".repeat(40));
+        assert!(!glob_path(&stars, &"a".repeat(200)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_main_that_points_at_its_own_directory_ends() {
+        let file = |rel: &str, data: &str| layerpack_npm::install::TarEntry {
+            rel: rel.into(),
+            kind: layerpack_oci::tar::Kind::File,
+            mode: 0o644,
+            data: data.as_bytes().to_vec(),
+        };
+        let looping = PkgIndex::new(vec![file("package.json", r#"{"main": "."}"#)]);
+        assert_eq!(looping.resolve_subpath("", &["import"]), None);
+        assert_eq!(looping.resolve_path(""), None);
+        let nested = PkgIndex::new(vec![
+            file("package.json", r#"{"main": "./lib"}"#),
+            file("lib/package.json", r#"{"main": "../lib/./"}"#),
+            file("lib/index.js", ""),
+        ]);
+        assert_eq!(nested.resolve_subpath("", &["import"]).as_deref(), Some("lib/index.js"));
+        let chain = PkgIndex::new(vec![
+            file("package.json", r#"{"module": "./esm"}"#),
+            file("esm/package.json", r#"{"main": "./entry.js"}"#),
+            file("esm/entry.js", ""),
+        ]);
+        assert_eq!(chain.resolve_subpath("", &["import"]).as_deref(), Some("esm/entry.js"));
     }
 }
