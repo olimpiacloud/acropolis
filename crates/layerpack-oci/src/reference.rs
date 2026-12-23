@@ -182,6 +182,12 @@ mod tests {
             "[fd00::1]:5000/app",
             "[::ffff:10.0.0.1]/app",
             "registry.internal/team/app",
+            "127.1:5000/x/y:1",
+            "2130706433:5000/x/y:1",
+            "0x7f.1:5000/x/y:1",
+            "0177.0.0.1:5000/x/y:1",
+            "localhost.:5000/x/y:1",
+            "registry.internal.:5000/team/app",
         ] {
             let err = Reference::parse_untrusted(private, false).unwrap_err().to_string();
             assert!(err.contains("private or link-local"), "{private}: {err}");

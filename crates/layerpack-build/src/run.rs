@@ -3560,6 +3560,8 @@ mod tests {
         assert!(check_fetch_url("GOPROXY", "https://[::ffff:169.254.169.254]/").is_err());
         assert!(check_fetch_url("GOPROXY", "http://proxy.example.com").is_err());
         assert!(check_fetch_url("GOPROXY", "https://proxy.golang.org").is_ok());
+        assert!(check_fetch_url("GOPROXY", "https://localhost./").is_err());
+        assert!(check_fetch_url("GOPROXY", "https://proxy.internal.:8443/").is_err());
     }
 
     #[test]

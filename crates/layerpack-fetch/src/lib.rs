@@ -542,9 +542,15 @@ pub fn private_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// `private_ip` literals (bracketed IPv6 accepted) and names that resolve locally by convention.
+/// `private_ip` literals (bracketed IPv6 accepted) and names that resolve locally by convention. The host is read
+/// the way the HTTP client reads it: `127.1`, `2130706433` and `0x7f.1` are 127.0.0.1, and a trailing dot is dropped.
 pub fn private_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let as_sent = reqwest::Url::parse(&format!("https://{host}/"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let h = as_sent.as_deref().unwrap_or(host);
+    let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let h = h.strip_suffix('.').unwrap_or(&h);
     if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".internal") {
         return true;
     }
@@ -796,6 +802,24 @@ mod tests {
         }
         assert!(private_host("[::1]") && private_host("LOCALHOST") && private_host("metadata.google.internal"));
         assert!(!private_host("registry.npmjs.org"));
+        for spelled in [
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.0.0.1.",
+            "10.1",
+            "localhost.",
+            "LocalHost.",
+            "app.localhost.",
+            "metadata.google.internal.",
+        ] {
+            assert!(private_host(spelled), "{spelled}");
+        }
+        for public in ["registry.npmjs.org.", "8.8.8.8.", "134744072", "ghcr.io"] {
+            assert!(!private_host(public), "{public}");
+        }
     }
 
     #[test]
