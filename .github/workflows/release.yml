@@ -251,9 +251,16 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           FORCE: ${{ inputs.force }}
         run: |
-          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
-            echo "::error::$IMAGE:$VERSION is already published: run again with force to replace it"
-            exit 1
+          if [ "$FORCE" != true ]; then
+            if lookup=$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1 > /dev/null); then
+              echo "::error::$IMAGE:$VERSION is already published: run again with force to replace it"
+              exit 1
+            fi
+            if [ "${lookup##*$'\n'}" != "ERROR: $IMAGE:$VERSION: not found" ]; then
+              printf '%s\n' "$lookup"
+              echo "::error::the lookup of $IMAGE:$VERSION failed, so it is not known whether that version is published: run again (force skips this check and replaces the version)"
+              exit 1
+            fi
           fi
           refs=()
           for digest in *; do refs+=("$IMAGE@sha256:$digest"); done
