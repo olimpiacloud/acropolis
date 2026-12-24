@@ -83,8 +83,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.tag.outputs.sha }}
+          ref: ${{ needs.tag.outputs.tag }}
           persist-credentials: false
+      - name: The tag still names the commit that was checked
+        env:
+          SHA: ${{ needs.tag.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
@@ -161,8 +165,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.tag.outputs.sha }}
+          ref: ${{ needs.tag.outputs.tag }}
           persist-credentials: false
+      - name: The tag still names the commit that was checked
+        env:
+          SHA: ${{ needs.tag.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
       # Only for the labels and manifest annotations: the tags go on the index.
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
