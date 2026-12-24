@@ -40,7 +40,7 @@ The order in which it looks for providers is Railpack's. An app with a `go.mod` 
 
 ## Caches
 
-Everything Layerpack keeps is in one folder, the **home**: `~/.cache/layerpack`, or what `--home` says. It has the toolchains and packages, shared by all the apps, and a cache per app with its compiled code. System packages that only the image needs are kept there for up to a week, so that updates reach your image.
+Everything Layerpack keeps is in one folder, the **home**: `~/.cache/layerpack`, or what `--home` says. It has the toolchains and packages, shared by all the apps, and a cache per app with its compiled code. System packages, for the build or for the image, are kept there for up to a week, so that updates reach your image. A step you add in `layerpack.json` is kept until [something it reads changes](/configuration#your-own-steps).
 
 On a machine that starts empty, `layerpack cache` takes an app's cache in and out as a file. See [Usage](/usage#keep-the-cache-between-machines).
 

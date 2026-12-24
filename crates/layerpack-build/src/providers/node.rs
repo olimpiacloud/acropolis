@@ -1494,9 +1494,6 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
             if network {
                 b.plan.warnings.push("the build step runs with network access like docker build; set LAYERPACK_HERMETIC_BUILD=1 to run it without network".into());
             }
-            if let Some(pkgs) = build_apt_packages(env) {
-                b.fact("build-apt-packages", pkgs);
-            }
             let scripts_use_bun = app
                 .package_json
                 .get("scripts")
@@ -1525,15 +1522,16 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                 "build",
                 format!("run {build_cmd}"),
                 match build_apt_packages(env) {
-                    Some(pkgs) => {
+                    Some(_) => {
                         let mut env = run_env;
-                        env.insert("PATH".into(), "/app/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+                        env.insert(
+                            "PATH".into(),
+                            "/app/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                                .into(),
+                        );
                         Action::ImageRun {
                             image: base_image.clone().unwrap_or_else(|| "node:lts-bookworm-slim".into()),
-                            commands: vec![
-                                format!("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {pkgs} >/dev/null"),
-                                build_cmd.clone(),
-                            ],
+                            commands: vec![build_cmd.clone()],
                             env,
                             network: true,
                             mount_app: true,
@@ -1542,7 +1540,12 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                             lowers: vec![],
                         }
                     }
-                    None => Action::Run { argv: vec!["/bin/sh".into(), "-c".into(), build_cmd.clone()], env: run_env, network, cwd: ".".into() },
+                    None => Action::Run {
+                        argv: vec!["/bin/sh".into(), "-c".into(), build_cmd.clone()],
+                        env: run_env,
+                        network,
+                        cwd: ".".into(),
+                    },
                 },
                 &build_deps,
             );

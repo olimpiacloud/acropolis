@@ -79,6 +79,8 @@ layerpack cache export cache.tar.zst
 
 Use the same key and the same user for the three commands. If the import fails, the build works without it.
 
+Import only a cache written by builds of code you trust: what is in it can end up in the next image. A cache written by the build of a pull request from a fork is not one to import into the build of your main branch.
+
 ## Free disk space
 
 ```bash

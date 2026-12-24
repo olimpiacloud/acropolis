@@ -144,6 +144,15 @@ fn image_run(
     }
 }
 
+const PROXY: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
 pub fn apply_build_apt(plan: &mut Plan, env: &Env, needed_by_custom: bool) -> Result<Option<String>> {
     let Some(pkgs) = crate::providers::node::build_apt_packages(env) else {
         return Ok(None);
@@ -170,10 +179,15 @@ pub fn apply_build_apt(plan: &mut Plan, env: &Env, needed_by_custom: bool) -> Re
         "{}; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {pkgs} >/dev/null && rm -rf /var/lib/apt/lists/*",
         crate::providers::ruby::APT_ARCHIVE_FIX
     );
+    let proxy: BTreeMap<String, String> = PROXY
+        .iter()
+        .filter(|name| env.vars.contains_key(**name))
+        .map(|name| (name.to_string(), format!("{{env:{name}}}")))
+        .collect();
     let s = step(
         &id,
         format!("apt-get install {pkgs} (build only)"),
-        image_run(image.clone(), vec![cmd], BTreeMap::new(), false, vec![], vec![]),
+        image_run(image.clone(), vec![cmd], proxy, false, vec![], vec![]),
         deps,
     );
     let idx = plan
@@ -323,6 +337,78 @@ pub fn apply_packages(plan: &mut Plan, env: &Env) -> Option<String> {
     Some(id)
 }
 
+fn local_path(p: &str) -> &str {
+    let p = p.trim_start_matches("./").trim_end_matches('/');
+    if p == "." { "" } else { p }
+}
+
+#[derive(Default)]
+struct StepInputs {
+    tree: bool,
+    local: Option<(Vec<String>, Vec<String>)>,
+    steps: Vec<String>,
+}
+
+impl StepInputs {
+    fn add_local(&mut self, include: Vec<String>, exclude: Vec<String>) {
+        let whole = include.is_empty() || include.iter().any(|p| local_path(p).is_empty());
+        let (all, skip) = self.local.get_or_insert_with(|| (include.clone(), Vec::new()));
+        if whole || all.is_empty() {
+            all.clear();
+        } else {
+            for p in include {
+                if !all.contains(&p) {
+                    all.push(p);
+                }
+            }
+        }
+        skip.extend(exclude);
+    }
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+fn step_inputs(name: &str, cfg: &Value, custom: &[&str], warnings: &mut Vec<String>) -> StepInputs {
+    let mut inputs = StepInputs::default();
+    for input in cfg.get("inputs").and_then(|v| v.as_array()).into_iter().flatten() {
+        if input.get("local").and_then(|v| v.as_bool()).unwrap_or(false) {
+            inputs.add_local(strings(input.get("include")), strings(input.get("exclude")));
+        } else if let Some(from) = input.get("step").and_then(|v| v.as_str()) {
+            if from == name {
+                continue;
+            }
+            if custom.contains(&from) {
+                inputs.steps.push(from.to_string());
+            } else if !matches!(from, "packages:mise" | "packages" | "mise") {
+                inputs.tree = true;
+            }
+        } else if let Some(image) = input.get("image").and_then(|v| v.as_str()) {
+            warnings.push(format!(
+                "step {name:?}: the input from image {image} is ignored, a step takes files of the app or of other steps"
+            ));
+        }
+    }
+    for c in cfg.get("commands").and_then(|v| v.as_array()).into_iter().flatten() {
+        if let Some(src) = c.get("src").and_then(|v| v.as_str())
+            && c.get("dest").is_some()
+        {
+            let literal = src.chars().fold(String::new(), |mut name, c| {
+                if matches!(c, '*' | '?' | '[' | '\\') {
+                    name.push('\\');
+                }
+                name.push(c);
+                name
+            });
+            inputs.add_local(vec![literal], Vec::new());
+        }
+    }
+    inputs
+}
+
 fn translate_commands(cmds: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     for c in cmds {
@@ -338,9 +424,11 @@ fn translate_commands(cmds: &[Value]) -> Vec<String> {
                     m.get("src").and_then(|v| v.as_str()),
                     m.get("dest").and_then(|v| v.as_str()),
                 ) {
-                    let src = src.trim_start_matches("./");
-                    let dest = dest.trim_start_matches("./");
-                    if !matches!(src, "." | "") || !matches!(dest, "." | "") {
+                    let src = local_path(src);
+                    let dest = local_path(dest);
+                    if src != dest {
+                        let src = if src.is_empty() { "." } else { src };
+                        let dest = if dest.is_empty() { "." } else { dest };
                         out.push(format!(
                             "mkdir -p \"$(dirname '{dest}')\" && cp -a '/app/{src}' '{dest}'"
                         ));
@@ -373,12 +461,23 @@ fn output_paths(outputs: &[Value]) -> Vec<String> {
             if p == "..." {
                 continue;
             }
-            paths.push(match p.strip_prefix('/') {
-                Some(abs) => abs.to_string(),
-                None => format!("app/{}", p.trim_start_matches("./")),
-            });
+            let names: Vec<&str> = p.split('/').filter(|n| !n.is_empty() && *n != ".").collect();
+            match (p.starts_with('/'), names.is_empty()) {
+                (true, true) => {}
+                (true, false) => paths.push(names.join("/")),
+                (false, true) => paths.push("app".to_string()),
+                (false, false) => paths.push(format!("app/{}", names.join("/"))),
+            }
         }
     }
+    let all = paths.clone();
+    let mut at = 0;
+    paths.retain(|p| {
+        at += 1;
+        !all.iter().enumerate().any(|(other, over)| {
+            other + 1 != at && (p.starts_with(&format!("{over}/")) || (p == over && other + 1 < at))
+        })
+    });
     paths
 }
 
@@ -390,7 +489,18 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
     if steps.is_empty() {
         return Ok(());
     }
-    let referenced: Vec<String> = env
+    let name_of = |cfg: &Value| cfg.get("name").and_then(|v| v.as_str()).unwrap_or("custom").to_string();
+    let reads = |cfg: &Value| -> Vec<String> {
+        cfg.get("inputs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|input| input.get("step").and_then(|v| v.as_str()))
+            .filter(|from| *from != name_of(cfg))
+            .map(|from| from.to_string())
+            .collect()
+    };
+    let mut needed: Vec<String> = env
         .vars
         .get("LAYERPACK_DEPLOY_INPUTS")
         .and_then(|r| serde_json::from_str::<Vec<Value>>(r).ok())
@@ -398,31 +508,67 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
         .iter()
         .filter_map(|i| i.get("step").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
-    let mut included = Vec::new();
     for cfg in &steps {
-        let name = cfg.get("name").and_then(|v| v.as_str()).unwrap_or("custom");
         let has_outputs = cfg
             .get("deployOutputs")
             .and_then(|v| v.as_array())
             .map(|a| !output_paths(a).is_empty())
             .unwrap_or(false);
-        if has_outputs || referenced.iter().any(|r| r == name) {
-            included.push(cfg);
+        if has_outputs {
+            needed.push(name_of(cfg));
+        }
+    }
+    let mut next = 0;
+    while next < needed.len() {
+        if let Some(cfg) = steps.iter().find(|cfg| name_of(cfg) == needed[next]) {
+            for from in reads(cfg) {
+                if !needed.contains(&from) {
+                    needed.push(from);
+                }
+            }
+        }
+        next += 1;
+    }
+    let mut pending = Vec::new();
+    for cfg in &steps {
+        let name = name_of(cfg);
+        if needed.contains(&name) {
+            pending.push(cfg);
         } else {
             plan.warnings.push(format!("step {name:?} is skipped: nothing in the deploy image uses its output (add deployOutputs or a deploy input from it)"));
         }
     }
-    if included.is_empty() {
+    if pending.is_empty() {
         return Ok(());
     }
-    let source = ensure_source(plan);
-    let anchor = plan
-        .steps
-        .iter()
-        .rev()
-        .find(|s| matches!(s.action, Action::Run { .. }) || is_build_run(s))
-        .map(|s| s.id.clone())
-        .unwrap_or_else(|| source.clone());
+    let mut included = Vec::new();
+    while !pending.is_empty() {
+        let ready = pending.iter().position(|cfg| {
+            reads(cfg)
+                .iter()
+                .all(|from| !pending.iter().any(|other| name_of(other) == *from))
+        });
+        let Some(ready) = ready else {
+            let names: Vec<String> = pending.iter().map(|cfg| name_of(cfg)).collect();
+            bail!(
+                "steps {} of the config take each other as input: a step cannot run over a step that runs over it",
+                names.join(", ")
+            );
+        };
+        included.push(pending.remove(ready));
+    }
+    let names: Vec<String> = included.iter().map(|cfg| name_of(cfg)).collect();
+    let custom: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    let mut ids: Vec<String> = Vec::new();
+    for name in &names {
+        let mut id = unique_id(plan, &format!("custom-{name}"));
+        let mut n = 2;
+        while ids.contains(&id) {
+            id = unique_id(plan, &format!("custom-{name}-{n}"));
+            n += 1;
+        }
+        ids.push(id);
+    }
     let (image, base_deps) = work_image(plan);
     let tools: Vec<(String, String)> = plan
         .steps
@@ -432,12 +578,22 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
             _ => None,
         })
         .collect();
-    let lowers: Vec<String> = build_apt.into_iter().chain(packages).map(|s| s.to_string()).collect();
-    let mut prev = anchor.clone();
-    let mut custom_ids = Vec::new();
-    for cfg in included {
-        let name = cfg.get("name").and_then(|v| v.as_str()).unwrap_or("custom");
-        let commands = translate_commands(
+    let system: Vec<String> = build_apt.into_iter().chain(packages).map(|s| s.to_string()).collect();
+    let mut tree: Option<(String, String)> = None;
+    let mut tree_ids = Vec::new();
+    for (cfg, id) in included.into_iter().zip(&ids) {
+        let name = name_of(cfg);
+        let mut inputs = step_inputs(&name, cfg, &custom, &mut plan.warnings);
+        inputs.tree |= inputs
+            .steps
+            .iter()
+            .any(|from| names.iter().zip(&ids).any(|(n, id)| n == from && tree_ids.contains(id)));
+        if cfg.get("inputs").is_none_or(Value::is_null) && inputs.local.is_none() {
+            plan.warnings.push(format!(
+                "step {name:?} declares no inputs, so it runs in an empty /app and sees no files of the app. Add \"inputs\": [{{ \"local\": true }}] for the app's files, \"inputs\": [{{ \"step\": \"build\" }}] for the app as the build left it, which is what a step got before, or \"inputs\": [\"...\"] if it needs none"
+            ));
+        }
+        let mut commands = translate_commands(
             cfg.get("commands")
                 .and_then(|v| v.as_array())
                 .map(|a| a.as_slice())
@@ -462,33 +618,90 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
             }
             senv.insert("PATH".into(), "/mise/shims:${PATH}".into());
         }
-        let id = unique_id(plan, &format!("custom-{name}"));
-        let mut deps = vec![prev.clone(), source.clone()];
+        let mut lowers = system.clone();
+        for from in &inputs.steps {
+            if let Some(i) = names.iter().position(|n| n == from)
+                && !lowers.contains(&ids[i])
+            {
+                lowers.push(ids[i].clone());
+            }
+        }
+        let mut deps = Vec::new();
+        if inputs.tree {
+            let (prev, source) = match &tree {
+                Some(t) => t.clone(),
+                None => {
+                    let source = ensure_source(plan);
+                    let anchor = plan
+                        .steps
+                        .iter()
+                        .rev()
+                        .find(|s| matches!(s.action, Action::Run { .. }) || is_build_run(s))
+                        .map(|s| s.id.clone())
+                        .unwrap_or_else(|| source.clone());
+                    (anchor, source)
+                }
+            };
+            deps.extend([prev, source.clone()]);
+            tree = Some((id.clone(), source));
+            tree_ids.push(id.clone());
+        } else {
+            if let Some((include, exclude)) = inputs.local {
+                let files = unique_id(plan, &format!("input-{id}"));
+                let what = if include.is_empty() {
+                    "the app".to_string()
+                } else {
+                    include.join(", ")
+                };
+                insert_before_push(
+                    plan,
+                    step(
+                        &files,
+                        format!("files of {what} for step {name}"),
+                        Action::Files { include, exclude },
+                        vec![],
+                    ),
+                );
+                lowers.push(files);
+            }
+            commands.insert(0, "mkdir -p /app && cd /app".to_string());
+        }
         deps.extend(base_deps.iter().cloned());
         deps.extend(lowers.iter().cloned());
         deps.extend(tools.iter().map(|(_, sid)| sid.clone()));
         deps.dedup();
-        let commands = if commands.is_empty() {
-            vec!["true".to_string()]
-        } else {
-            commands
-        };
+        if commands.is_empty() {
+            commands.push("true".to_string());
+        }
         let s = step(
-            &id,
+            id,
             format!("step {name}"),
             image_run(
                 image.clone(),
                 commands,
                 senv,
-                true,
+                inputs.tree,
                 tools.iter().map(|(t, _)| t.clone()).collect(),
-                lowers.clone(),
+                lowers,
             ),
             deps,
         );
         insert_before_push(plan, s);
         if let Some(outputs) = cfg.get("deployOutputs").and_then(|v| v.as_array()) {
-            let include = output_paths(outputs);
+            let (in_tree, include): (Vec<String>, Vec<String>) = output_paths(outputs)
+                .into_iter()
+                .partition(|p| inputs.tree && (p == "app" || p.starts_with("app/")));
+            if let Some(up) = in_tree.iter().find(|p| p.split('/').any(|part| part == "..")) {
+                bail!(
+                    "step {name:?}: the deployOutputs path {:?} has `..`, and an output of a step over the build must stay inside the app directory",
+                    up.strip_prefix("app/").unwrap_or(up)
+                );
+            }
+            if in_tree.iter().any(|p| p == "app") {
+                bail!(
+                    "step {name:?} takes the build as input, so /app in its deployOutputs would be the whole app: name the paths it writes"
+                );
+            }
             if !include.is_empty() {
                 let layer = unique_id(plan, &format!("layer-{id}"));
                 insert_before_push(
@@ -510,25 +723,44 @@ pub fn apply_custom_steps(plan: &mut Plan, env: &Env, build_apt: Option<&str>, p
                 add_push_dep(plan, &layer);
                 plan.image.layers.push(layer);
             }
+            if !in_tree.is_empty() {
+                let layer = unique_id(plan, &format!("layer-{id}-app"));
+                let items = in_tree
+                    .iter()
+                    .map(|p| p.strip_prefix("app/").unwrap_or(p).to_string())
+                    .collect();
+                insert_before_push(
+                    plan,
+                    step(
+                        &layer,
+                        format!("layer outputs of {name} in the app"),
+                        Action::Layer {
+                            dest: String::new(),
+                            from: LayerFrom::Outputs { items },
+                        },
+                        vec![id.clone()],
+                    ),
+                );
+                add_push_dep(plan, &layer);
+                plan.image.layers.push(layer);
+            }
         }
-        add_push_dep(plan, &id);
-        custom_ids.push(id.clone());
-        prev = id;
+        add_push_dep(plan, id);
     }
     for s in plan.steps.iter_mut() {
         if let Action::Layer {
-            from: LayerFrom::WorkDir { .. } | LayerFrom::Paths { .. },
+            from: LayerFrom::WorkDir { .. } | LayerFrom::Paths { .. } | LayerFrom::Outputs { .. },
             ..
         } = &s.action
         {
-            for c in &custom_ids {
+            for c in &tree_ids {
                 if !s.deps.contains(c) {
                     s.deps.push(c.clone());
                 }
             }
         }
     }
-    plan.facts.insert("custom-steps".into(), custom_ids.join(" "));
+    plan.facts.insert("custom-steps".into(), ids.join(" "));
     Ok(())
 }
 
@@ -786,6 +1018,394 @@ mod tests {
         assert!(both.contains(&"layer-deps".to_string()) && both.contains(&"layer-input-build".to_string()));
     }
 
+    fn planned(config: Value) -> Plan {
+        planned_with(config, &Env::default())
+    }
+
+    fn planned_with(config: Value, env: &Env) -> Plan {
+        let tmp = tempfile::tempdir().unwrap();
+        let pj = json!({
+            "scripts": { "build": "node build.js", "start": "node dist/server.js" },
+            "dependencies": { "ms": "2.1.3" },
+        });
+        std::fs::write(tmp.path().join("package.json"), pj.to_string()).unwrap();
+        std::fs::write(tmp.path().join("layerpack.json"), config.to_string()).unwrap();
+        let plan = crate::plan_app(tmp.path(), env).unwrap();
+        for s in &plan.steps {
+            assert!(s.deps.iter().all(|d| plan.step(d).is_some()), "{s:?}");
+        }
+        plan
+    }
+
+    fn image_step<'a>(plan: &'a Plan, id: &str) -> (bool, &'a [String], &'a [String], &'a [String]) {
+        match plan.step(id).map(|s| (&s.action, &s.deps)) {
+            Some((
+                Action::ImageRun {
+                    mount_app,
+                    commands,
+                    lowers,
+                    ..
+                },
+                deps,
+            )) => (*mount_app, commands, lowers, deps),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+
+    fn files_of<'a>(plan: &'a Plan, id: &str) -> &'a [String] {
+        match plan.step(id).map(|s| &s.action) {
+            Some(Action::Files { include, .. }) => include,
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_step_gets_the_files_it_declares_and_no_others() {
+        let plan = planned(json!({
+            "buildAptPackages": ["curl"],
+            "steps": {
+                "download": {
+                    "commands": ["curl -o /tool https://example.com/tool"],
+                    "deployOutputs": ["/tool"],
+                },
+                "scripts": {
+                    "inputs": [{ "local": true, "include": ["scripts", "./data/"] }],
+                    "commands": ["sh scripts/gen.sh"],
+                    "deployOutputs": ["generated"],
+                },
+                "copies": {
+                    "commands": [
+                        { "src": "tool.sh", "dest": "tool.sh" },
+                        { "src": "routes/[id]", "dest": "/routes" },
+                        { "src": "conf", "dest": "/etc/conf" },
+                        "sh tool.sh",
+                    ],
+                    "deployOutputs": ["."],
+                },
+                "whole": {
+                    "inputs": [{ "local": true, "include": ["scripts"] }, { "local": true }],
+                    "commands": [{ "src": ".", "dest": "." }, "make"],
+                    "deployOutputs": ["/made"],
+                },
+                "quiet": {
+                    "inputs": [],
+                    "commands": ["echo x > /quiet"],
+                    "deployOutputs": ["/quiet"],
+                },
+            },
+        }));
+        let source = |deps: &[String]| deps.iter().any(|d| d == "source" || d == "build");
+        let (mount_app, commands, lowers, deps) = image_step(&plan, "custom-download");
+        assert!(!mount_app && !source(deps), "{deps:?}");
+        assert_eq!(lowers, ["build-apt"]);
+        assert_eq!(
+            commands,
+            ["mkdir -p /app && cd /app", "curl -o /tool https://example.com/tool"]
+        );
+        assert!(plan.step("input-custom-download").is_none());
+        let noted = |name: &str| {
+            plan.warnings
+                .iter()
+                .filter(|w| w.starts_with(&format!("step {name:?} declares no inputs")))
+                .count()
+        };
+        assert_eq!(noted("download"), 1, "{:?}", plan.warnings);
+        assert_eq!(noted("scripts") + noted("copies") + noted("whole") + noted("quiet"), 0);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains(r#""inputs": [{ "step": "build" }]"#))
+        );
+        let (mount_app, _, lowers, _) = image_step(&plan, "custom-quiet");
+        assert!(!mount_app);
+        assert_eq!(lowers, ["build-apt"]);
+        assert!(serde_json::to_string(&plan).unwrap().contains("declares no inputs"));
+
+        let (mount_app, _, lowers, deps) = image_step(&plan, "custom-scripts");
+        assert!(!mount_app && !source(deps), "{deps:?}");
+        assert_eq!(lowers, ["build-apt", "input-custom-scripts"]);
+        assert_eq!(files_of(&plan, "input-custom-scripts"), ["scripts", "./data/"]);
+        assert!(matches!(
+            plan.step("layer-custom-scripts").map(|s| &s.action),
+            Some(Action::Layer { from: LayerFrom::Upper { include, .. }, .. }) if include == &["app/generated"]
+        ));
+
+        let (mount_app, commands, lowers, _) = image_step(&plan, "custom-copies");
+        assert!(!mount_app);
+        assert_eq!(lowers, ["build-apt", "input-custom-copies"]);
+        assert_eq!(
+            files_of(&plan, "input-custom-copies"),
+            ["tool.sh", "routes/\\[id]", "conf"]
+        );
+        assert_eq!(
+            commands,
+            [
+                "mkdir -p /app && cd /app",
+                "mkdir -p \"$(dirname '/routes')\" && cp -a '/app/routes/[id]' '/routes'",
+                "mkdir -p \"$(dirname '/etc/conf')\" && cp -a '/app/conf' '/etc/conf'",
+                "sh tool.sh",
+            ]
+        );
+        assert!(matches!(
+            plan.step("layer-custom-copies").map(|s| &s.action),
+            Some(Action::Layer { from: LayerFrom::Upper { include, .. }, .. }) if include == &["app"]
+        ));
+
+        assert!(files_of(&plan, "input-custom-whole").is_empty());
+        assert_eq!(
+            image_step(&plan, "custom-whole").1,
+            ["mkdir -p /app && cd /app", "make"]
+        );
+        for layer in plan.steps.iter().filter(|s| {
+            matches!(
+                &s.action,
+                Action::Layer {
+                    from: LayerFrom::WorkDir { .. } | LayerFrom::Paths { .. },
+                    ..
+                }
+            )
+        }) {
+            assert!(!layer.deps.iter().any(|d| d.starts_with("custom-")), "{layer:?}");
+        }
+        assert_eq!(
+            plan.facts["custom-steps"],
+            "custom-copies custom-download custom-quiet custom-scripts custom-whole"
+        );
+    }
+
+    #[test]
+    fn a_node_build_takes_the_build_packages_from_their_own_step() {
+        let plan = planned(json!({ "buildAptPackages": ["libvips-dev", "curl"] }));
+        let (mount_app, commands, lowers, deps) = image_step(&plan, "build");
+        assert!(mount_app);
+        assert_eq!(commands, ["node build.js"]);
+        assert_eq!(lowers, ["build-apt"]);
+        assert!(deps.iter().any(|d| d == "build-apt"), "{deps:?}");
+        let (mount_app, commands, lowers, _) = image_step(&plan, "build-apt");
+        assert!(!mount_app && lowers.is_empty());
+        assert!(commands[0].contains("apt-get install -y -qq --no-install-recommends libvips-dev curl"));
+        assert_eq!(plan.facts["build-apt-packages"], "libvips-dev curl");
+        let installs = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::ImageRun { commands, .. } if commands.iter().any(|c| c.contains("apt-get"))))
+            .count();
+        assert_eq!(installs, 1);
+        let same_image = |id: &str| match plan.step(id).map(|s| &s.action) {
+            Some(Action::ImageRun { image, .. }) => image.clone(),
+            other => panic!("{id}: {other:?}"),
+        };
+        assert_eq!(same_image("build"), same_image("build-apt"));
+        let variables = |plan: &Plan| match plan.step("build-apt").map(|s| &s.action) {
+            Some(Action::ImageRun { env, .. }) => env.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(variables(&plan).is_empty());
+        let mut env = Env::default();
+        env.vars
+            .insert("https_proxy".into(), "http://proxy.internal:3128".into());
+        env.vars.insert("API_TOKEN".into(), "not for apt".into());
+        let proxied = planned_with(json!({ "buildAptPackages": ["curl"] }), &env);
+        assert_eq!(
+            variables(&proxied),
+            BTreeMap::from([("https_proxy".to_string(), "{env:https_proxy}".to_string())])
+        );
+        assert!(!serde_json::to_string(&proxied).unwrap().contains("proxy.internal"));
+    }
+
+    #[test]
+    fn steps_are_ordered_by_what_they_name_and_a_skipped_step_brings_none() {
+        let plan = planned(json!({
+            "steps": {
+                "a": {
+                    "inputs": [{ "step": "build" }, { "step": "z" }],
+                    "commands": ["cat /z > /a"],
+                    "deployOutputs": ["/a"],
+                },
+                "z": {
+                    "inputs": [{ "step": "build" }],
+                    "commands": ["ls > /z"],
+                    "deployOutputs": ["/z"],
+                },
+                "unused": { "inputs": [{ "step": "only-for-unused" }], "commands": ["true"] },
+                "only-for-unused": { "inputs": [], "commands": ["exit 1"] },
+            },
+        }));
+        let (_, _, lowers, deps) = image_step(&plan, "custom-a");
+        assert_eq!(lowers, ["custom-z"]);
+        assert!(deps.iter().any(|d| d == "custom-z"), "{deps:?}");
+        assert!(!image_step(&plan, "custom-z").3.iter().any(|d| d == "custom-a"));
+        assert_eq!(plan.facts["custom-steps"], "custom-z custom-a");
+        for skipped in ["unused", "only-for-unused"] {
+            assert!(plan.step(&format!("custom-{skipped}")).is_none(), "{skipped}");
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("{skipped:?} is skipped")))
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_takes_the_files_of_the_steps_it_names() {
+        let plan = planned(json!({
+            "steps": {
+                "helper": { "commands": ["echo x > /helper"] },
+                "unused": { "commands": ["echo x > /unused"] },
+                "over": {
+                    "inputs": [{ "step": "helper" }, { "step": "packages:mise" }, "..."],
+                    "commands": ["cat /helper > /report"],
+                    "deployOutputs": ["/report"],
+                },
+                "built": {
+                    "inputs": [{ "step": "build" }, { "image": "alpine:3", "include": ["/bin/busybox"] }],
+                    "commands": ["node dist/post.js"],
+                    "deployOutputs": [
+                        "/post",
+                        "public/sprite.svg",
+                        "app/config.json",
+                        "dist",
+                        "./public/sprite.svg",
+                        "/app/dist/assets",
+                        "/app/public/sprite.svg",
+                    ],
+                },
+                "after": {
+                    "inputs": [{ "step": "built" }],
+                    "commands": ["cat public/sprite.svg > /after"],
+                    "deployOutputs": ["/after"],
+                },
+                "last": {
+                    "inputs": [{ "step": "install" }, { "step": "over" }],
+                    "commands": ["cat /report"],
+                    "deployOutputs": ["/last"],
+                },
+            },
+        }));
+        assert!(plan.step("custom-unused").is_none());
+        assert!(plan.warnings.iter().any(|w| w.contains("\"unused\" is skipped")));
+        assert!(!plan.warnings.iter().any(|w| w.contains("\"helper\" is skipped")));
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("alpine:3")),
+            "{:?}",
+            plan.warnings
+        );
+
+        let (mount_app, _, lowers, deps) = image_step(&plan, "custom-after");
+        assert!(
+            mount_app,
+            "a step that names a step over the build does not see the app it wrote"
+        );
+        assert_eq!(lowers, ["custom-built"]);
+        assert!(deps.iter().any(|d| d == "custom-built") && deps.iter().any(|d| d == "source"));
+        let (mount_app, _, lowers, deps) = image_step(&plan, "custom-over");
+        assert!(!mount_app);
+        assert_eq!(lowers, ["custom-helper"]);
+        assert!(deps.iter().any(|d| d == "custom-helper") && !deps.iter().any(|d| d == "source" || d == "build"));
+        assert!(!image_step(&plan, "custom-helper").0);
+
+        assert!(matches!(
+            plan.step("layer-custom-built").map(|s| &s.action),
+            Some(Action::Layer { from: LayerFrom::Upper { include, .. }, .. }) if include == &["post"]
+        ));
+        assert!(matches!(
+            plan.step("layer-custom-built-app").map(|s| &s.action),
+            Some(Action::Layer { dest, from: LayerFrom::Outputs { items } })
+                if dest.is_empty() && items == &["public/sprite.svg", "app/config.json", "dist"]
+        ));
+        assert!(plan.step("layer-custom-last-app").is_none());
+        let order = |id: &str| plan.image.layers.iter().position(|l| l == id).unwrap();
+        assert!(order("layer-custom-built") < order("layer-custom-built-app"));
+        let (mount_app, commands, lowers, deps) = image_step(&plan, "custom-built");
+        assert!(mount_app && lowers.is_empty());
+        assert_eq!(commands, ["node dist/post.js"]);
+        assert!(
+            deps.iter().any(|d| d == "source") && deps.iter().any(|d| d == "build"),
+            "{deps:?}"
+        );
+        let (mount_app, _, lowers, deps) = image_step(&plan, "custom-last");
+        assert!(mount_app);
+        assert_eq!(lowers, ["custom-over"]);
+        assert!(deps.iter().any(|d| d == "custom-after"), "{deps:?}");
+        let app_layers: Vec<&Step> = plan
+            .steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    &s.action,
+                    Action::Layer {
+                        from: LayerFrom::WorkDir { .. } | LayerFrom::Paths { .. },
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(!app_layers.is_empty());
+        for layer in app_layers {
+            let custom: Vec<&String> = layer.deps.iter().filter(|d| d.starts_with("custom-")).collect();
+            assert_eq!(custom, ["custom-built", "custom-after", "custom-last"], "{layer:?}");
+        }
+    }
+
+    #[test]
+    fn the_whole_app_is_not_an_output_of_a_step_over_the_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        for outside in ["..", "x/..", "app/..", "/app/../etc", "dist/../../x"] {
+            let config = json!({
+                "steps": { "all": { "inputs": [{ "step": "build" }], "commands": ["true"], "deployOutputs": [outside] } },
+            });
+            std::fs::write(tmp.path().join("layerpack.json"), config.to_string()).unwrap();
+            let err = crate::plan_app(tmp.path(), &Env::default()).unwrap_err();
+            assert!(format!("{err:#}").contains("has `..`"), "{outside}: {err:#}");
+            assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+        }
+        for whole in [".", "./", "/app", "/app/", "/app/."] {
+            let config = json!({
+                "steps": { "all": { "inputs": [{ "step": "build" }], "commands": ["true"], "deployOutputs": [whole] } },
+            });
+            std::fs::write(tmp.path().join("layerpack.json"), config.to_string()).unwrap();
+            let err = crate::plan_app(tmp.path(), &Env::default()).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("name the paths it writes"),
+                "{whole}: {err:#}"
+            );
+            assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+        }
+    }
+
+    #[test]
+    fn steps_that_name_each_other_stop_the_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        let config = json!({
+            "steps": {
+                "a": { "inputs": [{ "step": "b" }], "commands": ["cat /b > /a"], "deployOutputs": ["/a"] },
+                "b": { "inputs": [{ "step": "c" }], "commands": ["cat /c > /b"] },
+                "c": { "inputs": [{ "step": "a" }], "commands": ["cat /a > /c"] },
+            },
+        });
+        std::fs::write(tmp.path().join("layerpack.json"), config.to_string()).unwrap();
+        let err = crate::plan_app(tmp.path(), &Env::default()).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("steps a, b, c of the config take each other as input"),
+            "{text}"
+        );
+        assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+        let own = json!({ "steps": { "a": { "inputs": [{ "step": "a" }, "..."], "commands": ["true"], "deployOutputs": ["/a"] } } });
+        std::fs::write(tmp.path().join("layerpack.json"), own.to_string()).unwrap();
+        assert!(crate::plan_app(tmp.path(), &Env::default()).is_ok());
+    }
+
     #[test]
     fn commands() {
         let cmds = vec![
@@ -805,6 +1425,23 @@ mod tests {
     fn outputs() {
         let outs = vec![json!({ "include": ["/hello", "dist", "..."] }), json!("./build")];
         assert_eq!(output_paths(&outs), vec!["hello", "app/dist", "app/build"]);
+        let same: Vec<Value> = ["/app/", "/app/.", ".", "./", "/opt//tool/", "app/config.json", "/"]
+            .iter()
+            .map(|p| json!(p))
+            .collect();
+        assert_eq!(output_paths(&same), vec!["app", "opt/tool"]);
+        let spelled: Vec<Value> = [
+            "config.json",
+            "./config.json",
+            "/app/config.json",
+            "dist/assets",
+            "dist",
+            "/dist",
+        ]
+        .iter()
+        .map(|p| json!(p))
+        .collect();
+        assert_eq!(output_paths(&spelled), vec!["app/config.json", "app/dist", "dist"]);
     }
 
     #[test]

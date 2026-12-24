@@ -380,12 +380,8 @@ pub fn stream_upper<W: std::io::Write>(
     exclude: &[String],
     out: &mut W,
 ) -> Result<()> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut tw = TarWriter::new(out);
-    for d in ancestors(prefix) {
-        tw.dir(&d, 0o755)?;
-    }
-    let skip_always = [
+    let named = |dir: &str| include.iter().any(|i| i == dir || i.starts_with(&format!("{dir}/")));
+    let skip: Vec<&str> = [
         "proc",
         "dev",
         "sys",
@@ -394,7 +390,33 @@ pub fn stream_upper<W: std::io::Write>(
         "etc/hosts",
         "app",
         "tmp",
-    ];
+    ]
+    .into_iter()
+    .filter(|dir| !named(dir))
+    .collect();
+    stream_upper_but(upper, prefix, include, exclude, &skip, u64::MAX, out)
+}
+
+pub const VOLATILE: &[&str] = &["proc", "dev", "sys", "tmp", "run"];
+
+pub fn stream_whole_upper<W: std::io::Write>(upper: &Path, max_entries: u64, out: &mut W) -> Result<()> {
+    stream_upper_but(upper, "", &[], &[], VOLATILE, max_entries, out)
+}
+
+fn stream_upper_but<W: std::io::Write>(
+    upper: &Path,
+    prefix: &str,
+    include: &[String],
+    exclude: &[String],
+    skip_always: &[&str],
+    max_entries: u64,
+    out: &mut W,
+) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut tw = TarWriter::new(out);
+    for d in ancestors(prefix) {
+        tw.dir(&d, 0o755)?;
+    }
     fn opaque(p: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();
@@ -418,6 +440,7 @@ pub fn stream_upper<W: std::io::Write>(
         include: &[String],
         exclude: &[String],
         skip: &[&str],
+        max_entries: u64,
         inodes: &mut Inodes,
     ) -> Result<()> {
         let mut names: Vec<_> = std::fs::read_dir(dir)?
@@ -441,6 +464,9 @@ pub fn stream_upper<W: std::io::Write>(
                     .any(|i| r == *i || r.starts_with(&format!("{i}/")) || i.starts_with(&format!("{r}/")));
             if !inside {
                 continue;
+            }
+            if tw.entries() >= max_entries {
+                anyhow::bail!("more than {max_entries} files");
             }
             let full = dir.join(&n);
             let meta = std::fs::symlink_metadata(&full)?;
@@ -469,7 +495,7 @@ pub fn stream_upper<W: std::io::Write>(
                     tw.set_owner(0, 0);
                     tw.file_bytes(&format!("{dest}/.wh..wh..opq"), 0o644, b"")?;
                 }
-                walk_upper(&full, &r, tw, prefix, include, exclude, skip, inodes)?;
+                walk_upper(&full, &r, tw, prefix, include, exclude, skip, max_entries, inodes)?;
             } else if ft.is_symlink() {
                 let t = std::fs::read_link(&full)?.to_string_lossy().into_owned();
                 tw.symlink(&dest, &t)?;
@@ -488,7 +514,17 @@ pub fn stream_upper<W: std::io::Write>(
         Ok(())
     }
     let mut inodes = Inodes::new();
-    walk_upper(upper, "", &mut tw, prefix, include, exclude, &skip_always, &mut inodes)?;
+    walk_upper(
+        upper,
+        "",
+        &mut tw,
+        prefix,
+        include,
+        exclude,
+        skip_always,
+        max_entries,
+        &mut inodes,
+    )?;
     tw.set_owner(0, 0);
     Ok(())
 }

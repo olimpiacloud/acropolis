@@ -6,6 +6,7 @@ pub mod errors;
 pub mod extend;
 pub mod gc;
 pub mod ignore;
+mod keep;
 pub mod plan;
 pub mod providers;
 pub mod run;
@@ -428,6 +429,9 @@ pub async fn build(opts: BuildOptions, exec: Arc<dyn layerpack_exec::Executor>) 
         );
     }
     layerpack_events::emit(layerpack_events::Event::BuildStarted { app: plan.app.clone() });
+    for warning in &plan.warnings {
+        layerpack_events::log("plan", format!("warning: {warning}"));
+    }
     let res = run::execute(plan.clone(), opts, exec).await?;
     Ok((plan, res))
 }

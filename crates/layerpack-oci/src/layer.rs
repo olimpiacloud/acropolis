@@ -145,6 +145,10 @@ impl<'a> LayerBuilder<'a> {
         Ok(())
     }
 
+    pub fn packed(&self) -> u64 {
+        self.blob.size()
+    }
+
     pub fn finish(mut self) -> Result<Layer> {
         use sha2::Digest;
         self.guard.finish()?;

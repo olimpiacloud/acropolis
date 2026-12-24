@@ -28,7 +28,7 @@ Most apps need nothing. When the plan is wrong, correct only the part that is wr
 | `provider` | Uses this provider instead of detecting one. |
 | `packages` | Extra tools for the build, such as `{ "jq": "latest" }`. |
 | `buildAptPackages` | Debian packages for the build. |
-| `steps.<name>` | Replaces a step or adds one: `commands`, `variables`, `secrets`, `deployOutputs`. |
+| `steps.<name>` | Replaces a step or adds one: `commands`, `variables`, `secrets`, `inputs`, `deployOutputs`. See [Your own steps](#your-own-steps). |
 | `deploy.startCommand` | How the image starts. |
 | `deploy.aptPackages` | Debian packages in the image. |
 | `deploy.paths` | Folders added to the image's `PATH`. |
@@ -38,7 +38,67 @@ Most apps need nothing. When the plan is wrong, correct only the part that is wr
 
 An unknown key stops the build, so a typo shows up at once.
 
-**Coming from Railpack?** Layerpack reads your `railpack.json` as it is. `caches`, the top-level `secrets`, step `inputs` and `deploy.base` are accepted and have no effect.
+**Coming from Railpack?** Layerpack reads your `railpack.json` as it is. `caches`, the top-level `secrets`, a step input from an image and `deploy.base` are accepted and have no effect.
+
+## Your own steps
+
+A step you add runs in the build image, in an empty `/app`, with `buildAptPackages` and `packages` already installed. A Python app is the exception for `buildAptPackages`: they are installed inside its build step, and a step you add does not have them. What it names in `deployOutputs` goes into the image.
+
+```json layerpack.json
+{
+  "buildAptPackages": ["ca-certificates", "curl"],
+  "steps": {
+    "tool": {
+      "inputs": [],
+      "commands": ["curl -fsSL -o /opt/tool https://example.com/tool-1.2.3 && chmod +x /opt/tool"],
+      "secrets": [],
+      "deployOutputs": ["/opt/tool"]
+    },
+    "sprite": {
+      "inputs": [{ "local": true, "include": ["assets/icons", "scripts/sprite.sh"] }],
+      "commands": ["sh scripts/sprite.sh"],
+      "secrets": [],
+      "deployOutputs": ["sprite.svg"]
+    }
+  }
+}
+```
+
+A step gets files only when it asks for them in `inputs`:
+
+| input | what the step gets |
+| --- | --- |
+| `[]` or `["..."]` | Nothing of the app. |
+| `{ "local": true, "include": ["scripts"] }` | Those files and folders of the app, in `/app`. Without `include`, the whole app. A command `{ "src": "a", "dest": "b" }` asks for `a` as well. |
+| `{ "step": "tool" }` | What another of your steps left, except its `/tmp` and `/run`. What that step names there in its own `deployOutputs` still goes into the image. If that step takes the build as input, this one does too. |
+| `{ "step": "build" }` | The app as the build left it, with its dependencies. The step runs after the build, and what it writes in `/app` stays there. With another step next to it in `inputs`, the files and folders that step left in `/app` are put into the app first, over what is at those paths; links are not. |
+
+Paths are relative to the folder Layerpack builds from: the root of the workspace when the app is a member of one. A relative path in `deployOutputs` starts at `/app`. For a step that takes the build as input it is that path of the app, as the steps left it: `.` and `..` are not accepted, and a link at that path goes into the image as a link. For any other step it takes what the step wrote there: the files it asked for in `inputs` are not part of its output unless the step writes them again.
+
+A step with no `inputs` at all gets nothing of the app either, and `layerpack plan` and `layerpack build` say so in a note. `"inputs": []` says that this is what you want. In a `railpack.json` that Railpack reads too, write `"inputs": ["..."]`: Layerpack reads both the same way, but in Railpack an empty list leaves the step without its default input, the build image with its packages, and `["..."]` keeps it.
+
+**Coming from 0.5?** A step used to start in the copy of the app the build works on, after the build. Now it starts in an empty `/app`, next to the build.
+
+```json
+{ "steps": { "sprite": { "commands": ["sh scripts/sprite.sh > /sprite.svg"], "deployOutputs": ["/sprite.svg"] } } }
+```
+
+fails with `scripts/sprite.sh: No such file`, and a step such as `cp -r public /out || true` gives another result without failing. One line brings the old behaviour back:
+
+```json
+{ "steps": { "sprite": { "inputs": [{ "step": "build" }], "commands": ["sh scripts/sprite.sh > /sprite.svg"], "deployOutputs": ["/sprite.svg"] } } }
+```
+
+It is better to name what the step reads, as in the first example: only then can Layerpack reuse it.
+
+**A step runs again only when something it reads changes:** its commands, its variables, the files it asked for, the build packages, the tools of the plan or the steps it takes as input. Otherwise Layerpack reuses what the step left in the previous build, which travels in the [app's cache](/usage#keep-the-cache-between-machines).
+
+- A step sees every variable you pass with `-e`, and a change in any of them runs it again. Name the ones it needs in `secrets`, or `[]` for none.
+- Layerpack never writes the value of a variable: values count through a hash. What a step writes into its own files is kept, as in a Docker layer: a step that writes a token to a file leaves the token in the app's cache and in every export of it.
+- Layerpack does not look at what a command downloads. The same command counts as the same result, like a `RUN` in a Dockerfile: put the version or a checksum in the command, and change the command to download again.
+- `buildAptPackages` and `packages` are installed again every week, so that they get updates. The steps that use them run again then.
+- A step that takes the build as input runs on every build, as the build does. Only such a step has the package caches of the app under `/root` (pip, Composer, Maven and the like): any other step downloads what it installs each time it runs.
+- `LAYERPACK_NO_CACHE=1` runs everything again.
 
 ## Variables
 
