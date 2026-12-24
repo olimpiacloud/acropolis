@@ -1,0 +1,120 @@
+---
+import data from "blume:data";
+import Icon from "blume/components/Icon.astro";
+import Logo from "blume/components/layout/Logo.astro";
+import { resolveSlot } from "blume/components/layout/overrides.ts";
+import Search from "blume/components/layout/Search.astro";
+
+import { siteFor } from "./site.ts";
+
+const {
+  site,
+  logo,
+  navigation,
+  searchEnabled,
+  locale,
+  hasSidebar = true,
+  hasDrawer = true,
+  searchStrings,
+  searchLocale,
+  searchVersion = null,
+  layout = {},
+  transparent = false,
+  embedded = false,
+} = Astro.props;
+
+const t = siteFor(locale);
+const LogoSlot = resolveSlot(layout.Logo, Logo);
+const SearchSlot = resolveSlot(layout.Search, Search);
+const drawer = hasDrawer && (hasSidebar || navigation.tabs.length > 0);
+
+const item =
+  "inline-flex h-9 cursor-pointer items-center gap-1 rounded-md px-3 text-[15px] text-foreground/80 outline-none transition-colors duration-150 hover:text-foreground focus-visible:ring-3 focus-visible:ring-accent/50 aria-expanded:text-foreground aria-[current=page]:text-foreground";
+const button =
+  "hidden h-9 shrink-0 items-center justify-center rounded-lg border px-4 text-sm font-medium whitespace-nowrap transition-[color,background-color,transform] duration-150 ease-out outline-none focus-visible:ring-3 focus-visible:ring-accent/30 active:scale-[0.97] lg:inline-flex";
+
+const chrome = `(()=>{const root=document.documentElement;const top=()=>{const h=document.querySelector("[data-blume-header]");if(h){root.style.setProperty("--blume-drawer-top",h.getBoundingClientRect().bottom+"px");}};document.addEventListener("click",(e)=>{const theme=e.target.closest("[data-blume-theme-toggle]");if(theme){const next=root.dataset.theme==="dark"?"light":"dark";const s=document.createElement("style");s.textContent="*,*::before,*::after{transition:none!important}";document.head.appendChild(s);root.dataset.theme=next;getComputedStyle(root).opacity;setTimeout(()=>s.remove(),1);try{localStorage.setItem("blume-theme",next);}catch{}}if(e.target.closest("[data-blume-nav-toggle]")&&root.toggleAttribute("data-blume-nav-open")){top();}});addEventListener("resize",()=>{if(!root.hasAttribute("data-blume-nav-open")){return;}if(matchMedia("(min-width:64rem)").matches){root.removeAttribute("data-blume-nav-open");}else{top();}});})();`;
+
+const menus = `(()=>{if(window.__siteMenus){return;}window.__siteMenus=true;const set=(m,open)=>{m.toggleAttribute("data-open",open);m.querySelector("button").setAttribute("aria-expanded",String(open));};const shut=(m)=>{m.removeAttribute("data-hover");set(m,false);};const others=(except)=>{for(const m of document.querySelectorAll("[data-site-menu][data-open]")){if(m!==except){shut(m);}}};const menu=(t)=>(t instanceof Element?t.closest("[data-site-menu]"):null);document.addEventListener("click",(e)=>{const b=e.target.closest("[data-site-menu]>button");const m=b&&b.parentElement;others(m);if(m){const hover=m.hasAttribute("data-hover");m.removeAttribute("data-hover");set(m,hover||!m.hasAttribute("data-open"));}});document.addEventListener("mouseover",(e)=>{const m=menu(e.target);if(m&&!m.hasAttribute("data-open")&&matchMedia("(hover: hover)").matches){others(m);set(m,true);m.setAttribute("data-hover","");}});document.addEventListener("mouseout",(e)=>{const m=menu(e.target);if(m&&m.hasAttribute("data-hover")&&!m.contains(e.relatedTarget)){shut(m);}});document.addEventListener("focusout",(e)=>{const m=menu(e.target);if(m&&e.relatedTarget&&!m.contains(e.relatedTarget)){shut(m);}});document.addEventListener("keydown",(e)=>{const m=e.key==="Escape"&&document.querySelector("[data-site-menu][data-open]");if(m){const inside=m.contains(document.activeElement);shut(m);if(inside){m.querySelector("button").focus();}}});})();`;
+
+const scrolled = `(()=>{const sync=()=>{const h=document.querySelector("[data-site-transparent]");if(h){h.toggleAttribute("data-site-clear",scrollY<=8);}};sync();if(window.__siteClear){return;}window.__siteClear=true;addEventListener("scroll",sync,{passive:true});document.addEventListener("astro:after-swap",sync);})();`;
+---
+
+<header
+  class="sticky top-0 z-40"
+  data-blume-header
+  data-site-clear={transparent ? "" : undefined}
+  data-site-transparent={transparent ? "" : undefined}
+>
+  <div class="site-frame flex h-18 items-center justify-between lg:h-20">
+    <div class="flex min-w-0 items-center gap-7">
+      <LogoSlot locale={locale} logo={logo} site={site} />
+      <nav aria-label={t.nav} class="hidden items-center gap-1 lg:flex">
+        {
+          t.groups.map((group) => (
+            <div class="site-menu" data-site-menu>
+              <button aria-expanded="false" aria-haspopup="true" class={item} type="button">
+                {group.label}
+                <Icon class="site-menu-arrow" name="chevron-down" size={12} />
+              </button>
+              <div class="site-menu-panel">
+                <ul class="grid w-[34rem] grid-cols-2 rounded-lg border border-border bg-background p-2">
+                  {group.entries.map((entry) => (
+                    <li>
+                      <a
+                        class="block h-full rounded-md px-3 py-2.5 outline-none transition-colors duration-150 hover:bg-muted focus-visible:ring-3 focus-visible:ring-accent/30"
+                        href={entry.href}
+                      >
+                        <span class="block text-sm font-medium">{entry.label}</span>
+                        <span class="mt-0.5 block text-[13px] leading-snug text-pretty text-muted-foreground">
+                          {entry.hint}
+                        </span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          ))
+        }
+        {t.links.map((link) => <a class={item} href={link.href}>{link.label}</a>)}
+      </nav>
+    </div>
+    <div class="flex shrink-0 items-center gap-2">
+      {
+        searchEnabled && (
+          <SearchSlot
+            locale={searchLocale}
+            navigation={navigation}
+            popularPages={data.config.search.popular}
+            strings={searchStrings}
+            version={searchVersion}
+          />
+        )
+      }
+      <a class={`${button} site-outline border-border bg-background hover:bg-muted`} href={t.secondary.href}>
+        {t.secondary.label}
+      </a>
+      <a class={`${button} site-primary border-transparent`} href={t.primary.href}>
+        {t.primary.label}
+      </a>
+      {
+        drawer && (
+          <button
+            aria-controls="blume-nav-drawer"
+            aria-expanded="false"
+            aria-label={t.menu}
+            class="-mr-2.5 inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground transition-colors hover:bg-muted lg:hidden"
+            data-blume-nav-toggle
+            type="button"
+          >
+            <Icon name="menu" size={20} />
+          </button>
+        )
+      }
+    </div>
+  </div>
+</header>
+{!embedded && <script is:inline set:html={chrome} />}
+<script is:inline set:html={menus} />
+{transparent && <script is:inline set:html={scrolled} />}

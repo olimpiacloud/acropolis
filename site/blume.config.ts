@@ -1,5 +1,7 @@
 import { defineConfig } from "blume";
 
+import { night } from "./code-theme.ts";
+
 const moved = [
   ["/faq", "/introduction"],
   ["/agents/connect", "/agents"],
@@ -33,20 +35,10 @@ export default defineConfig({
     },
   },
   github: { owner: "olimpiacloud", repo: "layerpack" },
-  navigation: {
-    cta: { href: "https://github.com/olimpiacloud/layerpack", label: "GitHub" },
-    repo: false,
-  },
+  navigation: { repo: false },
   ai: { openInChat: false },
   feedback: false,
-  markdown: { code: { theme: { light: "github-light", dark: "vesper" } } },
-  footer: {
-    links: [
-      { label: "Olimpia", href: "https://olimpia.dev" },
-      { label: "GitHub", href: "https://github.com/olimpiacloud/layerpack" },
-      { label: "hola@olimpia.dev", href: "mailto:hola@olimpia.dev" },
-    ],
-  },
+  markdown: { code: { theme: { light: night, dark: night } } },
   seo: {
     og: { logo: "/logo.svg", palette: { background: "#ffffff", foreground: "#071638", accent: "#1457e0" } },
   },
