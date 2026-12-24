@@ -8,7 +8,7 @@ description: Ejecuta Layerpack en CI o dentro de una plataforma.
 - Fija la versión del binario o de la imagen del builder, y compruébala al [instalarla](/es/install).
 - Dale a cada build su propio contenedor, con límites de memoria, disco y tiempo.
 - Bloquea para ese contenedor la red interna y la dirección de metadatos de la nube (`169.254.169.254`).
-- Define `LAYERPACK_CACHE_KEY` por app, y no compartas una caché entre dueños distintos.
+- Define `LAYERPACK_CACHE_KEY` por app, y usa una caché por app. Una caché es tan confiable como el código de su app: quien puede escribirla puede elegir qué contiene la próxima imagen. Nunca importes una caché escrita por alguien cuyo código no construirías, y guárdala donde guardarías los secretos de la app: contiene lo que escribieron los pasos del build.
 - Define `SOURCE_DATE_EPOCH` con la fecha de cada despliegue, para que [los sitios estáticos respondan `304`](/es/usage#static-sites-and-the-browser-cache).
 - Decide según el [código de salida](/es/usage#read-the-result-from-a-script): reintenta solo el `75`, y una sola vez.
 

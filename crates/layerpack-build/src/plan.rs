@@ -60,6 +60,10 @@ pub enum Action {
     CopySource {
         exclude: Vec<String>,
     },
+    Files {
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
     Run {
         argv: Vec<String>,
         env: BTreeMap<String, String>,
@@ -110,6 +114,9 @@ pub enum LayerFrom {
     },
     Paths {
         items: Vec<(String, String)>,
+    },
+    Outputs {
+        items: Vec<String>,
     },
     Tool {
         tool: String,

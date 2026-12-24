@@ -83,6 +83,9 @@ const CONFIG: &[&str] = &[
     "archive has more than",
     "uv wheel",
     "which build steps do not see",
+    "take each other as input",
+    "would be the whole app",
+    "in that step and a",
     "has no mount_setattr",
 ];
 

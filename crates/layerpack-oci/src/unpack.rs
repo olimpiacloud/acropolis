@@ -62,8 +62,8 @@ pub fn unpack_plain<R: Read>(reader: R, dest: &Path) -> Result<u64> {
 /// Bytes one archive may unpack to, so a compression bomb fails before it fills the disk. The
 /// largest layers of public images (CUDA devel, PyTorch) unpack to a few GiB, a whole
 /// `dotnet/sdk` or `ruby` image to 1-2 GiB.
-const MAX_UNPACKED: u64 = 32 << 30;
-const MAX_ENTRIES: u64 = 2_000_000;
+pub const MAX_UNPACKED: u64 = 32 << 30;
+pub const MAX_ENTRIES: u64 = 2_000_000;
 
 fn remember_dir(modes: &mut Vec<(PathBuf, u32)>, index: &mut HashMap<PathBuf, usize>, path: &Path, mode: u32) {
     match index.get(path) {

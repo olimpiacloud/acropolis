@@ -46,7 +46,7 @@ A build step is the app's code. As root, and unless `--hermetic off` is passed, 
 - **Writable:** only the directories of the step: the copy of the source when the step runs in it, the `HOME` of the app's cache, the caches of its toolchain (Go build cache, Cargo home and target, Node compile cache), the `tmp`, `out`, `home` and `gopath` directories of its build, and its `/tmp`. Never the root of the app's cache, the root of the work directory, the store or the toolchains.
 - A step whose working directory resolves into a hidden place does not start.
 
-Steps of Python, Ruby, PHP, Java, .NET, Elixir and apt run inside the root filesystem of an official image, entered with `pivot_root`: they see that image, the copy of the app, their own caches and, read-only under `/opt/layerpack`, the toolchains their step uses. They see nothing else of the builder besides its DNS configuration and a read-only `/sys`.
+Steps of Python, Ruby, PHP, Java, .NET, Elixir and apt, and the steps a config adds, run inside the root filesystem of an official image, entered with `pivot_root`: they see that image and, read-only under `/opt/layerpack`, the toolchains their step uses. A build step of a provider also sees the copy of the app and its own caches. A step that a config adds sees neither, and gets the files of the app it declares in `inputs` and what the steps it names left; the exception is a step that takes the build as input (`{ "step": "build" }`), which sees the copy of the app and the caches of the app as a build step does. They see nothing else of the builder besides its DNS configuration and a read-only `/sys`.
 
 What the sandbox does not do:
 
@@ -65,5 +65,16 @@ That holds for builds in one container and for containers that share the home or
 An image named by the repo (`deploy.inputs[].image`) is pulled without credentials, and it reuses an unpacked layer only when a pull without credentials downloaded that layer before and its digest matched. The record of that pull does not say which registry served it: any pull without credentials of that digest counts. A layer that only a pull with the operator's credentials unpacked is downloaded again from the registry the repo named, and it is never taken from the store. Layers that such images pulled are shared between them: knowing a digest is enough to get one.
 
 That is all a shared home promises. Builds still share the kernel, the builder's filesystem outside the home, its network and its resources, and they all run as root: one kernel bug or one readable secret reaches every app. Apps that use the same `LAYERPACK_CACHE_KEY` share everything in that cache, and a cache tarball given to `layerpack cache import` is trusted as the app's own. Layerpack is not a VM boundary: **run one build per throwaway container.**
+
+### The cache of an app
+
+The cache of an app holds what its build steps left: compiled code, package caches, system packages, and the results of the steps of its config, which the next build reuses without running them. Some of those results are layers of the next image, and others are the files that later steps run over.
+
+**A cache is as trusted as the code of the app it belongs to.** Whoever can write an app's cache, in the home or in the archive that `layerpack cache import` reads, can choose what its next image contains. Layerpack checks that an imported archive brings no link that leaves it, and that each kept result is the content its own record describes. That catches damage. It does not tell a result that a build wrote from one that somebody wrote in its place: the record travels in the same archive. So:
+
+- never import a cache written by someone whose code you would not build;
+- keep one cache per app: one `LAYERPACK_CACHE_KEY`, one archive, one place to store it that only that app's builds can write.
+
+What a step writes into its own files stays in the cache and in its exports, as in a Docker layer: a step that writes a token to a file keeps the token there. Layerpack itself never writes the value of a variable. It writes a SHA-256 that covers the values together with everything else a step reads, so whoever holds an app's cache and knows the other inputs can test guesses of a value with little entropy. Store a cache where you would store the secrets of the app.
 
 Out of scope: what a build script can do *inside* its own step (it is the customer's code and runs as such), and isolating builds from different customers that share a container.

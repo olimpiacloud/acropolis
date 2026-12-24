@@ -40,7 +40,7 @@ Busca los providers en el mismo orden que Railpack. Una app con `go.mod` y `pack
 
 ## Las cachés
 
-Todo lo que Layerpack guarda está en una carpeta, el **home**: `~/.cache/layerpack`, o la que indique `--home`. Tiene las herramientas y los paquetes, compartidos por todas las apps, y una caché por app con lo que ya compiló. Los paquetes del sistema que solo necesita la imagen se guardan ahí hasta una semana, para que las actualizaciones lleguen a tu imagen.
+Todo lo que Layerpack guarda está en una carpeta, el **home**: `~/.cache/layerpack`, o la que indique `--home`. Tiene las herramientas y los paquetes, compartidos por todas las apps, y una caché por app con lo que ya compiló. Los paquetes del sistema, para el build o para la imagen, se guardan ahí hasta una semana, para que las actualizaciones lleguen a tu imagen. Un paso que agregas en `layerpack.json` se guarda hasta que [cambia algo de lo que lee](/es/configuration#your-own-steps).
 
 En una máquina que empieza vacía, `layerpack cache` saca y pone la caché de una app como un archivo. Está en [Uso](/es/usage#keep-the-cache-between-machines).
 

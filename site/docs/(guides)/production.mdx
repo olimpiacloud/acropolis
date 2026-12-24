@@ -8,7 +8,7 @@ description: Run Layerpack in CI or inside a platform.
 - Pin the version of the binary or of the builder image, and verify it when you [install](/install) it.
 - Give each build its own container, with memory, disk and time limits.
 - Block the internal network and the cloud metadata address (`169.254.169.254`) for that container.
-- Set `LAYERPACK_CACHE_KEY` per app, and don't share a cache between owners.
+- Set `LAYERPACK_CACHE_KEY` per app, and keep one cache per app. A cache is as trusted as the code of its app: whoever can write it can choose what the next image contains. Never import a cache written by someone whose code you would not build, and store it where you would store the app's secrets: it holds what the build steps wrote.
 - Set `SOURCE_DATE_EPOCH` to the time of each deploy, so that [static sites answer `304`](/usage#static-sites-and-the-browser-cache).
 - Act on the [exit code](/usage#read-the-result-from-a-script): retry only `75`, and only once.
 

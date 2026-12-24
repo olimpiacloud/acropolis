@@ -161,6 +161,16 @@ fn member_paths(dir: &Path, plan: &Plan) -> Option<Vec<String>> {
             out.push(f.to_string());
         }
     }
+    for s in &plan.steps {
+        if let Action::Files { include, .. } = &s.action {
+            if include.is_empty() || include.iter().any(|p| p.contains(['*', '?', '[', '!'])) {
+                return None;
+            }
+            for p in include {
+                out.push(inside(&root, &root, p.trim_start_matches('/'))?);
+            }
+        }
+    }
     for (_, patch) in crate::run::patched_dependencies(&root) {
         out.push(inside(&root, &root, &patch)?);
     }
@@ -362,6 +372,40 @@ mod tests {
                 "pnpm-workspace.yaml"
             ]
         );
+    }
+
+    #[test]
+    fn member_watches_the_files_its_steps_declare() {
+        let dir = fixture("bun-member-dev-tsconfig").join("apps/app");
+        let with = |include: &[&str]| {
+            let mut plan = crate::plan_app(&dir, &crate::Env::default()).unwrap();
+            plan.steps.push(crate::plan::Step {
+                id: "input-custom-x".into(),
+                name: "files for step x".into(),
+                action: Action::Files {
+                    include: include.iter().map(|p| p.to_string()).collect(),
+                    exclude: vec![],
+                },
+                deps: vec![],
+                hash: String::new(),
+            });
+            watch_paths(&dir, &plan)
+        };
+        assert_eq!(
+            with(&["scripts/gen.sh", "./tools/", "apps/app/assets"]),
+            [
+                "apps/app",
+                "bun.lock",
+                "package.json",
+                "packages/a",
+                "packages/tsconfig",
+                "scripts/gen.sh",
+                "tools"
+            ]
+        );
+        for everything in [&[][..], &["scripts/*.sh"], &["../outside"], &["scripts", "!scripts/x"]] {
+            assert_eq!(with(everything), ["."], "{everything:?}");
+        }
     }
 
     #[test]

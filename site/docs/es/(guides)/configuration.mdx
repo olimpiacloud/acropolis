@@ -28,7 +28,7 @@ La mayoría de las apps no necesita nada. Si el plan está mal, corrige solo esa
 | `provider` | Usa este provider en lugar de detectarlo. |
 | `packages` | Herramientas extra para el build, como `{ "jq": "latest" }`. |
 | `buildAptPackages` | Paquetes de Debian para el build. |
-| `steps.<nombre>` | Reemplaza un paso o agrega otro: `commands`, `variables`, `secrets`, `deployOutputs`. |
+| `steps.<nombre>` | Reemplaza un paso o agrega otro: `commands`, `variables`, `secrets`, `inputs`, `deployOutputs`. Mira [Tus propios pasos](#your-own-steps). |
 | `deploy.startCommand` | Cómo arranca la imagen. |
 | `deploy.aptPackages` | Paquetes de Debian en la imagen. |
 | `deploy.paths` | Carpetas que se suman al `PATH` de la imagen. |
@@ -38,7 +38,67 @@ La mayoría de las apps no necesita nada. Si el plan está mal, corrige solo esa
 
 Una clave desconocida detiene el build, así un error de tipeo se nota enseguida.
 
-**¿Vienes de Railpack?** Layerpack lee tu `railpack.json` tal como está. Acepta `caches`, los `secrets` del nivel superior, los `inputs` de un paso y `deploy.base`, pero no tienen efecto.
+**¿Vienes de Railpack?** Layerpack lee tu `railpack.json` tal como está. Acepta `caches`, los `secrets` del nivel superior, el input de un paso desde una imagen y `deploy.base`, pero no tienen efecto.
+
+## Tus propios pasos [#your-own-steps]
+
+Un paso que agregas se ejecuta en la imagen del build, en un `/app` vacío, con `buildAptPackages` y `packages` ya instalados. Una app de Python es la excepción para `buildAptPackages`: se instalan dentro de su paso de build, y un paso que agregas no los tiene. Lo que nombra en `deployOutputs` va a la imagen.
+
+```json layerpack.json
+{
+  "buildAptPackages": ["ca-certificates", "curl"],
+  "steps": {
+    "tool": {
+      "inputs": [],
+      "commands": ["curl -fsSL -o /opt/tool https://example.com/tool-1.2.3 && chmod +x /opt/tool"],
+      "secrets": [],
+      "deployOutputs": ["/opt/tool"]
+    },
+    "sprite": {
+      "inputs": [{ "local": true, "include": ["assets/icons", "scripts/sprite.sh"] }],
+      "commands": ["sh scripts/sprite.sh"],
+      "secrets": [],
+      "deployOutputs": ["sprite.svg"]
+    }
+  }
+}
+```
+
+Un paso recibe archivos solo si los pide en `inputs`:
+
+| input | qué recibe el paso |
+| --- | --- |
+| `[]` o `["..."]` | Nada de la app. |
+| `{ "local": true, "include": ["scripts"] }` | Esos archivos y carpetas de la app, en `/app`. Sin `include`, la app entera. Un comando `{ "src": "a", "dest": "b" }` también pide `a`. |
+| `{ "step": "tool" }` | Lo que dejó otro de tus pasos, salvo su `/tmp` y su `/run`. Lo que ese paso nombra ahí en sus propios `deployOutputs` igual va a la imagen. Si ese paso toma el build como input, este también. |
+| `{ "step": "build" }` | La app como la dejó el build, con sus dependencias. El paso se ejecuta después del build, y lo que escribe en `/app` queda ahí. Con otro paso a su lado en `inputs`, los archivos y carpetas que ese paso dejó en `/app` se ponen primero en la app, sobre lo que haya en esas rutas; los enlaces no. |
+
+Las rutas son relativas a la carpeta desde la que Layerpack construye: la raíz del workspace si la app es parte de uno. Una ruta relativa en `deployOutputs` parte de `/app`. Para un paso que toma el build como input es esa ruta de la app, como la dejaron los pasos: `.` y `..` no se aceptan, y un enlace en esa ruta va a la imagen como enlace. Para cualquier otro paso toma lo que el paso escribió ahí: los archivos que pidió en `inputs` no son parte de su salida, salvo que el paso los escriba de nuevo.
+
+Un paso sin `inputs` tampoco recibe nada de la app, y `layerpack plan` y `layerpack build` lo dicen en una nota. `"inputs": []` indica que eso es lo que quieres. En un `railpack.json` que también lee Railpack, escribe `"inputs": ["..."]`: Layerpack lee los dos igual, pero en Railpack una lista vacía deja al paso sin su input por defecto, la imagen del build con sus paquetes, y `["..."]` lo conserva.
+
+**¿Vienes de 0.5?** Un paso empezaba en la copia de la app sobre la que trabaja el build, después del build. Ahora empieza en un `/app` vacío, al lado del build.
+
+```json
+{ "steps": { "sprite": { "commands": ["sh scripts/sprite.sh > /sprite.svg"], "deployOutputs": ["/sprite.svg"] } } }
+```
+
+falla con `scripts/sprite.sh: No such file`, y un paso como `cp -r public /out || true` da otro resultado sin fallar. Una línea devuelve el comportamiento anterior:
+
+```json
+{ "steps": { "sprite": { "inputs": [{ "step": "build" }], "commands": ["sh scripts/sprite.sh > /sprite.svg"], "deployOutputs": ["/sprite.svg"] } } }
+```
+
+Es mejor nombrar lo que el paso lee, como en el primer ejemplo: solo así Layerpack puede reutilizarlo.
+
+**Un paso se ejecuta otra vez solo si cambia algo de lo que lee:** sus comandos, sus variables, los archivos que pidió, los paquetes del build, las herramientas del plan o los pasos que toma como input. Si no, Layerpack reutiliza lo que el paso dejó en el build anterior, que viaja en la [caché de la app](/es/usage#keep-the-cache-between-machines).
+
+- Un paso ve todas las variables que pasas con `-e`, y un cambio en cualquiera lo ejecuta otra vez. Nombra las que necesita en `secrets`, o `[]` si no necesita ninguna.
+- Layerpack nunca escribe el valor de una variable: los valores cuentan a través de un hash. Lo que un paso escribe en sus propios archivos sí se guarda, como en una capa de Docker: un paso que escribe un token en un archivo deja el token en la caché de la app y en cada exportación.
+- Layerpack no mira lo que un comando descarga. El mismo comando cuenta como el mismo resultado, igual que un `RUN` en un Dockerfile: pon la versión o un checksum en el comando, y cambia el comando para descargar de nuevo.
+- `buildAptPackages` y `packages` se instalan otra vez cada semana, para recibir actualizaciones. Los pasos que los usan se ejecutan otra vez en ese momento.
+- Un paso que toma el build como input se ejecuta en cada build, igual que el build. Solo un paso así tiene las cachés de paquetes de la app bajo `/root` (pip, Composer, Maven y similares): cualquier otro paso descarga lo que instala cada vez que se ejecuta.
+- `LAYERPACK_NO_CACHE=1` ejecuta todo otra vez.
 
 ## Variables
 

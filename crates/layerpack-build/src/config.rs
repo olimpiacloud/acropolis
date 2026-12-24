@@ -196,6 +196,7 @@ pub fn apply(cfg: &Config, env: &mut Env) -> Result<()> {
                 "commands": step.commands,
                 "variables": step.variables,
                 "secrets": step.secrets,
+                "inputs": step.inputs,
                 "deployOutputs": step.deploy_outputs,
             })),
         }

@@ -60,8 +60,27 @@ enum Out {
     Tool(Installed),
     Npm(Arc<NpmState>),
     Layer(Layer),
+    Layers(Arc<HashMap<String, Layer>>),
     Pushed(String),
     Upper(PathBuf),
+    Kept(Arc<Kept>),
+}
+
+struct Kept {
+    id: String,
+    dir: PathBuf,
+}
+
+impl Kept {
+    fn in_dir(id: String, dir: PathBuf) -> Out {
+        Out::Kept(Arc::new(Kept { id, dir }))
+    }
+}
+
+struct Keyed {
+    key: String,
+    whole: bool,
+    layers: Vec<(String, String)>,
 }
 
 struct AppCache {
@@ -462,6 +481,8 @@ struct Ctx {
     late: Mutex<HashMap<String, Vec<StepFuture>>>,
     /// Layer steps whose result goes to the app's cache, with its key.
     system_layers: Mutex<HashMap<String, String>>,
+    made: Mutex<HashMap<String, (Layer, bool)>>,
+    merged: Mutex<std::collections::HashSet<String>>,
     step_dirs: Vec<PathBuf>,
     gates: Gates,
 }
@@ -731,6 +752,8 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         base_copy: Mutex::new(None),
         late: Mutex::new(HashMap::new()),
         system_layers: Mutex::new(HashMap::new()),
+        made: Mutex::new(HashMap::new()),
+        merged: Mutex::default(),
         step_dirs,
         gates: Gates::default(),
     });
@@ -880,6 +903,9 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
     }
     if let Some(e) = first_err {
         return Err(anyhow::Error::new(StepError(e)));
+    }
+    if let Some(cache) = &ctx.cache {
+        sweep_kept(cache, &plan);
     }
     let layers: Vec<Layer> = plan
         .image
@@ -1390,6 +1416,25 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             layerpack_events::log(&step.id, format!("{:.1} MB", n as f64 / 1e6));
             Ok(Out::None)
         }
+        Action::Files { include, exclude } => {
+            let app = ctx.opts.app_dir.clone();
+            let ex = with_config_excludes(ctx, exclude);
+            let include = include.clone();
+            let base = ctx.work.join(format!("run-{}", step.id));
+            std::fs::create_dir(&base).with_context(|| format!("creating {}", base.display()))?;
+            let upper = base.join("upper");
+            let to = upper.join("app");
+            let files = tokio::task::spawn_blocking(move || {
+                let ig = Ignore::load(&app, &ex)?;
+                crate::keep::copy_files(&app, &to, &ig, &include)
+            })
+            .await??;
+            layerpack_events::log(
+                &step.id,
+                format!("{} files, {:.1} MB", files.count, files.bytes as f64 / 1e6),
+            );
+            Ok(Kept::in_dir(files.digest, upper))
+        }
         Action::NpmInstall {
             target,
             scripts,
@@ -1737,164 +1782,33 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             res?;
             Ok(Out::None)
         }
-        Action::ImageRun {
-            image,
-            commands,
-            env,
-            network,
-            mount_app,
-            after,
-            tools,
-            lowers,
-        } => {
-            let image = if image == "@base" {
-                ctx.base()
-                    .map(|b| b.reference.to_string())
-                    .ok_or_else(|| anyhow!("no base image resolved"))?
-            } else if let Some(variant) = image.strip_prefix("@base-variant:") {
-                let (from, to) = variant
-                    .split_once('=')
-                    .ok_or_else(|| anyhow!("invalid image alias {image}"))?;
-                let base = ctx.base().ok_or_else(|| anyhow!("no base image resolved"))?;
-                let mut r = base.reference.clone();
-                r.digest = None;
-                r.tag = r.tag.map(|t| t.replacen(from, to, 1));
-                r.to_string()
-            } else {
-                resolve_alias(ctx, image).await?
-            };
-            let resolved = resolve_image(ctx, &image).await?;
-            if let Some(layer) = system_layer_step(ctx, step) {
-                let key = system_layer_key(ctx, step, layer, &resolved.manifest_digest);
-                if let Some(l) = load_system_layer(ctx, &layer.id, &key).await {
-                    layerpack_events::log(&step.id, "reused from the previous build");
-                    return Ok(Out::Layer(l));
-                }
-                ctx.system_layers.lock().unwrap().insert(layer.id.clone(), key);
-            }
-            let (mut lower, image_env) = resolved_rootfs(ctx, &resolved).await?;
-            for prev in after.iter().chain(lowers.iter()) {
-                match ctx.get(prev) {
-                    Out::Upper(p) => lower.push(p),
-                    _ => bail!("step {prev} has no filesystem output"),
-                }
-            }
-            let base = ctx.work.join(format!("run-{}", step.id));
-            let upper = base.join("upper");
-            let mut full_env: BTreeMap<String, String> = image_env;
-            full_env
-                .entry("PATH".into())
-                .or_insert_with(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
-            full_env.insert("HOME".into(), "/root".into());
-            full_env.insert("SOURCE_DATE_EPOCH".into(), "0".into());
-            for (k, v) in env {
-                let v = ctx.subst(v);
-                let placeholder = format!("${{{k}}}");
-                let v = if v.contains(&placeholder) {
-                    v.replace(&placeholder, full_env.get(k).map(|s| s.as_str()).unwrap_or(""))
-                } else {
-                    v
-                };
-                full_env.insert(k.clone(), v);
-            }
-            let mut binds = Vec::new();
-            let installed = ctx.tools();
-            let mut extra_path = Vec::new();
-            for t in tools {
-                let inst = installed
-                    .iter()
-                    .find(|i| &i.name == t)
-                    .ok_or_else(|| anyhow!("toolchain {t} not installed"))?;
-                let root = format!("/opt/layerpack/{}", t.replace(':', "-"));
-                let rel = inst
-                    .bin_dir
-                    .strip_prefix(&inst.root)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| "bin".into());
-                binds.push(layerpack_exec::rootfs::Bind {
-                    host: inst.root.clone(),
-                    guest: root.clone(),
-                    readonly: true,
-                });
-                extra_path.push(format!("{root}/{rel}"));
-            }
-            if !extra_path.is_empty() {
-                let p = full_env.get("PATH").cloned().unwrap_or_default();
-                full_env.insert("PATH".into(), format!("{}:{p}", extra_path.join(":")));
-            }
-            if *mount_app {
-                binds.push(layerpack_exec::rootfs::Bind {
-                    host: ctx.src.clone(),
-                    guest: "/app".into(),
-                    readonly: false,
-                });
-                if let Some(c) = &ctx.cache {
-                    for (name, guest) in dirs::IMAGE_CACHES.iter().copied() {
-                        let host = c.dir.join(name);
-                        dirs::real_dir(&host)?;
-                        binds.push(layerpack_exec::rootfs::Bind {
-                            host,
-                            guest: guest.into(),
-                            readonly: false,
-                        });
-                    }
-                    trim_compile_cache(&c.dir.join("root-cache/node-compile"));
-                    full_env
-                        .entry("NODE_COMPILE_CACHE".into())
-                        .or_insert_with(|| "/root/.cache/node-compile".into());
-                    if full_env.contains_key("UV_CACHE_DIR") {
-                        full_env.insert("UV_CACHE_DIR".into(), "/root/.cache/uv".into());
-                    }
-                    full_env
-                        .entry("COMPOSER_CACHE_DIR".into())
-                        .or_insert_with(|| "/root/.cache/composer".into());
-                    full_env
-                        .entry("PIP_CACHE_DIR".into())
-                        .or_insert_with(|| "/root/.cache/pip".into());
-                }
-            }
-            let spec = layerpack_exec::rootfs::RootfsRun {
-                step: step.id.clone(),
-                lower,
-                upper: upper.clone(),
-                work: base.join("work"),
-                merged: base.join("merged"),
-                binds,
-                argv: vec!["/bin/sh".into(), "-c".into(), commands.join(" && ")],
-                env: full_env,
-                cwd: if *mount_app { "/app".into() } else { "/".into() },
-                network: *network,
-            };
-            let _pass = match mount_app {
-                true => Some(ctx.gates.enter(&ctx.src, Party::Steps).await),
-                false => None,
-            };
-            layerpack_exec::rootfs::run(spec).await?;
-            Ok(Out::Upper(upper))
-        }
+        Action::ImageRun { .. } => run_image(ctx, step).await,
         Action::Layer { dest, from } => {
             let key = layer_cache_key(ctx, step, from);
-            let ready = match from {
+            let made = ctx.made.lock().unwrap().remove(&step.id);
+            let fresh = made.as_ref().is_some_and(|(_, fresh)| *fresh);
+            let ready = made.map(|(layer, _)| layer).or_else(|| match from {
                 LayerFrom::Upper { step: source, .. } => match ctx.get(source) {
-                    Out::Layer(l) => Some(l),
+                    Out::Layers(kept) => kept.get(&step.id).cloned(),
                     _ => None,
                 },
                 _ => None,
-            };
+            });
             let cached = ready.or_else(|| key.as_ref().and_then(|k| load_cached_layer(ctx, k)));
-            let reused = cached.is_some();
+            let reused = cached.is_some() && !fresh;
             let layer = match cached {
                 Some(l) => l,
                 None => build_layer(ctx, step, dest, from).await?,
             };
             if let Some(k) = &key
                 && !reused
+                && !fresh
             {
                 save_cached_layer(ctx, k, &layer);
             }
             let system_key = ctx.system_layers.lock().unwrap().remove(&step.id);
             if let Some(k) = system_key {
-                save_system_layer(ctx, &step.id, &k, &layer);
+                save_kept(ctx, "system", &step.id, &k, &layer);
             }
             if reused {
                 layerpack_events::log(&step.id, "reused layer built from the same inputs");
@@ -1967,6 +1881,189 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 Ok(Out::Pushed(assembled.manifest_digest))
             }
         }
+    }
+}
+
+async fn run_image(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
+    let Action::ImageRun {
+        image,
+        commands,
+        env,
+        network,
+        mount_app,
+        after,
+        tools,
+        lowers,
+    } = &step.action
+    else {
+        bail!("step {} does not run in an image", step.id);
+    };
+    let known = (image == "@base").then(|| ctx.base()).flatten();
+    let image = if image == "@base" {
+        ctx.base()
+            .map(|b| b.reference.to_string())
+            .ok_or_else(|| anyhow!("no base image resolved"))?
+    } else if let Some(variant) = image.strip_prefix("@base-variant:") {
+        let (from, to) = variant
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid image alias {image}"))?;
+        let base = ctx.base().ok_or_else(|| anyhow!("no base image resolved"))?;
+        let mut r = base.reference.clone();
+        r.digest = None;
+        r.tag = r.tag.map(|t| t.replacen(from, to, 1));
+        r.to_string()
+    } else {
+        resolve_alias(ctx, image).await?
+    };
+    let resolved = match known {
+        Some(base) => base,
+        None => Arc::new(resolve_image(ctx, &image).await?),
+    };
+    let base = ctx.work.join(format!("run-{}", step.id));
+    let upper = base.join("upper");
+    let mut full_env: BTreeMap<String, String> = image_env(&resolved);
+    full_env
+        .entry("PATH".into())
+        .or_insert_with(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    full_env.insert("HOME".into(), "/root".into());
+    full_env.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+    for (k, v) in env {
+        let v = ctx.subst(v);
+        let placeholder = format!("${{{k}}}");
+        let v = if v.contains(&placeholder) {
+            v.replace(&placeholder, full_env.get(k).map(|s| s.as_str()).unwrap_or(""))
+        } else {
+            v
+        };
+        full_env.insert(k.clone(), v);
+    }
+    let mut binds = Vec::new();
+    let installed = ctx.tools();
+    let mut extra_path = Vec::new();
+    let mut versions = Vec::new();
+    for t in tools {
+        let inst = installed
+            .iter()
+            .find(|i| &i.name == t)
+            .ok_or_else(|| anyhow!("toolchain {t} not installed"))?;
+        versions.push(format!("{}={}", inst.name, inst.version));
+        let root = format!("/opt/layerpack/{}", t.replace(':', "-"));
+        let rel = inst
+            .bin_dir
+            .strip_prefix(&inst.root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "bin".into());
+        binds.push(layerpack_exec::rootfs::Bind {
+            host: inst.root.clone(),
+            guest: root.clone(),
+            readonly: true,
+        });
+        extra_path.push(format!("{root}/{rel}"));
+    }
+    if !extra_path.is_empty() {
+        let p = full_env.get("PATH").cloned().unwrap_or_default();
+        full_env.insert("PATH".into(), format!("{}:{p}", extra_path.join(":")));
+    }
+    let keyed = keyed_step(ctx, step, &resolved.manifest_digest, &full_env, &versions);
+    if let Some(keyed) = &keyed {
+        if let Some(out) = load_keyed(ctx, step, keyed).await {
+            layerpack_events::log(&step.id, "reused from the previous build");
+            return Ok(out);
+        }
+        forget_kept(ctx, "step", &step.id);
+        for (id, _) in &keyed.layers {
+            forget_kept(ctx, "system", id);
+        }
+    }
+    let (mut lower, _) = resolved_rootfs(ctx, &resolved).await?;
+    for prev in after.iter().chain(lowers.iter()) {
+        lower.push(upper_dir(ctx, prev)?);
+    }
+    if *mount_app {
+        binds.push(layerpack_exec::rootfs::Bind {
+            host: ctx.src.clone(),
+            guest: "/app".into(),
+            readonly: false,
+        });
+        if let Some(c) = &ctx.cache {
+            for (name, guest) in dirs::IMAGE_CACHES.iter().copied() {
+                let host = c.dir.join(name);
+                dirs::real_dir(&host)?;
+                binds.push(layerpack_exec::rootfs::Bind {
+                    host,
+                    guest: guest.into(),
+                    readonly: false,
+                });
+            }
+            trim_compile_cache(&c.dir.join("root-cache/node-compile"));
+            full_env
+                .entry("NODE_COMPILE_CACHE".into())
+                .or_insert_with(|| "/root/.cache/node-compile".into());
+            if full_env.contains_key("UV_CACHE_DIR") {
+                full_env.insert("UV_CACHE_DIR".into(), "/root/.cache/uv".into());
+            }
+            full_env
+                .entry("COMPOSER_CACHE_DIR".into())
+                .or_insert_with(|| "/root/.cache/composer".into());
+            full_env
+                .entry("PIP_CACHE_DIR".into())
+                .or_insert_with(|| "/root/.cache/pip".into());
+        }
+    }
+    let spec = layerpack_exec::rootfs::RootfsRun {
+        step: step.id.clone(),
+        lower,
+        upper: upper.clone(),
+        work: base.join("work"),
+        merged: base.join("merged"),
+        binds,
+        argv: vec!["/bin/sh".into(), "-c".into(), commands.join(" && ")],
+        env: full_env,
+        cwd: if *mount_app { "/app".into() } else { "/".into() },
+        network: *network,
+    };
+    if *mount_app {
+        let custom = ctx.plan.facts.get("custom-steps").cloned().unwrap_or_default();
+        for prev in lowers.iter().filter(|l| custom.split(' ').any(|id| id == *l)) {
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            if !ctx.merged.lock().unwrap().insert(prev.clone()) {
+                continue;
+            }
+            let (from, to) = (upper_dir(ctx, prev)?, ctx.src.clone());
+            let files = pass
+                .hold(move || crate::keep::merge_app(&from, &to))
+                .await?
+                .with_context(|| format!("putting what step {prev} left under /app into the app"))?;
+            if files > 0 {
+                layerpack_events::log(&step.id, format!("{files} files of {prev} under /app put into the app"));
+            }
+        }
+    }
+    let _pass = match mount_app {
+        true => Some(ctx.gates.enter(&ctx.src, Party::Steps).await),
+        false => None,
+    };
+    layerpack_exec::rootfs::run(spec).await?;
+    if runs_under(&ctx.plan, &step.id) {
+        for layer in layers_of(&ctx.plan, &step.id) {
+            if let Action::Layer {
+                dest,
+                from: LayerFrom::Upper { include, exclude, .. },
+            } = &layer.action
+            {
+                let made = upper_layer(ctx, &layer.id, upper.clone(), dest, include, exclude).await?;
+                ctx.made.lock().unwrap().insert(layer.id.clone(), (made, true));
+            }
+        }
+        let dir = upper.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || drop_volatile(&dir)).await? {
+            layerpack_events::log(&step.id, format!("not kept for the next build: {e:#}"));
+            return Ok(Out::Upper(upper));
+        }
+    }
+    match keyed {
+        Some(keyed) => keep_step(ctx, step, keyed, upper).await,
+        None => Ok(Out::Upper(upper)),
     }
 }
 
@@ -2433,9 +2530,15 @@ async fn resolve_alias(ctx: &Arc<Ctx>, image: &str) -> Result<String> {
 }
 
 async fn resolve_image(ctx: &Arc<Ctx>, image: &str) -> Result<ResolvedImage> {
-    ctx.registry
+    if let Some(resolved) = load_cached_image(ctx, image) {
+        return Ok(resolved);
+    }
+    let resolved = ctx
+        .registry
         .resolve(&Reference::parse(image)?, &ctx.opts.platform)
-        .await
+        .await?;
+    save_cached_image(ctx, image, &resolved);
+    Ok(resolved)
 }
 
 fn repo_image(image: &str, env: &Env) -> Result<Reference> {
@@ -2556,7 +2659,7 @@ async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTre
     resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
 }
 
-async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
+fn image_env(resolved: &ResolvedImage) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if let Some(list) = resolved
         .config
@@ -2570,6 +2673,11 @@ async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Ve
             }
         }
     }
+    env
+}
+
+async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
+    let env = image_env(resolved);
     let rootfs_root = rootfs_root(&ctx.opts.home)?;
     let futs = resolved.manifest.layers.iter().map(|layer| {
         let ctx = ctx.clone();
@@ -3023,35 +3131,197 @@ fn layer_cache_key(ctx: &Arc<Ctx>, step: &Step, from: &LayerFrom) -> Option<Stri
     Some(layerpack_store::sha256_bytes(text.as_bytes()).hex())
 }
 
-/// The layer of a step that only installs system packages, when nothing else needs that step's files.
-fn system_layer_step<'a>(ctx: &'a Ctx, step: &Step) -> Option<&'a Step> {
-    let Action::ImageRun { mount_app: false, .. } = &step.action else {
+/// A step that mounts nothing of the build tree has a key when everything it reads has one: the image, its command
+/// and variables, its tools and the files of the steps under it. Layerpack's own package steps also change with the
+/// week, so a rebuild days later gets the security updates.
+fn keyed_step(ctx: &Ctx, step: &Step, image: &str, env: &BTreeMap<String, String>, tools: &[String]) -> Option<Keyed> {
+    let Action::ImageRun {
+        mount_app: false,
+        after,
+        lowers,
+        ..
+    } = &step.action
+    else {
         return None;
     };
     ctx.cache.as_ref()?;
-    let mut users = ctx.plan.steps.iter().filter(|s| s.deps.contains(&step.id));
-    let layer = users.next()?;
-    let only = users.next().is_none();
-    let whole =
-        matches!(&layer.action, Action::Layer { from: LayerFrom::Upper { step: from, .. }, .. } if *from == step.id);
-    (only && whole).then_some(layer)
-}
-
-/// Changes with the image, the packages and the week: a rebuild days later gets the security updates.
-fn system_layer_key(ctx: &Ctx, step: &Step, layer: &Step, image: &str) -> String {
+    let mut under = Vec::new();
+    for prev in after.iter().chain(lowers) {
+        match ctx.get(prev) {
+            Out::Kept(kept) => under.push(kept.id.clone()),
+            _ => return None,
+        }
+    }
+    let whole = runs_under(&ctx.plan, &step.id);
+    let layers = layers_of(&ctx.plan, &step.id);
+    if !whole && layers.is_empty() {
+        return None;
+    }
+    let custom = ctx
+        .plan
+        .facts
+        .get("custom-steps")
+        .is_some_and(|ids| ids.split(' ').any(|id| id == step.id));
     let week = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / (7 * 24 * 3600));
+    let key = crate::keep::step_key(&crate::keep::StepInputs {
+        image,
+        step: &step.hash,
+        env,
+        tools,
+        under: &under,
+        week: (!custom).then_some(week),
+    });
     let o = ctx.opts.layer;
-    let text = format!(
-        "v1 {} {image} {} {} {:?} {} {week}",
-        env!("CARGO_PKG_VERSION"),
-        step.hash,
-        layer.hash,
-        o.compression,
-        o.level
-    );
-    layerpack_store::sha256_bytes(text.as_bytes()).hex()
+    let layers = layers
+        .iter()
+        .map(|l| {
+            let text = format!("{key} {} {:?} {}", l.hash, o.compression, o.level);
+            (l.id.clone(), layerpack_store::sha256_bytes(text.as_bytes()).hex())
+        })
+        .collect();
+    Some(Keyed { key, whole, layers })
+}
+
+async fn load_keyed(ctx: &Arc<Ctx>, step: &Step, keyed: &Keyed) -> Option<Out> {
+    let blob = match keyed.whole {
+        true => Some(load_kept(ctx, "step", &step.id, &keyed.key).await?),
+        false => None,
+    };
+    let mut ready = HashMap::new();
+    for (id, key) in &keyed.layers {
+        ready.insert(id.clone(), load_kept(ctx, "system", id, key).await?);
+    }
+    let Some(blob) = blob else {
+        return Some(Out::Layers(Arc::new(ready)));
+    };
+    let base = ctx.work.join(format!("run-{}", step.id));
+    match unpack_kept(&base, blob.clone()).await {
+        Ok(bytes) => layerpack_events::log(
+            &step.id,
+            format!("{:.1} MB of the previous build unpacked", bytes as f64 / 1e6),
+        ),
+        Err(e) => {
+            layerpack_events::log(
+                &step.id,
+                format!("not reusing the previous build, its files cannot be unpacked: {e:#}"),
+            );
+            forget_kept(ctx, "step", &step.id);
+            for (id, _) in &keyed.layers {
+                forget_kept(ctx, "system", id);
+            }
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(base))
+                .await
+                .ok()?
+                .ok();
+            return None;
+        }
+    }
+    let mut made = ctx.made.lock().unwrap();
+    made.extend(ready.into_iter().map(|(id, layer)| (id, (layer, false))));
+    Some(Kept::in_dir(blob.diff_id.hex(), base.join("upper")))
+}
+
+fn layers_of<'a>(plan: &'a Plan, id: &str) -> Vec<&'a Step> {
+    plan.steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Layer { from: LayerFrom::Upper { step: from, .. }, .. } if from == id))
+        .collect()
+}
+
+async fn upper_layer(
+    ctx: &Arc<Ctx>,
+    id: &str,
+    upper: PathBuf,
+    dest: &str,
+    include: &[String],
+    exclude: &[String],
+) -> Result<Layer> {
+    let (opts, store, comment) = (ctx.opts.layer, ctx.store.clone(), id.to_string());
+    let (dest, include, exclude) = (dest.trim_matches('/').to_string(), include.to_vec(), exclude.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
+        source::stream_upper(&upper, &dest, &include, &exclude, &mut b)?;
+        b.finish()
+    })
+    .await?
+}
+
+fn runs_under(plan: &Plan, id: &str) -> bool {
+    plan.steps.iter().any(|s| {
+        matches!(&s.action, Action::ImageRun { after, lowers, .. }
+            if after.as_deref() == Some(id) || lowers.iter().any(|l| l == id))
+    })
+}
+
+fn drop_volatile(upper: &Path) -> Result<()> {
+    let dir = Dir::open(upper)?;
+    for name in ["tmp", "run"] {
+        dir.remove_all(name)?;
+    }
+    Ok(())
+}
+
+async fn keep_step(ctx: &Arc<Ctx>, step: &Step, keyed: Keyed, upper: PathBuf) -> Result<Out> {
+    ctx.system_layers.lock().unwrap().extend(keyed.layers);
+    if !keyed.whole {
+        return Ok(Out::Upper(upper));
+    }
+    let store = ctx.store.clone();
+    let (dir, comment) = (upper.clone(), step.id.clone());
+    let packed =
+        tokio::task::spawn_blocking(move || crate::keep::pack_upper(&store, &dir, &comment, crate::keep::LIMITS))
+            .await?;
+    match packed {
+        Ok(blob) => {
+            save_kept(ctx, "step", &step.id, &keyed.key, &blob);
+            Ok(Kept::in_dir(blob.diff_id.hex(), upper))
+        }
+        Err(e) => {
+            layerpack_events::log(&step.id, format!("not kept for the next build: {e:#}"));
+            Ok(Out::Upper(upper))
+        }
+    }
+}
+
+async fn unpack_kept(base: &Path, blob: Layer) -> Result<u64> {
+    std::fs::create_dir(base).with_context(|| format!("creating {}", base.display()))?;
+    let to = base.join("upper");
+    tokio::task::spawn_blocking(move || {
+        let packed = layerpack_oci::unpack::open_layer(&blob.path, &blob.media_type)?;
+        layerpack_oci::unpack::unpack_for_overlay(packed, &to)
+    })
+    .await?
+}
+
+fn upper_dir(ctx: &Ctx, id: &str) -> Result<PathBuf> {
+    match ctx.get(id) {
+        Out::Upper(dir) => Ok(dir),
+        Out::Kept(kept) => Ok(kept.dir.clone()),
+        _ => bail!("step {id} has no filesystem output"),
+    }
+}
+
+fn forget_kept(ctx: &Ctx, kind: &str, id: &str) {
+    let Some(cache) = &ctx.cache else { return };
+    let name = format!("{kind}-{}", crate::cache::sanitize_key(id));
+    for file in [format!("{name}.json"), format!("{name}.blob")] {
+        let _ = cache.root.remove_file(&file);
+    }
+}
+
+fn sweep_kept(cache: &AppCache, plan: &Plan) {
+    for name in cache.root.entries().unwrap_or_default() {
+        let name = name.to_string_lossy().into_owned();
+        let id = name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".blob"))
+            .and_then(|stem| stem.strip_prefix("step-").or_else(|| stem.strip_prefix("system-")));
+        if id.is_some_and(|id| plan.step(id).is_none()) {
+            let _ = cache.root.remove_file(&name);
+        }
+    }
 }
 
 /// The app's build steps can write in its cache, so a file there may be a link to another app's: these never follow one.
@@ -3068,32 +3338,47 @@ pub(crate) fn create_in_cache(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::options().write(true).create_new(true).open(path)
 }
 
-async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer> {
+async fn load_kept(ctx: &Arc<Ctx>, kind: &str, id: &str, key: &str) -> Option<Layer> {
     let dir = ctx.cache.as_ref()?.dir.clone();
-    let v: serde_json::Value =
-        serde_json::from_reader(open_in_cache(&dir.join(format!("system-{id}.json"))).ok()?).ok()?;
-    if v["key"].as_str()? != key {
+    let name = format!("{kind}-{}", crate::cache::sanitize_key(id));
+    let record = open_in_cache(&dir.join(format!("{name}.json"))).ok()?;
+    let read = serde_json::from_reader::<_, serde_json::Value>(record)
+        .ok()
+        .and_then(|v| Some((v["key"].as_str()?.to_string(), layer_from_json(&v, PathBuf::new())?)));
+    let Some((recorded, mut layer)) = read else {
+        layerpack_events::log(id, "not reusing the previous build: its record cannot be read");
+        forget_kept(ctx, kind, id);
+        return None;
+    };
+    if recorded != key {
         return None;
     }
-    let mut layer = layer_from_json(&v, PathBuf::new())?;
     layer.comment = id.to_string();
     let store = ctx.store.clone();
-    let blob = dir.join(format!("system-{id}.blob"));
+    let blob = dir.join(format!("{name}.blob"));
+    let limits = crate::keep::LIMITS;
     let checked = tokio::task::spawn_blocking(move || -> Result<Layer> {
         let mut file = open_in_cache(&blob)?;
+        if layer.size > limits.packed
+            || layer.uncompressed_size > limits.unpacked
+            || file.metadata()?.len() != layer.size
+        {
+            bail!("its size is not the recorded one, or is over the limit");
+        }
         // The store checks the digest while it takes the file.
         layer.path = store
-            .put_reader("system layer", &mut file, Some(layer.digest.clone()))?
+            .put_reader("kept step", &mut file, Some(layer.digest.clone()))?
             .path;
         check_kept_layer(&layer)?;
         Ok(layer)
     })
     .await
-    .ok()?;
+    .unwrap_or_else(|e| Err(anyhow!("{e}")));
     match checked {
         Ok(layer) => Some(layer),
         Err(e) => {
-            layerpack_events::log(id, format!("not reusing the layer of the previous build: {e:#}"));
+            layerpack_events::log(id, format!("not reusing the previous build: {e:#}"));
+            forget_kept(ctx, kind, id);
             None
         }
     }
@@ -3122,14 +3407,19 @@ fn check_kept_layer(layer: &Layer) -> Result<()> {
     Ok(())
 }
 
-fn save_system_layer(ctx: &Ctx, id: &str, key: &str, layer: &Layer) {
+fn save_kept(ctx: &Ctx, kind: &str, id: &str, key: &str, layer: &Layer) {
     let Some(cache) = &ctx.cache else { return };
+    let name = format!("{kind}-{}", crate::cache::sanitize_key(id));
     let mut v = layer_json(layer);
     v["key"] = key.into();
     let save = || -> Result<()> {
-        let mut blob = create_in_cache(&cache.dir.join(format!("system-{id}.blob")))?;
+        if layer.size > crate::keep::LIMITS.packed {
+            bail!("it is larger than {} GiB", crate::keep::LIMITS.packed >> 30);
+        }
+        let _ = std::fs::remove_file(cache.dir.join(format!("{name}.json")));
+        let mut blob = create_in_cache(&cache.dir.join(format!("{name}.blob")))?;
         std::io::copy(&mut std::fs::File::open(&layer.path)?, &mut blob)?;
-        serde_json::to_writer(create_in_cache(&cache.dir.join(format!("system-{id}.json")))?, &v)?;
+        serde_json::to_writer(create_in_cache(&cache.dir.join(format!("{name}.json")))?, &v)?;
         Ok(())
     };
     if let Err(e) = save() {
@@ -3197,6 +3487,100 @@ async fn github_latest_tag(repo: &str) -> Result<String> {
     Ok(loc.rsplit('/').next().unwrap_or("").to_string())
 }
 
+fn tree_layer(
+    store: &Store,
+    comment: &str,
+    opts: LayerOptions,
+    src: &Path,
+    dest: &str,
+    items: &[(String, String)],
+    through_links: bool,
+) -> Result<Layer> {
+    use layerpack_store::nofollow::Kind;
+    use std::os::unix::fs::PermissionsExt;
+    let tree = layerpack_store::nofollow::Root::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut b = layer::LayerBuilder::new(store, comment, opts)?;
+    let mut written = std::collections::HashSet::new();
+    let mut folders = |tw: &mut TarWriter<Vec<u8>>, path: &str| -> Result<()> {
+        for d in source::ancestors(path) {
+            if written.insert(d.clone()) {
+                tw.dir(&d, 0o755)?;
+            }
+        }
+        Ok(())
+    };
+    let mut head = TarWriter::new(Vec::new());
+    folders(&mut head, dest)?;
+    std::io::Write::write_all(&mut b, head.get_mut())?;
+    let covered = |at: usize, to: &str| {
+        items.iter().enumerate().any(|(other, (_, over))| {
+            other != at && (to.starts_with(&format!("{over}/")) || (to == over && other < at))
+        })
+    };
+    for (at, (from, to)) in items.iter().enumerate() {
+        if covered(at, to) {
+            continue;
+        }
+        let from = clean_relative(from)?;
+        let prefix = if dest.is_empty() {
+            to.clone()
+        } else {
+            format!("{dest}/{to}")
+        };
+        let parent = Path::new(&prefix)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let inside = if through_links {
+            if !src.join(from).exists() {
+                continue;
+            }
+            tree.resolve(from)
+                .with_context(|| format!("{from} must stay inside the build directory"))?
+        } else {
+            match tree.dir().kind(from) {
+                Ok(Some(Kind::File | Kind::Dir)) => PathBuf::from(from),
+                Ok(Some(Kind::Symlink)) => {
+                    let target = std::fs::read_link(src.join(from))?;
+                    let mut tw = TarWriter::new(Vec::new());
+                    folders(&mut tw, &parent)?;
+                    tw.symlink(&prefix, &target.to_string_lossy())?;
+                    std::io::Write::write_all(&mut b, tw.get_mut())?;
+                    continue;
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    layerpack_events::log(comment, format!("{from} is behind a link and is not taken"));
+                    continue;
+                }
+            }
+        };
+        let root = src.join(&inside);
+        let mut tw = TarWriter::new(Vec::new());
+        if root.is_file() {
+            folders(&mut tw, &parent)?;
+            let mut f = tree
+                .dir()
+                .open_file(&inside)
+                .with_context(|| format!("opening {}", root.display()))?;
+            let meta = f.metadata()?;
+            let mode = if meta.permissions().mode() & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            tw.file_reader(&prefix, mode, meta.len(), &mut f)?;
+            std::io::Write::write_all(&mut b, tw.get_mut())?;
+            continue;
+        }
+        let entries = source::walk(&root, &Ignore::new(&[]))?;
+        folders(&mut tw, &prefix)?;
+        std::io::Write::write_all(&mut b, tw.get_mut())?;
+        source::stream_tree_into(&root, &entries, &prefix, false, &mut b)?;
+    }
+    b.finish()
+}
+
 async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) -> Result<Layer> {
     let opts = ctx.opts.layer;
     let store = ctx.store.clone();
@@ -3256,80 +3640,17 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             .await?
         }
         LayerFrom::Paths { items } => {
-            let src = ctx.src.clone();
-            let items = items.clone();
+            let (src, items) = (ctx.src.clone(), items.clone());
             let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
-            pass.hold(move || {
-                let tree = layerpack_store::nofollow::Root::open(&src)
-                    .with_context(|| format!("opening {}", src.display()))?;
-                let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
-                let mut head = TarWriter::new(Vec::new());
-                for d in source::ancestors(&dest) {
-                    head.dir(&d, 0o755)?;
-                }
-                std::io::Write::write_all(&mut b, head.get_mut())?;
-                for (from, to) in &items {
-                    let from = clean_relative(from)?;
-                    if !src.join(from).exists() {
-                        continue;
-                    }
-                    let inside = tree
-                        .resolve(from)
-                        .with_context(|| format!("{from} must stay inside the build directory"))?;
-                    let root = src.join(&inside);
-                    if root.is_file() {
-                        let prefix = if dest.is_empty() {
-                            to.clone()
-                        } else {
-                            format!("{dest}/{to}")
-                        };
-                        let mut tw = TarWriter::new(Vec::new());
-                        let parent = Path::new(&prefix)
-                            .parent()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        for d in source::ancestors(&parent)
-                            .into_iter()
-                            .skip(source::ancestors(&dest).len())
-                        {
-                            tw.dir(&d, 0o755)?;
-                        }
-                        let mut f = tree
-                            .dir()
-                            .open_file(&inside)
-                            .with_context(|| format!("opening {}", root.display()))?;
-                        let meta = f.metadata()?;
-                        use std::os::unix::fs::PermissionsExt;
-                        tw.file_reader(
-                            &prefix,
-                            if meta.permissions().mode() & 0o111 != 0 {
-                                0o755
-                            } else {
-                                0o644
-                            },
-                            meta.len(),
-                            &mut f,
-                        )?;
-                        std::io::Write::write_all(&mut b, tw.get_mut())?;
-                        continue;
-                    }
-                    let prefix = if dest.is_empty() {
-                        to.clone()
-                    } else {
-                        format!("{dest}/{to}")
-                    };
-                    let entries = source::walk(&root, &Ignore::new(&[]))?;
-                    let mut sub_head = TarWriter::new(Vec::new());
-                    let base_anc = source::ancestors(&dest).len();
-                    for d in source::ancestors(&prefix).into_iter().skip(base_anc) {
-                        sub_head.dir(&d, 0o755)?;
-                    }
-                    std::io::Write::write_all(&mut b, sub_head.get_mut())?;
-                    source::stream_tree_into(&root, &entries, &prefix, false, &mut b)?;
-                }
-                b.finish()
-            })
-            .await?
+            pass.hold(move || tree_layer(&store, &comment, opts, &src, &dest, &items, true))
+                .await?
+        }
+        LayerFrom::Outputs { items } => {
+            let src = ctx.src.clone();
+            let items: Vec<(String, String)> = items.iter().map(|p| (p.clone(), format!("app/{p}"))).collect();
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            pass.hold(move || tree_layer(&store, &comment, opts, &src, &dest, &items, false))
+                .await?
         }
         LayerFrom::WorkFile { path, mode } => {
             let file = PathBuf::from(ctx.subst(path));
@@ -3411,18 +3732,8 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             include,
             exclude,
         } => {
-            let upper = match ctx.get(from_step) {
-                Out::Upper(p) => p,
-                _ => bail!("step {from_step} has no filesystem output"),
-            };
-            let include = include.clone();
-            let exclude = exclude.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
-                source::stream_upper(&upper, &dest, &include, &exclude, &mut b)?;
-                b.finish()
-            })
-            .await?
+            let upper = upper_dir(ctx, from_step)?;
+            upper_layer(ctx, &comment, upper, &dest, include, exclude).await
         }
         LayerFrom::ToolTree { tool } => {
             let t = ctx
@@ -3939,6 +4250,8 @@ mod tests {
             base_copy: Mutex::new(None),
             late: Mutex::new(HashMap::new()),
             system_layers: Mutex::new(HashMap::new()),
+            made: Mutex::new(HashMap::new()),
+            merged: Mutex::default(),
             gates: Gates::default(),
         })
     }
@@ -4942,6 +5255,974 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 Ok(layerpack_exec::Output { tail: vec![] })
             })
+        }
+    }
+
+    fn runs_alone(elf: &[u8]) -> bool {
+        let field = |at: usize, len: usize| {
+            elf.get(at..at + len)
+                .map(|b| b.iter().rev().fold(0u64, |n, byte| n << 8 | u64::from(*byte)))
+        };
+        let (Some(table), Some(size), Some(count)) = (field(0x20, 8), field(0x36, 2), field(0x38, 2)) else {
+            return false;
+        };
+        elf.starts_with(b"\x7fELF\x02\x01")
+            && (0..count).all(|i| field((table + i * size) as usize, 4).is_some_and(|kind| kind != 3))
+    }
+
+    fn busybox_image() -> Option<String> {
+        use std::io::{Read, Write};
+        let busybox = std::fs::read("/usr/bin/busybox").ok()?;
+        if unsafe { libc::geteuid() } != 0 || !runs_alone(&busybox) {
+            return None;
+        }
+        let mut tar = TarWriter::new(Vec::new());
+        tar.dir("bin", 0o755).unwrap();
+        tar.file_bytes("bin/busybox", 0o755, &busybox).unwrap();
+        for applet in ["sh", "cat", "mkdir", "ln", "chmod", "rm", "ls", "true"] {
+            tar.symlink(&format!("bin/{applet}"), "busybox").unwrap();
+        }
+        tar.file_bytes("etc/removed", 0o644, b"of the image").unwrap();
+        let layer = tar.finish().unwrap();
+        let digest = |bytes: &[u8]| layerpack_store::sha256_bytes(bytes).to_oci();
+        let config = serde_json::json!({
+            "architecture": layerpack_oci::image::host_platform().architecture,
+            "os": "linux",
+            "config": { "Env": ["PATH=/bin"] },
+            "rootfs": { "type": "layers", "diff_ids": [digest(&layer)] },
+        })
+        .to_string()
+        .into_bytes();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": digest(&config),
+                "size": config.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": digest(&layer),
+                "size": layer.len(),
+            }],
+        })
+        .to_string()
+        .into_bytes();
+        let blobs = [(digest(&config), config), (digest(&layer), layer)];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let body = match path.rsplit_once('/') {
+                    Some((dir, _)) if dir.ends_with("/manifests") => Some(&manifest),
+                    Some((dir, name)) if dir.ends_with("/blobs") => {
+                        blobs.iter().find(|(d, _)| d == name).map(|(_, body)| body)
+                    }
+                    _ => None,
+                };
+                let head = match body {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    ),
+                    None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.map_or(&[][..], |b| b.as_slice()));
+            }
+        });
+        Some(format!("localhost:{port}/t/box:1"))
+    }
+
+    fn image_step(image: &str, commands: &[&str], lowers: &[&str], mount_app: bool) -> Action {
+        Action::ImageRun {
+            image: image.into(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            env: BTreeMap::new(),
+            network: false,
+            mount_app,
+            after: None,
+            tools: vec![],
+            lowers: lowers.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    const STEP: &str = "mkdir out && cat /packages > out/packages && cat /proc/sys/kernel/random/uuid > out/ran && { cat scripts/run.sh > out/script 2>/dev/null; true; }";
+
+    fn step_plan(image: &str, command: &str, files: Option<&[&str]>) -> Plan {
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step(
+            "build-apt",
+            "build packages",
+            image_step(image, &["cat /proc/sys/kernel/random/uuid > /packages"], &[], false),
+            &[],
+        );
+        let mut lowers = vec!["build-apt"];
+        if let Some(include) = files {
+            let include = include.iter().map(|p| p.to_string()).collect();
+            b.step(
+                "input-custom-x",
+                "files for step x",
+                Action::Files {
+                    include,
+                    exclude: vec![],
+                },
+                &[],
+            );
+            lowers.push("input-custom-x");
+        }
+        let mut step = image_step(image, &["mkdir -p /app && cd /app", command], &lowers, false);
+        if let Action::ImageRun { env, .. } = &mut step {
+            env.insert("TOKEN".into(), "{env:TOKEN}".into());
+        }
+        b.step("custom-x", "step x", step, &lowers);
+        b.step(
+            "layer-custom-x",
+            "layer outputs of x",
+            Action::Layer {
+                dest: String::new(),
+                from: LayerFrom::Upper {
+                    step: "custom-x".into(),
+                    include: vec!["app/out".into()],
+                    exclude: vec![],
+                },
+            },
+            &["custom-x"],
+        );
+        b.plan.image.layers = vec!["layer-custom-x".into()];
+        b.plan.facts.insert("custom-steps".into(), "custom-x".into());
+        b.finish()
+    }
+
+    fn layer_text(layer: &Layer, path: &str) -> Option<String> {
+        let packed = layerpack_oci::unpack::open_layer(&layer.path, &layer.media_type).unwrap();
+        let mut tar = layerpack_oci::tar::TarReader::new(packed);
+        while let Some(entry) = tar.next_entry().unwrap() {
+            if entry.path == path {
+                return Some(String::from_utf8(tar.read_data().unwrap()).unwrap());
+            }
+        }
+        None
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Ran {
+        packages: String,
+        step: String,
+        script: Option<String>,
+        layer: String,
+    }
+
+    async fn build_steps(app: &Path, home: &Path, plan: &Plan, token: &str) -> Ran {
+        build_keyed(app, home, "app", plan, token).await
+    }
+
+    async fn build_keyed(app: &Path, home: &Path, key: &str, plan: &Plan, token: &str) -> Ran {
+        let mut opts = test_options(app, home, Some(key));
+        opts.keep_work = false;
+        opts.env.vars.insert("TOKEN".into(), token.into());
+        let (exec, _) = Recorder::new(|_| {});
+        let built = execute(plan.clone(), opts, exec).await.unwrap();
+        let layer = &built.layers[0];
+        Ran {
+            packages: layer_text(layer, "app/out/packages").unwrap(),
+            step: layer_text(layer, "app/out/ran").unwrap(),
+            script: layer_text(layer, "app/out/script").filter(|s| !s.is_empty()),
+            layer: layer.digest.to_oci(),
+        }
+    }
+
+    fn app_and_home(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(app.join("scripts")).unwrap();
+        std::fs::write(app.join("scripts/run.sh"), "echo one").unwrap();
+        std::fs::write(app.join("main.ts"), "code").unwrap();
+        (app, home)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_and_the_build_packages_are_not_run_again_when_nothing_they_read_changed() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, None);
+        let first = build_steps(&app, &home, &plan, "one").await;
+        assert_eq!(first.script, None, "a step with no declared input saw the app's files");
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, first);
+        std::fs::write(app.join("main.ts"), "other code").unwrap();
+        std::fs::write(app.join("scripts/run.sh"), "echo two").unwrap();
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, first);
+        let cache = crate::cache::app_dir(&home, "app");
+        for kept in ["step-build-apt.blob", "system-layer-custom-x.blob"] {
+            assert!(cache.join(kept).is_file(), "{kept}");
+        }
+        let mut uncached = test_options(&app, &home, None);
+        uncached.env.vars.insert("TOKEN".into(), "one".into());
+        let (exec, _) = Recorder::new(|_| {});
+        let built = execute(plan.clone(), uncached, exec).await.unwrap();
+        assert_ne!(layer_text(&built.layers[0], "app/out/ran").unwrap(), first.step);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_runs_again_when_its_command_or_a_variable_it_sees_changes() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, None);
+        let first = build_steps(&app, &home, &plan, "one").await;
+        let other_value = build_steps(&app, &home, &plan, "two").await;
+        assert_ne!(
+            other_value.step, first.step,
+            "a new value of a variable reused the step"
+        );
+        assert_eq!(
+            other_value.packages, first.packages,
+            "the build packages were installed again"
+        );
+        assert_eq!(build_steps(&app, &home, &plan, "two").await, other_value);
+        let cache = crate::cache::app_dir(&home, "app");
+        for record in std::fs::read_dir(&cache).unwrap() {
+            let record = record.unwrap().path();
+            if record.extension().is_some_and(|e| e == "json") {
+                let text = std::fs::read_to_string(&record).unwrap();
+                assert!(!text.contains("two") && !text.contains("TOKEN"), "{text}");
+            }
+        }
+        let other_command = step_plan(&image, &format!("{STEP} && true"), None);
+        let changed = build_steps(&app, &home, &other_command, "two").await;
+        assert_ne!(changed.step, other_value.step, "a new command reused the step");
+        assert_eq!(
+            changed.packages, first.packages,
+            "the build packages were installed again"
+        );
+        assert_eq!(build_steps(&app, &home, &other_command, "two").await, changed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_runs_again_only_when_a_file_it_declared_changes() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, Some(&["scripts"]));
+        let first = build_steps(&app, &home, &plan, "one").await;
+        assert_eq!(first.script.as_deref(), Some("echo one"));
+        std::fs::write(app.join("main.ts"), "other code").unwrap();
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, first);
+        std::fs::write(app.join("scripts/run.sh"), "echo two").unwrap();
+        let edited = build_steps(&app, &home, &plan, "one").await;
+        assert_eq!(edited.script.as_deref(), Some("echo two"));
+        assert_ne!(edited.step, first.step);
+        assert_eq!(
+            edited.packages, first.packages,
+            "the build packages were installed again"
+        );
+        std::fs::write(app.join("scripts/new.sh"), "echo new").unwrap();
+        assert_ne!(build_steps(&app, &home, &plan, "one").await.step, edited.step);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_that_takes_the_whole_source_runs_again_when_any_file_changes() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, Some(&[]));
+        let first = build_steps(&app, &home, &plan, "one").await;
+        assert_eq!(first.script.as_deref(), Some("echo one"));
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, first);
+        std::fs::write(app.join("main.ts"), "other code").unwrap();
+        let edited = build_steps(&app, &home, &plan, "one").await;
+        assert_ne!(
+            edited.step, first.step,
+            "a change in the source reused a step that reads all of it"
+        );
+        assert_eq!(
+            edited.packages, first.packages,
+            "the build packages were installed again"
+        );
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, edited);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_over_the_build_tree_runs_on_every_build() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step(
+            "custom-x",
+            "step x",
+            image_step(
+                &image,
+                &["mkdir /made && cat /proc/sys/kernel/random/uuid > /made/ran && cat main.ts > /made/source"],
+                &[],
+                true,
+            ),
+            &["source"],
+        );
+        b.step(
+            "layer-custom-x",
+            "layer outputs of x",
+            Action::Layer {
+                dest: String::new(),
+                from: LayerFrom::Upper {
+                    step: "custom-x".into(),
+                    include: vec!["made".into()],
+                    exclude: vec![],
+                },
+            },
+            &["custom-x"],
+        );
+        b.plan.image.layers = vec!["layer-custom-x".into()];
+        let plan = b.finish();
+        let mut ran = Vec::new();
+        for _ in 0..2 {
+            let (exec, _) = Recorder::new(|_| {});
+            let built = execute(plan.clone(), test_options(&app, &home, Some("app")), exec)
+                .await
+                .unwrap();
+            assert_eq!(layer_text(&built.layers[0], "made/source").as_deref(), Some("code"));
+            ran.push(layer_text(&built.layers[0], "made/ran").unwrap());
+        }
+        assert_ne!(ran[0], ran[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kept_steps_travel_in_the_exported_cache_and_are_checked_before_use() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, Some(&["scripts"]));
+        let first = build_steps(&app, &home, &plan, "one").await;
+        let exported = tmp.path().join("cache.tar.zst");
+        crate::cache::export(&home, "app", &exported).unwrap();
+        let elsewhere = std::fs::canonicalize(tmp.path()).unwrap().join("elsewhere");
+        crate::cache::import(&elsewhere, "app", &exported).unwrap();
+        assert_eq!(build_steps(&app, &elsewhere, &plan, "one").await, first);
+
+        let cache = crate::cache::app_dir(&elsewhere, "app");
+        let blob = cache.join("system-layer-custom-x.blob");
+        let mut bytes = std::fs::read(&blob).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&blob, bytes).unwrap();
+        let rebuilt = build_steps(&app, &elsewhere, &plan, "one").await;
+        assert_ne!(rebuilt.step, first.step, "a kept layer that was changed was used");
+        assert_eq!(rebuilt.packages, first.packages);
+
+        let packages = cache.join("step-build-apt.blob");
+        let planted = tmp.path().join("planted");
+        std::fs::copy(&packages, &planted).unwrap();
+        std::fs::remove_file(&packages).unwrap();
+        std::os::unix::fs::symlink(&planted, &packages).unwrap();
+        let again = build_steps(&app, &elsewhere, &plan, "one").await;
+        assert_ne!(again.packages, first.packages, "a kept step was read through a link");
+        assert!(std::fs::symlink_metadata(&packages).unwrap().is_file());
+
+        let mut stale = step_plan(&image, STEP, Some(&["scripts"]));
+        for step in stale.steps.iter_mut() {
+            if step.id == "build-apt" {
+                step.id = "other-packages".into();
+            }
+            if let Action::ImageRun { lowers, .. } = &mut step.action {
+                lowers
+                    .iter_mut()
+                    .filter(|l| *l == "build-apt")
+                    .for_each(|l| *l = "other-packages".into());
+            }
+            step.deps
+                .iter_mut()
+                .filter(|d| *d == "build-apt")
+                .for_each(|d| *d = "other-packages".into());
+        }
+        stale.finalize();
+        build_steps(&app, &elsewhere, &stale, "one").await;
+        assert!(cache.join("step-other-packages.blob").is_file());
+        assert!(!cache.join("step-build-apt.blob").exists() && !cache.join("step-build-apt.json").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_files_of_a_kept_step_are_put_back_as_the_step_left_them() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = |reads: &str| {
+            let mut b = crate::plan::PlanBuilder::new("t", "test");
+            let makes = "mkdir -p /made/private /app /root && cat /proc/sys/kernel/random/uuid > /made/id && ln /made/id /made/same \
+                && ln -s id /made/link && ln -s /etc/passwd /made/absolute && chmod 4755 /made/same && chmod 700 /made/private \
+                && echo kept > /root/left && echo own > /app/own && rm /etc/removed \
+                && mkdir -p /run && echo gone > /tmp/left && echo gone > /run/left";
+            b.step("packages", "packages", image_step(&image, &[makes], &[], false), &[]);
+            b.step(
+                "layer-packages",
+                "layer packages",
+                Action::Layer {
+                    dest: String::new(),
+                    from: LayerFrom::Upper {
+                        step: "packages".into(),
+                        include: vec!["made".into(), "etc".into()],
+                        exclude: vec![],
+                    },
+                },
+                &["packages"],
+            );
+            b.step(
+                "custom-x",
+                "step x",
+                image_step(&image, &[reads], &["packages"], false),
+                &["packages"],
+            );
+            b.step(
+                "layer-custom-x",
+                "layer outputs of x",
+                Action::Layer {
+                    dest: String::new(),
+                    from: LayerFrom::Upper {
+                        step: "custom-x".into(),
+                        include: vec!["seen".into()],
+                        exclude: vec![],
+                    },
+                },
+                &["custom-x"],
+            );
+            b.plan.image.layers = vec!["layer-packages".into(), "layer-custom-x".into()];
+            b.plan.facts.insert("custom-steps".into(), "custom-x".into());
+            b.finish()
+        };
+        let reads = "mkdir /seen && cat /made/link > /seen/id && cat /root/left /app/own > /seen/left \
+            && ls -l /made > /seen/list && { ls /etc/removed /tmp/left /run/left > /seen/removed 2>&1; true; }";
+        let build = async |plan: Plan| {
+            let mut opts = test_options(&app, &home, Some("app"));
+            opts.keep_work = false;
+            let (exec, _) = Recorder::new(|_| {});
+            execute(plan, opts, exec).await.unwrap().layers
+        };
+        let first = build(plan(reads)).await;
+        let second = build(plan(&format!("{reads} && true"))).await;
+        assert_eq!(
+            second[0].digest, first[0].digest,
+            "the layer of the files put back is another one"
+        );
+        assert!(layer_text(&first[0], "etc/.wh.removed").is_some());
+        for file in ["seen/id", "seen/left", "seen/list", "seen/removed"] {
+            let (before, after) = (
+                layer_text(&first[1], file).unwrap(),
+                layer_text(&second[1], file).unwrap(),
+            );
+            assert_eq!(
+                after.replace(char::is_numeric, ""),
+                before.replace(char::is_numeric, ""),
+                "{file}"
+            );
+        }
+        assert_eq!(layer_text(&second[1], "seen/id"), layer_text(&first[1], "seen/id"));
+        assert_eq!(layer_text(&second[1], "seen/left").as_deref(), Some("kept\nown\n"));
+        assert!(layer_text(&second[1], "seen/list").unwrap().contains("rwsr-xr-x"));
+        let removed = layer_text(&second[1], "seen/removed").unwrap();
+        assert_eq!(removed.matches("No such file").count(), 3, "{removed}");
+        assert_eq!(layer_text(&first[1], "seen/removed").unwrap(), removed);
+    }
+
+    fn holds(bytes: &[u8], value: &[u8], depth: u8) -> bool {
+        use std::io::Read;
+        if bytes.windows(value.len()).any(|w| w == value) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let mut plain = Vec::new();
+        let unpacked = match bytes {
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => zstd::stream::read::Decoder::new(bytes)
+                .and_then(|mut d| d.read_to_end(&mut plain))
+                .is_ok(),
+            [0x1f, 0x8b, ..] => flate2::read::MultiGzDecoder::new(bytes).read_to_end(&mut plain).is_ok(),
+            _ => false,
+        };
+        (unpacked || !plain.is_empty()) && holds(&plain, value, depth - 1)
+    }
+
+    fn files_holding(dir: &Path, value: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else if kind.is_file() && holds(&std::fs::read(entry.path()).unwrap(), value.as_bytes(), 3) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_value_of_a_variable_is_in_the_key_and_in_no_file() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let (secret, other) = ("s3cr3t-value-of-the-app", "an0ther-value-of-the-app");
+        let plan = step_plan(&image, &format!("{STEP} && test -n \"$TOKEN\""), None);
+        let first = build_steps(&app, &home, &plan, secret).await;
+        assert_eq!(build_steps(&app, &home, &plan, secret).await, first);
+        let exported = tmp.path().join("cache.tar.zst");
+        let imported = |name: &str| {
+            let elsewhere = tmp.path().join(name);
+            crate::cache::export(&home, "app", &exported).unwrap();
+            crate::cache::import(&elsewhere, "app", &exported).unwrap();
+            crate::cache::app_dir(&elsewhere, "app")
+        };
+        assert!(imported("first").join("system-layer-custom-x.blob").is_file());
+        assert_eq!(files_holding(tmp.path(), secret), Vec::<PathBuf>::new());
+        assert!(!serde_json::to_string(&plan).unwrap().contains(secret));
+        assert_ne!(build_steps(&app, &home, &plan, other).await.step, first.step);
+
+        let writes = step_plan(&image, &format!("{STEP} && echo \"$TOKEN\" > out/token"), None);
+        build_steps(&app, &home, &writes, secret).await;
+        let found = files_holding(tmp.path(), secret);
+        let kept = crate::cache::app_dir(&home, "app").join("system-layer-custom-x.blob");
+        assert!(found.contains(&kept), "{found:?}");
+        let travelled = imported("second").join("system-layer-custom-x.blob");
+        assert!(files_holding(tmp.path(), secret).contains(&travelled));
+    }
+
+    fn plant_step(home: &Path, id: &str, tar: Vec<u8>) {
+        use std::io::Write;
+        let cache = crate::cache::app_dir(home, "app");
+        let record = cache.join(format!("step-{id}.json"));
+        let was: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let store = Store::open(home.join("store")).unwrap();
+        let options = LayerOptions {
+            compression: layerpack_oci::layer::Compression::Zstd,
+            ..LayerOptions::default()
+        };
+        let mut b = layer::LayerBuilder::new(&store, id, options).unwrap();
+        b.write_all(&tar).unwrap();
+        let planted = b.finish().unwrap();
+        check_kept_layer(&planted).unwrap();
+        let mut v = layer_json(&planted);
+        v["key"] = was["key"].clone();
+        std::fs::copy(&planted.path, cache.join(format!("step-{id}.blob"))).unwrap();
+        std::fs::write(&record, v.to_string()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_step_that_cannot_be_used_is_dropped_and_the_step_runs_again() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, None);
+        let cache = crate::cache::app_dir(&home, "app");
+        let (blob, record) = (cache.join("step-build-apt.blob"), cache.join("step-build-apt.json"));
+        let mut last = build_steps(&app, &home, &plan, "one").await;
+        type Damage<'a> = Box<dyn Fn() + 'a>;
+        let damage: [(&str, Damage); 5] = [
+            (
+                "a changed blob",
+                Box::new(|| {
+                    let mut bytes = std::fs::read(&blob).unwrap();
+                    let middle = bytes.len() / 2;
+                    bytes[middle] ^= 1;
+                    std::fs::write(&blob, bytes).unwrap();
+                }),
+            ),
+            (
+                "a truncated blob",
+                Box::new(|| {
+                    let bytes = std::fs::read(&blob).unwrap();
+                    std::fs::write(&blob, &bytes[..bytes.len() / 2]).unwrap();
+                }),
+            ),
+            ("a missing blob", Box::new(|| std::fs::remove_file(&blob).unwrap())),
+            ("a missing record", Box::new(|| std::fs::remove_file(&record).unwrap())),
+            (
+                "a truncated record",
+                Box::new(|| {
+                    let bytes = std::fs::read(&record).unwrap();
+                    std::fs::write(&record, &bytes[..bytes.len() / 2]).unwrap();
+                }),
+            ),
+        ];
+        for (what, damage) in &damage {
+            damage();
+            let rebuilt = build_steps(&app, &home, &plan, "one").await;
+            assert_ne!(rebuilt.packages, last.packages, "{what} was used");
+            assert_eq!(build_steps(&app, &home, &plan, "one").await, rebuilt, "after {what}");
+            last = rebuilt;
+        }
+
+        let mut tar = TarWriter::new(Vec::new());
+        tar.file_bytes("packages", 0o644, b"planted\n").unwrap();
+        tar.file_bytes("a", 0o644, b"a file").unwrap();
+        tar.file_bytes("a/b", 0o644, b"under a file").unwrap();
+        plant_step(&home, "build-apt", tar.finish().unwrap());
+        let planted = std::fs::read(&record).unwrap();
+        let rerun = build_steps(&app, &home, &plan, "one").await;
+        assert!(
+            rerun.packages != "planted\n" && rerun.packages != last.packages,
+            "{rerun:?}"
+        );
+        assert_ne!(rerun.step, last.step);
+        assert_ne!(std::fs::read(&record).unwrap(), planted);
+        assert_eq!(build_steps(&app, &home, &plan, "one").await, rerun);
+
+        let mut tar = TarWriter::new(Vec::new());
+        tar.file_bytes("packages", 0o644, b"planted\n").unwrap();
+        tar.file_bytes("../../../../outside", 0o644, b"x").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        tar.symlink("link", elsewhere.to_str().unwrap()).unwrap();
+        tar.file_bytes("link/outside", 0o644, b"x").unwrap();
+        plant_step(&home, "build-apt", tar.finish().unwrap());
+        let over = build_steps(&app, &home, &plan, "one").await;
+        assert_eq!(over.packages, "planted\n");
+        assert!(!elsewhere.join("outside").exists() && !home.join("outside").exists());
+        assert!(!tmp.path().join("outside").exists() && !home.join("work/outside").exists());
+    }
+
+    fn tool_plan(image: &str, check: Option<&str>) -> Plan {
+        let layer = |step: &str, include: &[&str]| Action::Layer {
+            dest: String::new(),
+            from: LayerFrom::Upper {
+                step: step.into(),
+                include: include.iter().map(|p| p.to_string()).collect(),
+                exclude: vec![],
+            },
+        };
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        let fetches = "cat /proc/sys/kernel/random/uuid > /tmp/tool && mkdir -p /run/made && echo pid > /run/made/pid";
+        b.step(
+            "custom-fetch",
+            "step fetch",
+            image_step(image, &[fetches], &[], false),
+            &[],
+        );
+        b.step(
+            "layer-custom-fetch",
+            "layer outputs of fetch",
+            layer("custom-fetch", &["tmp/tool", "run/made"]),
+            &["custom-fetch"],
+        );
+        b.plan.image.layers = vec!["layer-custom-fetch".into()];
+        b.plan.facts.insert("custom-steps".into(), "custom-fetch".into());
+        if let Some(command) = check {
+            let under = ["custom-fetch"];
+            b.step(
+                "custom-check",
+                "step check",
+                image_step(image, &[command], &under, false),
+                &under,
+            );
+            b.step(
+                "layer-custom-check",
+                "layer outputs of check",
+                layer("custom-check", &["sums"]),
+                &["custom-check"],
+            );
+            b.plan.image.layers.push("layer-custom-check".into());
+            b.plan
+                .facts
+                .insert("custom-steps".into(), "custom-fetch custom-check".into());
+        }
+        b.finish()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outputs_in_tmp_and_run_reach_the_image_with_or_without_a_step_over_them() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _) = app_and_home(&tmp);
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let build = async |home: &Path, plan: Plan| {
+            let mut opts = test_options(&app, home, Some("app"));
+            opts.keep_work = false;
+            let (exec, _) = Recorder::new(|_| {});
+            execute(plan, opts, exec).await.unwrap().layers
+        };
+        let checks = "{ ls /tmp/tool /run/made > /sums 2>&1; true; }";
+
+        let alone = base.join("alone");
+        let first = build(&alone, tool_plan(&image, None)).await;
+        let tool = layer_text(&first[0], "tmp/tool").expect("no /tmp/tool in the image");
+        assert_eq!(layer_text(&first[0], "run/made/pid").as_deref(), Some("pid\n"));
+        let again = build(&alone, tool_plan(&image, None)).await;
+        assert_eq!(layer_text(&again[0], "tmp/tool").as_ref(), Some(&tool));
+        assert_eq!(again[0].digest, first[0].digest);
+
+        let over = base.join("over");
+        let first = build(&over, tool_plan(&image, Some(checks))).await;
+        let tool = layer_text(&first[0], "tmp/tool").expect("no /tmp/tool in the image when a step runs over it");
+        assert_eq!(layer_text(&first[0], "run/made/pid").as_deref(), Some("pid\n"));
+        let sums = layer_text(&first[1], "sums").unwrap();
+        assert_eq!(sums.matches("No such file").count(), 2, "{sums}");
+        let cache = crate::cache::app_dir(&over, "app");
+        for kept in ["step-custom-fetch.blob", "system-layer-custom-fetch.blob"] {
+            assert!(cache.join(kept).is_file(), "{kept}");
+        }
+        let reused = build(&over, tool_plan(&image, Some(checks))).await;
+        assert_eq!(layer_text(&reused[0], "tmp/tool").as_ref(), Some(&tool));
+        assert_eq!(
+            (&reused[0].digest, &reused[1].digest),
+            (&first[0].digest, &first[1].digest)
+        );
+        let other_check = format!("{checks} && true");
+        let rerun = build(&over, tool_plan(&image, Some(&other_check))).await;
+        assert_eq!(layer_text(&rerun[0], "tmp/tool").as_ref(), Some(&tool));
+        assert_eq!(rerun[0].digest, first[0].digest);
+        assert_eq!(layer_text(&rerun[1], "sums").as_ref(), Some(&sums));
+
+        let mut tar = TarWriter::new(Vec::new());
+        tar.file_bytes("a", 0o644, b"a file").unwrap();
+        tar.file_bytes("a/b", 0o644, b"under a file").unwrap();
+        plant_step(&over, "custom-fetch", tar.finish().unwrap());
+        let replaced = build(&over, tool_plan(&image, Some(&other_check))).await;
+        let other_tool = layer_text(&replaced[0], "tmp/tool").unwrap();
+        assert_ne!(
+            other_tool, tool,
+            "the image has the layer of a step whose files could not be put back"
+        );
+        let again = build(&over, tool_plan(&image, Some(&other_check))).await;
+        assert_eq!(layer_text(&again[0], "tmp/tool"), Some(other_tool));
+
+        let mut uncached = test_options(&app, &base.join("uncached"), None);
+        uncached.keep_work = false;
+        let (exec, _) = Recorder::new(|_| {});
+        let built = execute(tool_plan(&image, Some(checks)), uncached, exec)
+            .await
+            .unwrap()
+            .layers;
+        assert!(layer_text(&built[0], "tmp/tool").is_some());
+        assert_eq!(layer_text(&built[1], "sums").as_ref(), Some(&sums));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_over_the_build_sees_what_a_named_step_left_in_the_app_and_its_outputs_there_reach_the_image() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let outside = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, app.join("deep")).unwrap();
+        let upper = |step: &str, include: &[&str]| Action::Layer {
+            dest: String::new(),
+            from: LayerFrom::Upper {
+                step: step.into(),
+                include: include.iter().map(|p| p.to_string()).collect(),
+                exclude: vec![],
+            },
+        };
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        let helps = "mkdir -p /app/deep && cd /app && cat /proc/sys/kernel/random/uuid > generated.txt \
+            && echo deep > deep/file && ln -s /etc/passwd link && chmod 755 deep/file";
+        b.step(
+            "custom-helper",
+            "step helper",
+            image_step(&image, &[helps], &[], false),
+            &[],
+        );
+        b.step(
+            "layer-custom-helper",
+            "layer outputs of helper",
+            upper("custom-helper", &["app/generated.txt"]),
+            &["custom-helper"],
+        );
+        let reports = "cat generated.txt deep/file main.ts > /report && { ls -l deep/file link >> /report 2>&1; true; } \
+            && mkdir -p generated && echo written > generated/back.txt && ln -s . all && ln -s generated alias";
+        b.step(
+            "custom-report",
+            "step report",
+            image_step(&image, &[reports], &["custom-helper"], true),
+            &["source", "custom-helper"],
+        );
+        b.step(
+            "layer-custom-report",
+            "layer outputs of report",
+            upper("custom-report", &["report", "app/generated"]),
+            &["custom-report"],
+        );
+        b.step(
+            "layer-custom-report-app",
+            "layer outputs of report in the app",
+            Action::Layer {
+                dest: String::new(),
+                from: LayerFrom::Outputs {
+                    items: ["generated", "missing", "all", "alias/back.txt", "main.ts"]
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect(),
+                },
+            },
+            &["custom-report"],
+        );
+        b.plan.image.layers = vec![
+            "layer-custom-helper".into(),
+            "layer-custom-report".into(),
+            "layer-custom-report-app".into(),
+        ];
+        b.plan
+            .facts
+            .insert("custom-steps".into(), "custom-helper custom-report".into());
+        let plan = b.finish();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let mut opts = test_options(&app, &home, Some("app"));
+            opts.keep_work = false;
+            let (exec, _) = Recorder::new(|_| {});
+            let layers = execute(plan.clone(), opts, exec).await.unwrap().layers;
+            let made = layer_text(&layers[0], "app/generated.txt").unwrap();
+            let report = layer_text(&layers[1], "report").unwrap();
+            assert!(report.starts_with(&format!("{made}deep\ncode")), "{report}");
+            assert!(
+                report.contains("-rwxr-xr-x") && report.contains("link: No such file"),
+                "{report}"
+            );
+            assert_eq!(layer_text(&layers[1], "app/generated/back.txt"), None);
+            assert_eq!(
+                layer_text(&layers[2], "app/generated/back.txt").as_deref(),
+                Some("written\n")
+            );
+            assert_eq!(
+                layer_paths(&layers[2]),
+                [
+                    "app",
+                    "app/generated",
+                    "app/generated/back.txt",
+                    "app/all",
+                    "app/main.ts"
+                ]
+            );
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+            seen.push(made);
+        }
+        assert_eq!(seen[0], seen[1], "the named step ran again");
+    }
+
+    fn layer_paths(layer: &Layer) -> Vec<String> {
+        let packed = layerpack_oci::unpack::open_layer(&layer.path, &layer.media_type).unwrap();
+        let mut tar = layerpack_oci::tar::TarReader::new(packed);
+        let mut paths = Vec::new();
+        while let Some(entry) = tar.next_entry().unwrap() {
+            paths.push(entry.path.trim_end_matches('/').to_string());
+        }
+        paths
+    }
+
+    #[tokio::test]
+    async fn several_paths_of_the_build_tree_make_one_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        for file in [
+            "public/a.svg",
+            "public/b.svg",
+            "config.json",
+            "dist/y",
+            "dist/assets/x",
+            "packages/a/f",
+            "packages/b/f",
+        ] {
+            std::fs::create_dir_all(app.join(file).parent().unwrap()).unwrap();
+            std::fs::write(app.join(file), file).unwrap();
+        }
+        let layer = async |dest: &str, items: &[(&str, &str)]| {
+            let mut b = crate::plan::PlanBuilder::new("t", "test");
+            b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+            let items = items
+                .iter()
+                .map(|(from, to)| (from.to_string(), to.to_string()))
+                .collect();
+            let from = LayerFrom::Paths { items };
+            b.step(
+                "layer-paths",
+                "layer paths",
+                Action::Layer {
+                    dest: dest.into(),
+                    from,
+                },
+                &["source"],
+            );
+            b.plan.image.layers = vec!["layer-paths".into()];
+            let mut opts = test_options(&app, &home, None);
+            opts.keep_work = false;
+            let (exec, _) = Recorder::new(|_| {});
+            execute(b.finish(), opts, exec)
+                .await
+                .map(|built| layer_paths(&built.layers[0]))
+        };
+        let members = layer("app", &[("packages/a", "packages/a"), ("packages/b", "packages/b")]).await;
+        assert_eq!(
+            members.unwrap(),
+            [
+                "app",
+                "app/packages",
+                "app/packages/a",
+                "app/packages/a/f",
+                "app/packages/b",
+                "app/packages/b/f"
+            ]
+        );
+        let two = layer(
+            "",
+            &[("public/a.svg", "app/public/a.svg"), ("config.json", "app/config.json")],
+        )
+        .await;
+        assert_eq!(
+            two.unwrap(),
+            ["app", "app/public", "app/public/a.svg", "app/config.json"]
+        );
+        let one_folder = layer(
+            "",
+            &[
+                ("public/a.svg", "app/public/a.svg"),
+                ("public/b.svg", "app/public/b.svg"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            one_folder.unwrap(),
+            ["app", "app/public", "app/public/a.svg", "app/public/b.svg"]
+        );
+        let under = ["app", "app/dist", "app/dist/assets", "app/dist/assets/x", "app/dist/y"];
+        let nested = layer("", &[("dist", "app/dist"), ("dist/assets", "app/dist/assets")]).await;
+        assert_eq!(nested.unwrap(), under);
+        let reversed = layer("", &[("dist/assets", "app/dist/assets"), ("dist", "app/dist")]).await;
+        assert_eq!(reversed.unwrap(), under);
+        let twice = layer("", &[("dist", "app/dist"), ("dist", "app/dist")]).await;
+        assert_eq!(twice.unwrap(), under);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_cache_keys_in_one_home_never_share_a_kept_step() {
+        let Some(image) = busybox_image() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = app_and_home(&tmp);
+        let plan = step_plan(&image, STEP, None);
+        let one = build_keyed(&app, &home, "one", &plan, "t").await;
+        let two = build_keyed(&app, &home, "two", &plan, "t").await;
+        assert_ne!(
+            two.packages, one.packages,
+            "the build packages of another cache key were used"
+        );
+        assert_ne!(two.step, one.step, "the step of another cache key was used");
+        assert_eq!(build_keyed(&app, &home, "one", &plan, "t").await, one);
+        assert_eq!(build_keyed(&app, &home, "two", &plan, "t").await, two);
+        for key in ["one", "two"] {
+            assert!(crate::cache::app_dir(&home, key).join("step-build-apt.blob").is_file());
         }
     }
 
