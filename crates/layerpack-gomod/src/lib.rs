@@ -588,10 +588,12 @@ mod tests {
                     if body.len() as u64 > SMALL_ZIP && first {
                         return;
                     }
-                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    if body.len() as u64 > SMALL_ZIP {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    if body.len() as u64 <= SMALL_ZIP {
+                        let _ = conn.write_all(body);
+                        return;
                     }
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                     let _ = conn.write_all(body);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
