@@ -369,7 +369,7 @@ impl PathGuard {
         // Directories, links and devices carry no data whatever their size field says.
         self.skip = match flag {
             b'0' | 0 | b'7' => padded,
-            b'1' | b'2' | b'3' | b'4' | b'5' | b'6' => 0,
+            b'1'..=b'6' => 0,
             _ => padded,
         };
         Ok(())
