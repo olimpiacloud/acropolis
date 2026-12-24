@@ -2,7 +2,7 @@
 import data from "blume:data";
 import Icon from "blume/components/Icon.astro";
 
-import symbol from "../public/logo.svg?raw";
+import wordmark from "../public/olimpia.svg?raw";
 import { siteFor } from "./site.ts";
 
 const { locale } = Astro.props;
@@ -15,7 +15,7 @@ const locales = (data.config.i18n?.locales ?? []).map(({ code }) => ({
   code,
   href: code === fallback ? bare : `/${code}${bare === "/" ? "" : bare}`,
 }));
-const mark = symbol.replace("<svg ", '<svg aria-hidden="true" class="size-7" ');
+const mark = wordmark.replace("<svg ", '<svg aria-hidden="true" class="h-9 w-auto" ');
 const link =
   "-my-1.5 py-1.5 text-[15px] text-muted-foreground transition-colors duration-150 hover:text-foreground";
 ---
@@ -23,9 +23,8 @@ const link =
 <footer class="site-frame pt-16 pb-10" data-site-footer>
   <div class="grid gap-12 sm:grid-cols-2 lg:grid-cols-[1.6fr_1fr_1fr_1fr]">
     <div>
-      <a class="inline-flex items-center gap-2 text-[1.375rem] font-semibold tracking-[-0.035em]" href={t.home}>
+      <a aria-label="Olimpia" class="inline-block" href={t.web}>
         <Fragment set:html={mark} />
-        Layerpack
       </a>
       <p class="mt-4 max-w-[30ch] text-[15px] text-pretty text-muted-foreground">{t.tagline}</p>
       <p class="mt-5 text-[15px]">
