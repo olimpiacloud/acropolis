@@ -650,7 +650,7 @@ fn source_date(env: &Env) -> Result<Option<u64>> {
         return Ok(None);
     };
     match value.parse::<u64>() {
-        Ok(0) => Ok(None),
+        Ok(0 | 1) => Ok(None),
         Ok(secs) if secs <= 0o77777777777 => Ok(Some(secs)),
         _ => bail!("invalid env SOURCE_DATE_EPOCH={value:?}, expected a whole number of seconds since 1970"),
     }
@@ -3871,8 +3871,10 @@ mod tests {
         assert_eq!(dated, layer_of(&app, &base.join("2"), SITE_LAYER, date).await.unwrap());
         let undated = layer_of(&app, &base.join("3"), SITE_LAYER, None).await.unwrap();
         assert!(!has(&undated, "mtime="));
-        let epoch = layer_of(&app, &base.join("4"), SITE_LAYER, Some("0")).await.unwrap();
-        assert_eq!(epoch, undated);
+        for none in ["0", "1"] {
+            let epoch = layer_of(&app, &base.join("4"), SITE_LAYER, Some(none)).await.unwrap();
+            assert_eq!(epoch, undated);
+        }
         let other = layer_of(&app, &base.join("5"), "layer-app", date).await.unwrap();
         assert_eq!(other, undated);
         for bad in ["yesterday", "-1", "1766000000.5", "8589934592"] {

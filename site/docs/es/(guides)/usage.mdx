@@ -53,10 +53,10 @@ Caddy sirve los sitios estáticos, y toma `ETag` y `Last-Modified` de la fecha d
 Dale una fecha al build y el sitio envía las dos:
 
 ```bash
-sudo SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" layerpack build ./my-site --oci image.tar
+sudo SOURCE_DATE_EPOCH="$(git -C ./my-site log -1 --format=%ct)" layerpack build ./my-site --oci image.tar
 ```
 
-`SOURCE_DATE_EPOCH` es un número de segundos desde 1970. Se lee del entorno de `layerpack`, no de `-e`. Los archivos del sitio reciben esa fecha, que es su `Last-Modified`, y su `ETag` cambia además con el contenido de cada archivo. El mismo código con la misma fecha sigue dando la misma imagen.
+`SOURCE_DATE_EPOCH` es un número de segundos desde 1970. Se lee del entorno de `layerpack`, no de `-e`. Con `0` o `1`, que algunas herramientas ponen para decir que no hay fecha, los archivos no reciben ninguna. Los archivos del sitio reciben esa fecha, que es su `Last-Modified`, y su `ETag` cambia además con el contenido de cada archivo. El mismo código con la misma fecha sigue dando la misma imagen.
 
 Elige una fecha que avance con cada despliegue. Un navegador que solo recibió `Last-Modified` conserva su copia hasta que el sitio muestre una fecha posterior:
 
