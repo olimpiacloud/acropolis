@@ -3705,12 +3705,12 @@ mod tests {
     fn the_node_modules_list_cannot_name_a_path_outside_the_stash() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("cache");
-        let secret = tmp.path().join("secret");
-        std::fs::create_dir_all(secret.join("keys")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("keys")).unwrap();
         for index in [
-            secret.to_str().unwrap().to_string(),
-            "../../secret".to_string(),
-            "0/../../../secret".to_string(),
+            outside.to_str().unwrap().to_string(),
+            "../../outside".to_string(),
+            "0/../../../outside".to_string(),
             "link".to_string(),
             "1".to_string(),
             "2".to_string(),
@@ -3719,13 +3719,13 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("nm-prev/0")).unwrap();
             std::fs::create_dir_all(dir.join("src")).unwrap();
-            std::os::unix::fs::symlink(&secret, dir.join("nm-prev/link")).unwrap();
-            std::os::unix::fs::symlink(&secret, dir.join("nm-prev/1")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("nm-prev/link")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("nm-prev/1")).unwrap();
             std::fs::write(dir.join("nm-prev/2"), "a file").unwrap();
             std::fs::write(dir.join("nm-prev/.key"), "k").unwrap();
             std::fs::write(dir.join("nm-prev/.list"), format!("{index}\tnode_modules")).unwrap();
             assert!(!restore_node_modules(&Dir::open(&dir).unwrap(), "k"), "{index:?}");
-            assert!(secret.join("keys").is_dir(), "{index:?}");
+            assert!(outside.join("keys").is_dir(), "{index:?}");
             assert!(!dir.join("src/node_modules").exists(), "{index:?}");
         }
     }
