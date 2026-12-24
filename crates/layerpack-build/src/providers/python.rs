@@ -172,7 +172,7 @@ fn django_settings_text(dir: &Path) -> String {
                 stack.push(p);
             } else if ft.is_file()
                 && name.ends_with(".py")
-                && let Ok(t) = crate::detect::app_text(dir, &p)
+                && let Ok(t) = crate::detect::app_text(dir, p.strip_prefix(dir).unwrap_or(&p))
                 && t.contains("django.db.backends.")
             {
                 out.push_str(&t);
@@ -202,7 +202,7 @@ fn django_app(dir: &Path) -> Option<String> {
             if ft.is_dir() && !name.starts_with('.') && name != "node_modules" && name != ".venv" {
                 stack.push(p);
             } else if ft.is_file() && name == "settings.py" {
-                let text = crate::detect::app_text(dir, &p).unwrap_or_default();
+                let text = crate::detect::app_text(dir, p.strip_prefix(dir).unwrap_or(&p)).unwrap_or_default();
                 for line in text.lines() {
                     if let Some(rest) = line.trim().strip_prefix("WSGI_APPLICATION") {
                         let v = rest

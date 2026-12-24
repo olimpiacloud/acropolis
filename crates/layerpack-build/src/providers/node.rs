@@ -2229,7 +2229,7 @@ fn types_only_check(app: &NodeApp, checks: &[String]) -> bool {
         let n = e.file_name().to_string_lossy().into_owned();
         n.starts_with("tsconfig")
             && n.ends_with(".json")
-            && crate::detect::app_text(&app.dir, e.path())
+            && crate::detect::app_text(&app.dir, e.file_name())
                 .map(|t| t.contains("maxNodeModuleJsDepth"))
                 .unwrap_or(true)
     })

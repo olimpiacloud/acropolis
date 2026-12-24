@@ -766,7 +766,7 @@ fn workspace_main(dir: &Path) -> Option<String> {
             .map(|rd| {
                 rd.flatten().any(|e| {
                     e.file_name().to_string_lossy().ends_with(".go")
-                        && app_text(dir, e.path())
+                        && app_text(dir, Path::new(u).join(e.file_name()))
                             .map(|t| t.contains("package main"))
                             .unwrap_or(false)
                 })
@@ -977,6 +977,30 @@ mod tests {
         assert_eq!(package(), "./server");
         write("other/main.go", "package main\n\nfunc main() {}\n");
         assert_eq!(package(), ".");
+    }
+
+    #[test]
+    fn go_workspace_program_is_found_from_a_relative_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("go.work", "go 1.26\n\nuse ./services/api\n");
+        write("services/api/go.mod", "module demo/api\n\ngo 1.26\n");
+        write("services/api/main.go", "package main\n\nfunc main() {}\n");
+        let here = std::env::current_dir().unwrap();
+        let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(tmp.path().canonicalize().unwrap().strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        for dir in [tmp.path(), relative.as_path()] {
+            assert_eq!(
+                detect_go(dir, &Env::default()).unwrap().package,
+                "./services/api",
+                "{dir:?}"
+            );
+        }
     }
 
     #[test]
