@@ -94,7 +94,8 @@ pub fn load(dir: &Path, env: &Env) -> Result<Option<Config>> {
     {
         anyhow::bail!("config file {} resolves outside the app directory", path.display());
     }
-    let text = crate::detect::app_text(dir, &path).with_context(|| format!("reading config {}", path.display()))?;
+    let text = crate::detect::app_text(dir, path.strip_prefix(dir).unwrap_or(&path))
+        .with_context(|| format!("reading config {}", path.display()))?;
     let value: Value =
         crate::detect::from_json5(&text).with_context(|| format!("{} is not valid JSON", path.display()))?;
     let cfg: Config = serde_json::from_value(value)
@@ -252,6 +253,31 @@ mod tests {
         let err = load(&app, &Env::default()).unwrap_err();
         assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
         assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
+    }
+
+    #[test]
+    fn a_relative_app_directory_finds_its_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let deeper = up.components().map(|_| "d").collect::<std::path::PathBuf>();
+        let app = std::fs::canonicalize(tmp.path()).unwrap().join(deeper).join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("railpack.json"), r#"{"buildAptPackages":["jq"]}"#).unwrap();
+        std::fs::write(app.join("other.json"), r#"{"buildAptPackages":["yq"]}"#).unwrap();
+        let relative = up.join(app.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("railpack.json").is_file());
+        assert!(!app.join(&relative).exists());
+        let found = load(&relative, &Env::default()).unwrap().unwrap();
+        assert_eq!(found.build_apt_packages, ["jq"]);
+        let mut env = Env::default();
+        env.vars.insert("LAYERPACK_CONFIG_FILE".into(), "other.json".into());
+        assert_eq!(load(&relative, &env).unwrap().unwrap().build_apt_packages, ["yq"]);
+        assert_eq!(load(&app, &env).unwrap().unwrap().build_apt_packages, ["yq"]);
     }
 
     #[test]
