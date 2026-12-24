@@ -45,7 +45,7 @@ Versión de seguridad. Una revisión de lo que Layerpack hace como root con cód
 - Junto al bundler nativo solo corre `tsc` o `vue-tsc` con opciones. Cualquier otro comando antes de `vite build` corre en el paso de build.
 - El bundler nativo no lee un `tsconfig.json` de una subcarpeta ni un `extends` que nombra un paquete.
 - Con `nodeLinker: pnpm`, yarn guarda su carpeta dentro de la copia de la app.
-- Un `.dockerignore` que es un enlace a un archivo fuera de la app, o que pesa más de 32 MiB, detiene el build.
+- Un `.dockerignore` o un `pnpm-workspace.yaml` que es un enlace a un archivo fuera de la app, o que pesa más de 32 MiB, detiene el build.
 - Las versiones se construyen solo desde commits de `main`, y una versión publicada nunca se reemplaza.
 
 ## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22

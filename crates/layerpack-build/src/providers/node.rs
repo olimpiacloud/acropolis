@@ -1096,10 +1096,12 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
     } else {
         Vec::new()
     };
+    let declared =
+        layerpack_npm::scripts::policy_for(manager, &app.root, &app.package_json, script_override.as_deref())?;
     let policy = if script_override.is_none() && !allowed_builds.is_empty() {
         layerpack_npm::scripts::Policy::Only(allowed_builds.clone())
     } else {
-        layerpack_npm::scripts::policy_for(manager, &app.root, &app.package_json, script_override.as_deref())
+        declared
     };
     let unknown_scripts = matches!(manager, "yarn" | "bun") || lockfile.is_empty();
     let guess_scripts = manager == "pnpm" && pnpm_lock_lacks_build_info(app, &lockfile);
@@ -3008,6 +3010,38 @@ mod tests {
         );
         assert_eq!(rt("next start", "module.exports = {}"), Some((true, None)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pnpm_workspace_file_that_is_refused_stops_the_plan() {
+        let base = crate::detect::scratch_dir("node-pnpm-policy");
+        let dir = base.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"name":"app","packageManager":"pnpm@9.15.0","scripts":{"start":"node index.js"}}"#;
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        std::fs::write(dir.join("index.js"), "console.log(1)\n").unwrap();
+        std::fs::write(
+            dir.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n",
+        )
+        .unwrap();
+        crate::plan_app(&dir, &Env::default()).unwrap();
+        std::fs::write(base.join("outside.yaml"), "onlyBuiltDependencies: [esbuild]\n").unwrap();
+        std::os::unix::fs::symlink("../outside.yaml", dir.join("pnpm-workspace.yaml")).unwrap();
+        let err = crate::plan_app(&dir, &Env::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("pnpm-workspace.yaml cannot be read"),
+            "{err:#}"
+        );
+        assert_eq!(
+            crate::errors::classify(&err),
+            crate::errors::ErrorClass::Config,
+            "{err:#}"
+        );
+        let mut chosen = Env::default();
+        chosen.vars.insert("LAYERPACK_INSTALL_SCRIPTS".into(), "none".into());
+        crate::plan_app(&dir, &chosen).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
