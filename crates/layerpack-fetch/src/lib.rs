@@ -381,10 +381,16 @@ impl Fetcher {
         expected: Option<Integrity>,
         max: u64,
     ) -> Result<StoredBlob> {
+        let kept = |b: StoredBlob| {
+            if b.size > max {
+                return Err(anyhow!(TooLarge { limit: max }).context(format!("GET {url}")));
+            }
+            Ok(b)
+        };
         if let Some(exp) = &expected
             && let Some(b) = self.store.get(exp)
         {
-            return Ok(b);
+            return kept(b);
         }
         let key = expected.as_ref().map(|e| e.to_sri()).unwrap_or_else(|| url.to_string());
         let lock = self.inflight.lock().unwrap().entry(key.clone()).or_default().clone();
@@ -392,7 +398,7 @@ impl Fetcher {
         if let Some(exp) = &expected
             && let Some(b) = self.store.get(exp)
         {
-            return Ok(b);
+            return kept(b);
         }
         let _permit = self.limit.acquire().await?;
         let start = Instant::now();
@@ -820,6 +826,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(f.store().tmp_dir()).unwrap().count(), 0);
         let blob = f.blob_capped("fits", &url, None, body.len() as u64).await.unwrap();
         assert_eq!(blob.size, body.len() as u64);
+        let known = Some(blob.integrity.clone());
+        let err = f.blob_capped("kept", &url, known.clone(), 1 << 20).await.unwrap_err();
+        assert_eq!(too_large(&err), Some(1 << 20), "{err:#}");
+        let again = f.blob_capped("kept", &url, known, body.len() as u64).await.unwrap();
+        assert_eq!(again.path, blob.path);
     }
 
     #[tokio::test(flavor = "multi_thread")]
