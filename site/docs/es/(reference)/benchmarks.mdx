@@ -11,6 +11,8 @@ Docker usa un Dockerfile multi-stage escrito para cada app ([`bench/dockerfiles`
 
 Sin nada en caché, con las descargas incluidas:
 
+<Bars note="Cada app, a su propia escala: una barra compara las tres herramientas en esa app." table="Tabla">
+
 | app | Docker | Railpack | **Layerpack** |
 | --- | --- | --- | --- |
 | Express | 7,1 s | 35 s | **1,1 s** |
@@ -21,7 +23,11 @@ Sin nada en caché, con las descargas incluidas:
 | TanStack Start | 13,3 s | 47 s | **3,8 s** |
 | Next 15 | 61 s | 100 s | **37 s** |
 
+</Bars>
+
 ## Después de cambiar un archivo
+
+<Bars note="Cada app, a su propia escala: una barra compara las tres herramientas en esa app." table="Tabla">
 
 | app | Docker | Railpack | **Layerpack** |
 | --- | --- | --- | --- |
@@ -33,9 +39,13 @@ Sin nada en caché, con las descargas incluidas:
 | TanStack Start | 2,9 s | 4,5 s | **2,0 s** |
 | Next 15 | 41 s | 39 s | **14,9 s** |
 
+</Bars>
+
 ## Tamaño de la imagen
 
 Comprimida, como se descarga:
+
+<Bars note="Cada app, a su propia escala: una barra compara las tres herramientas en esa app." table="Tabla">
 
 | app | Docker | Railpack | **Layerpack** |
 | --- | --- | --- | --- |
@@ -47,9 +57,13 @@ Comprimida, como se descarga:
 | TanStack Start | 80 MB | 204 MB | **54 MB** |
 | Next 15 | 106 MB | 317 MB | **70 MB** |
 
+</Bars>
+
 ## Memoria
 
 El pico del primer build, con la caché de disco del sistema incluida:
+
+<Bars note="Cada app, a su propia escala: una barra compara las tres herramientas en esa app." table="Tabla">
 
 | app | Docker | Railpack | **Layerpack** |
 | --- | --- | --- | --- |
@@ -61,16 +75,29 @@ El pico del primer build, con la caché de disco del sistema incluida:
 | TanStack Start | 1024 MB | 3579 MB | **964 MB** |
 | Next 15 | 2735 MB | 4726 MB | **1948 MB** |
 
+</Bars>
+
 Layerpack usa menos porque no hay un servidor de builds en marcha. Lo que queda es casi todo del compilador de cada lenguaje.
 
 ## Un monorepo real
 
 La web y la API de Olimpia, frente a sus Dockerfiles de producción, con 4 CPU, en octubre de 2026 con Layerpack 0.3:
 
-| app | primer build (Docker / **Layerpack**) | rebuild, un archivo cambiado | imagen, comprimida / descomprimida | pico de RAM, primero / rebuild |
-| --- | --- | --- | --- | --- |
-| web | 53,3 s / **42,4 s** | 26,0 s / **26,9 s** | 66,4 / 259,2 MB vs **57,1 / 224,0 MB** | 3077 / 3187 MB vs **3708 / 1875 MB** |
-| api | 240,5 s / **228,0 s** | 109,7 s / **115,3 s** | 23,2 / 91,1 MB vs **24,5 / 95,2 MB** | 3988 / 3918 MB vs **3483 / 1781 MB** |
+<Bars note="Cada build, a su propia escala." table="Tabla">
+
+| build | Docker | **Layerpack** |
+| --- | --- | --- |
+| web, primer build | 53,3 s | **42,4 s** |
+| web, un archivo cambiado | 26,0 s | **26,9 s** |
+| api, primer build | 240,5 s | **228,0 s** |
+| api, un archivo cambiado | 109,7 s | **115,3 s** |
+
+</Bars>
+
+| app | imagen, comprimida / descomprimida | pico de RAM, primero / rebuild |
+| --- | --- | --- |
+| web | 66,4 / 259,2 MB vs **57,1 / 224,0 MB** | 3077 / 3187 MB vs **3708 / 1875 MB** |
+| api | 23,2 / 91,1 MB vs **24,5 / 95,2 MB** | 3988 / 3918 MB vs **3483 / 1781 MB** |
 
 Esos Dockerfiles ya estaban optimizados y casi todo el tiempo es de los compiladores, así que la diferencia es pequeña.
 

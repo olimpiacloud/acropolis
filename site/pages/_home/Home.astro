@@ -2,6 +2,7 @@
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
 
+import Bars from "../../components/Bars.astro";
 import Footer from "../../components/Footer.astro";
 import Header from "../../components/Header.astro";
 import Logo from "../../components/Logo.astro";
@@ -12,7 +13,8 @@ interface Props {
 
 const copy = {
   en: {
-    title: "Source code in. A small image out.",
+    title: "Source code in.",
+    rest: "A small image out.",
     meta: "Layerpack: from source code to a container image",
     body: "Layerpack turns an app into a container image. You don't write a Dockerfile, and nothing has to be running on the machine.",
     start: { href: "/install", label: "Install" },
@@ -21,6 +23,12 @@ const copy = {
     copied: "Copied",
     art: "A package made of separate layers, from deep blue at the bottom to a white lid with Olimpia's symbol",
     index: "Index",
+    bench: {
+      title: "First build, with nothing cached.",
+      rest: "The same app on the same machine, against Docker and Railpack.",
+      link: { href: "/benchmarks", label: "All the benchmarks" },
+      note: "Each app at its own scale. Median of three runs, December 2026.",
+    },
     facts: [
       ["It detects your stack", "Node, Bun, Python, Go, Rust, Ruby, PHP, Java, .NET, Elixir, Gleam, Deno, C/C++ and static sites. It also reads the railpack.json you already have."],
       ["It only ships what runs", "Compilers and caches stay out of the image. In our benchmark a Next.js app takes 70 MB, against 105 with a hand-written Dockerfile."],
@@ -28,7 +36,8 @@ const copy = {
     ],
   },
   es: {
-    title: "Entra el código. Sale una imagen pequeña.",
+    title: "Entra el código.",
+    rest: "Sale una imagen pequeña.",
     meta: "Layerpack: del código fuente a una imagen de contenedor",
     body: "Layerpack convierte una app en una imagen de contenedor. No tienes que escribir un Dockerfile ni dejar nada corriendo en la máquina.",
     start: { href: "/es/install", label: "Instalar" },
@@ -37,6 +46,12 @@ const copy = {
     copied: "Copiado",
     art: "Un paquete hecho de capas separadas, del azul en la base a una tapa blanca con el símbolo de Olimpia",
     index: "Índice",
+    bench: {
+      title: "Primer build, sin nada en caché.",
+      rest: "La misma app en la misma máquina, frente a Docker y Railpack.",
+      link: { href: "/es/benchmarks", label: "Todos los benchmarks" },
+      note: "Cada app, a su propia escala. Mediana de tres corridas, diciembre de 2026.",
+    },
     facts: [
       ["Reconoce tu stack", "Node, Bun, Python, Go, Rust, Ruby, PHP, Java, .NET, Elixir, Gleam, Deno, C/C++ y sitios estáticos. También lee el railpack.json que ya tengas."],
       ["Solo lleva lo que se ejecuta", "Los compiladores y las cachés no entran en la imagen. En nuestro benchmark una app de Next.js ocupa 70 MB, contra 105 con un Dockerfile escrito a mano."],
@@ -45,6 +60,11 @@ const copy = {
   },
 };
 const command = "layerpack build ./my-app --oci image.tar";
+const builds: [string, number, number, number][] = [
+  ["Express", 7.1, 35, 1.1],
+  ["Vite + React", 12.5, 32, 3.2],
+  ["Next 15", 61, 100, 37],
+];
 
 const { locale } = Astro.props;
 const { config } = data;
@@ -52,6 +72,7 @@ const t = copy[locale];
 const home = (code: string) => (code === config.i18n?.defaultLocale ? "/" : `/${code}`);
 const navigation = data.navigationByLocale?.[locale] ?? data.navigation;
 const ui = data.uiByLocale[locale] ?? data.ui;
+const seconds = (value: number) => `${value.toLocaleString(locale, { maximumFractionDigits: 1 })} s`;
 const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
   code: item.code,
   label: item.label,
@@ -98,7 +119,7 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
   />
   <div class="home-top">
     <header class="home-intro">
-      <h1>{t.title}</h1>
+      <h1>{t.title} <span>{t.rest}</span></h1>
       <p>{t.body}</p>
       <div class="home-command">
         <code>{command}</code>
@@ -106,21 +127,47 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
       </div>
       <div class="home-actions">
         <a class="home-pill" href={t.start.href}>{t.start.label}</a>
-        <a class="home-link" href={t.more.href}>{t.more.label}</a>
+        <a class="home-outline" href={t.more.href}>{t.more.label}</a>
       </div>
     </header>
     <img class="home-art" src="/arte/home.webp" alt={t.art} width="1600" height="1976" fetchpriority="high" />
   </div>
-  <dl class="home-facts">
-    {
-      t.facts.map(([name, text]) => (
-        <div>
-          <dt>{name}</dt>
-          <dd>{text}</dd>
-        </div>
-      ))
-    }
-  </dl>
+  <div class="home-band">
+    <dl class="home-facts">
+      {
+        t.facts.map(([name, text]) => (
+          <div>
+            <dt>{name}</dt>
+            <dd>{text}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+  <section class="home-band">
+    <div class="home-bench">
+      <div>
+        <h2>{t.bench.title} <span>{t.bench.rest}</span></h2>
+        <a class="home-more" href={t.bench.link.href}>{t.bench.link.label}</a>
+      </div>
+      <Bars note={t.bench.note} table="">
+        <table>
+          <tr><th>app</th><th>Docker</th><th>Railpack</th><th><strong>Layerpack</strong></th></tr>
+          {
+            builds.map(([name, docker, railpack, layerpack]) => (
+              <tr>
+                <td>{name}</td>
+                <td>{seconds(docker)}</td>
+                <td>{seconds(railpack)}</td>
+                <td>{seconds(layerpack)}</td>
+              </tr>
+            ))
+          }
+        </table>
+      </Bars>
+    </div>
+  </section>
+  <div class="home-band">
   <nav class="home-index" aria-label={t.index}>
     {
       navigation.sidebar.map(
@@ -143,6 +190,7 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
       )
     }
   </nav>
+  </div>
   <Footer slot="footer" locale={locale} />
 </PageLayout>
 
