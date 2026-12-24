@@ -104,6 +104,9 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
         }
     }
     for t in entries(&home.join("toolchains")) {
+        if t.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            continue;
+        }
         let marker = t.join(".layerpack-complete");
         out.push(Unit {
             size: dir_size(&t),
@@ -409,6 +412,33 @@ mod tests {
         drop((pull, placing));
         collect(&home, &rootfs, u64::MAX).unwrap();
         assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_staging_folder_of_a_toolchain_being_installed_is_not_evicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        let installing = home.join("toolchains/.node-22.0.0.staging-7-00000000000000ff");
+        let idle = home.join("toolchains/go-1.25.3");
+        for dir in [&installing, &idle] {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/tool"), vec![0u8; 4096]).unwrap();
+        }
+        std::fs::write(idle.join(".layerpack-complete"), "").unwrap();
+        File::options()
+            .write(true)
+            .open(idle.join(".layerpack-complete"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        let _build = shared(&home).unwrap();
+        let report = collect(&home, &rootfs, 1024).unwrap();
+        assert!(!report.exclusive);
+        assert!(!idle.exists(), "nothing was evicted");
+        assert!(
+            installing.join("bin/tool").is_file(),
+            "the staging folder of a toolchain being installed was evicted"
+        );
     }
 
     #[test]
