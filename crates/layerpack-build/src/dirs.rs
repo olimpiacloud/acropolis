@@ -56,13 +56,18 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
 }
 
 pub(crate) fn open_lock(dir: &Path) -> std::io::Result<File> {
+    open_lock_with(dir, |path| open_regular(path, true))
+}
+
+fn open_lock_with(dir: &Path, open: impl Fn(&Path) -> std::io::Result<File>) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join(".lock");
     for _ in 0..2 {
-        match open_regular(&path, true) {
+        match open(&path) {
             Ok(f) => return Ok(f),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => match std::fs::symlink_metadata(&path) {
+            Err(e) => match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => return Err(e),
                 Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path)?,
                 Ok(_) => std::fs::remove_file(&path)?,
                 Err(_) => {}
@@ -79,7 +84,7 @@ pub(crate) fn open_lock(dir: &Path) -> std::io::Result<File> {
             Err(e) => return Err(e),
         }
     }
-    open_regular(&path, true)
+    open(&path)
 }
 
 fn lock_now(file: &File) -> std::io::Result<bool> {
@@ -527,6 +532,27 @@ mod tests {
         let second = open_lock(tmp.path()).unwrap();
         use std::os::unix::fs::MetadataExt;
         assert_eq!(first.metadata().unwrap().ino(), second.metadata().unwrap().ino());
+    }
+
+    #[test]
+    fn a_regular_lock_that_cannot_be_opened_stays_where_it_is() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let held = open_lock(tmp.path()).unwrap();
+        assert!(lock_now(&held).unwrap());
+        let out_of_descriptors = |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        let refused = open_lock_with(tmp.path(), out_of_descriptors).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+        let again = open_lock(tmp.path()).unwrap();
+        assert_eq!(again.metadata().unwrap().ino(), held.metadata().unwrap().ino());
+        assert!(
+            !lock_now(&again).unwrap(),
+            "a second lock file took the place of the held one"
+        );
+        std::fs::remove_file(tmp.path().join(".lock")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("victim"), tmp.path().join(".lock")).unwrap();
+        open_lock_with(tmp.path(), out_of_descriptors).unwrap();
+        assert!(std::fs::symlink_metadata(tmp.path().join(".lock")).unwrap().is_file());
     }
 
     #[test]
