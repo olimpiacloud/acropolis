@@ -127,17 +127,24 @@ fn unquoted(msg: &str) -> String {
             out.push(c);
             continue;
         }
-        let mut escaped = false;
+        let after = chars.as_str();
+        let (mut escaped, mut closed) = (false, false);
         for q in chars.by_ref() {
             if escaped {
                 escaped = false;
             } else if q == '\\' {
                 escaped = true;
             } else if q == c {
+                closed = true;
                 break;
             }
         }
-        out.push(' ');
+        if closed {
+            out.push(' ');
+        } else {
+            out.push(c);
+            chars = after.chars();
+        }
     }
     out
 }
@@ -279,6 +286,14 @@ mod tests {
             assert_eq!(classify(&anyhow!("{text}")), class, "{text}");
         }
         assert_eq!(unquoted("a \"b \\\" c\" d `e` f"), "a   d   f");
+        assert_eq!(unquoted("a \"b\" c \"d `e"), "a   c \"d `e");
+        assert_eq!(unquoted("a `b \\"), "a `b \\");
+        assert_eq!(unquoted("x \"y `z` w"), "x \"y   w");
+        for home in ["/srv/5\" disk/work", "/srv/it`s/work"] {
+            let on_overlay =
+                anyhow!("step build: {home} is on overlayfs, which can't hold the upper dir of an image step");
+            assert_eq!(classify(&on_overlay), ErrorClass::Infra, "{home}");
+        }
     }
 
     #[test]
