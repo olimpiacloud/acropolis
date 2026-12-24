@@ -910,12 +910,56 @@ mod tests {
         assert!(err.to_string().contains("limit for files of the app"), "{err}");
         big.set_len(MAX_APP_FILE).unwrap();
         assert_eq!(app_bytes(&app, "big").unwrap().len() as u64, MAX_APP_FILE);
-        std::fs::write(app.join(".dockerignore"), "kept\n").unwrap();
-        assert!(crate::ignore::Ignore::load(&app, &[]).excluded("kept"));
-        std::fs::remove_file(app.join(".dockerignore")).unwrap();
-        std::fs::write(tmp.path().join("patterns"), "kept\n").unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("patterns"), app.join(".dockerignore")).unwrap();
-        assert!(!crate::ignore::Ignore::load(&app, &[]).excluded("kept"));
+    }
+
+    #[test]
+    fn an_ignore_file_that_is_refused_stops_the_build_and_a_missing_one_has_no_rules() {
+        use crate::ignore::Ignore;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let ignore = app.join(".dockerignore");
+        let rules = || Ignore::load(&app, &["extra".to_string()]);
+        assert!(!rules().unwrap().excluded(".env") && rules().unwrap().excluded("extra"));
+        std::fs::write(&ignore, ".env\n").unwrap();
+        assert!(rules().unwrap().excluded(".env"));
+        std::fs::write(&ignore, b"# caf\xe9\n.env\n").unwrap();
+        assert!(rules().unwrap().excluded(".env"));
+        let refused = |what: &str| {
+            let err = rules().expect_err(what);
+            let said = format!("{err:#}");
+            assert!(said.contains(".dockerignore cannot be read"), "{what}: {said}");
+            assert_eq!(
+                crate::errors::classify(&err),
+                crate::errors::ErrorClass::Config,
+                "{what}: {said}"
+            );
+            said
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&ignore)
+            .unwrap()
+            .set_len(MAX_APP_FILE + 1)
+            .unwrap();
+        assert!(refused("larger than the limit").contains("limit for files of the app"));
+        std::fs::remove_file(&ignore).unwrap();
+        std::fs::write(tmp.path().join("patterns"), ".env\n").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("patterns"), &ignore).unwrap();
+        refused("a link out of the app");
+        std::fs::remove_file(&ignore).unwrap();
+        std::fs::create_dir(&ignore).unwrap();
+        refused("a folder");
+        std::fs::remove_dir(&ignore).unwrap();
+        std::os::unix::fs::symlink(&ignore, &ignore).unwrap();
+        assert!(rules().is_err(), "a link to itself");
+        std::fs::remove_file(&ignore).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &ignore).unwrap();
+        assert!(!rules().unwrap().excluded(".env"));
+        std::fs::remove_file(&ignore).unwrap();
+        std::os::unix::fs::symlink("inside", &ignore).unwrap();
+        std::fs::write(app.join("inside"), ".env\n").unwrap();
+        assert!(rules().unwrap().excluded(".env"));
     }
 
     #[test]

@@ -26,13 +26,18 @@ impl Ignore {
         ig
     }
 
-    pub fn load(dir: &Path, extra: &[String]) -> Self {
+    pub fn load(dir: &Path, extra: &[String]) -> anyhow::Result<Self> {
+        use anyhow::Context;
         let mut pats: Vec<String> = Vec::new();
-        if let Ok(text) = crate::detect::app_text(dir, ".dockerignore") {
-            pats.extend(text.lines().map(|l| l.to_string()));
+        match crate::detect::app_bytes(dir, ".dockerignore") {
+            Ok(text) => pats.extend(String::from_utf8_lossy(&text).lines().map(|l| l.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).context(".dockerignore cannot be read, and the build does not go on without its rules");
+            }
         }
         pats.extend(extra.iter().cloned());
-        Self::new(&pats)
+        Ok(Self::new(&pats))
     }
 
     pub fn add(&mut self, raw: &str) {

@@ -1367,7 +1367,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
             let n = pass
                 .hold(move || {
-                    let ig = Ignore::load(&app, &ex);
+                    let ig = Ignore::load(&app, &ex)?;
                     let n = source::copy_tree(&app, &src, &ig)?;
                     if let Some(times) = times {
                         source::keep_times(&src, &times)?;
@@ -1526,7 +1526,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 source::copy_tree(
                     &app,
                     &r2,
-                    &Ignore::load(&app, &["**/node_modules".to_string(), "dist".to_string()]),
+                    &Ignore::load(&app, &["**/node_modules".to_string(), "dist".to_string()])?,
                 )?;
                 source::drop_links_leaving(&r2)
             })
@@ -3179,7 +3179,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             let app = ctx.opts.app_dir.clone();
             let ex = with_config_excludes(ctx, exclude);
             tokio::task::spawn_blocking(move || {
-                let ig = Ignore::load(&app, &ex);
+                let ig = Ignore::load(&app, &ex)?;
                 source::dir_layer(&store, &app, &ig, &dest, &comment, opts)
             })
             .await?
