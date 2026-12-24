@@ -77,7 +77,8 @@ const scrolled = `(()=>{const sync=()=>{const h=document.querySelector("[data-si
             </div>
           ))
         }
-        {t.links.map((link) => <a class={item} href={link.href}>{link.label}</a>)}
+        <a class={item} href={t.pricing.href}>{t.pricing.label}</a>
+        <a class={item} href={t.docs.href}>{t.docs.label}</a>
       </nav>
     </div>
     <div class="flex shrink-0 items-center gap-2">
@@ -92,11 +93,11 @@ const scrolled = `(()=>{const sync=()=>{const h=document.querySelector("[data-si
           />
         )
       }
-      <a class={`${button} site-outline border-border bg-background hover:bg-muted`} href={t.secondary.href}>
-        {t.secondary.label}
+      <a class={`${button} site-outline border-border bg-background hover:bg-muted`} href={t.login.href}>
+        {t.login.label}
       </a>
-      <a class={`${button} site-primary border-transparent`} href={t.primary.href}>
-        {t.primary.label}
+      <a class={`${button} site-primary border-transparent`} href={t.signup.href}>
+        {t.signup.label}
       </a>
       {
         drawer && (

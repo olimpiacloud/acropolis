@@ -1,6 +1,6 @@
 # Layerpack docs
 
-Source of [layerpack.olimpia.dev](https://layerpack.olimpia.dev), built with [Blume](https://useblume.dev). Content is in `docs/` (MDX, ordered by `docs/meta.ts`); `blume.config.ts`, `theme.css` and `components/Logo.astro` hold the configuration, Olimpia's palette and the logo. The site looks like the pages of olimpia.dev: `components/Header.astro` and `components/Footer.astro` are its header and footer (their texts and links are in `components/site.ts`), and `code-theme.ts` has the colours of the code blocks. `components/Bars.astro` draws a Markdown table as bars (`<Bars>` in MDX); the three apps on the home page repeat numbers of `docs/(reference)/benchmarks.mdx`, so they change together.
+Source of [layerpack.olimpia.dev](https://layerpack.olimpia.dev), built with [Blume](https://useblume.dev). Content is in `docs/` (MDX, ordered by `docs/meta.ts`); `blume.config.ts`, `theme.css` and `components/Logo.astro` hold the configuration, Olimpia's palette and the logo. The site looks like docs.olimpia.dev: `components/Header.astro` and `components/Footer.astro` are the header and the footer of olimpia.dev, with Olimpia's menu and logo (their texts and links are in `components/site.ts`, copied from the docs of Olimpia), the home page has the same silk and index, and `code-theme.ts` has the colours of the code blocks. `components/Bars.astro` draws a Markdown table as bars (`<Bars>` in MDX).
 
 ```bash
 bun install

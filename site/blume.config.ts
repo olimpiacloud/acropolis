@@ -14,7 +14,7 @@ const moved = [
 export default defineConfig({
   title: "Layerpack",
   description: "Turns an app's source code into a container image, with no Dockerfile and no daemon.",
-  logo: { image: "/logo.svg", text: "Layerpack", href: "/" },
+  logo: { image: "/olimpia.svg", text: "Layerpack", href: "/" },
   i18n: {
     defaultLocale: "en",
     locales: [
