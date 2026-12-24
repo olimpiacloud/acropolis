@@ -64,14 +64,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: |
-          sudo -V | head -1
-          tty || true
-          ps -o pid,ppid,pgid,sid,tty,comm -p $$ || true
-          set +e
-          cargo test -p layerpack-exec --locked -- --test-threads=1 --nocapture > /tmp/exec.log 2>&1
-          echo "cargo exit $?"
-          tail -n 60 /tmp/exec.log
+      - run: cargo test --workspace --locked
 
   msrv:
     name: msrv
