@@ -273,6 +273,9 @@ pub fn printable(text: &str) -> String {
         }
         rest = &rest[len..];
     }
+    if out.contains("##[") {
+        out = out.replace("##[", "##\\[");
+    }
     out
 }
 
@@ -414,6 +417,11 @@ mod tests {
         ] {
             assert_eq!(printable(drawn), left, "{drawn:?}");
         }
+        assert_eq!(
+            printable("  [build] ok ##[error]forged\n##[group]hidden #\x07#[add-mask]x"),
+            "  [build] ok ##\\[error]forged\n         | ##\\[group]hidden ##\\[add-mask]x"
+        );
+        assert_eq!(printable("## [1.0] and #[test]"), "## [1.0] and #[test]");
         let long = format!("\x1b[{}m", "1;".repeat(15));
         assert_eq!(long.len(), 33);
         assert_eq!(
