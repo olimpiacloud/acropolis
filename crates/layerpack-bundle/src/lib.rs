@@ -631,7 +631,10 @@ impl LazyInstallPlugin {
             &["import", "module", "browser", "production", "default"]
         };
         let lazy = &self.lazy;
-        let spec = args.specifier.split('?').next().unwrap_or(args.specifier);
+        let (spec, query) = match args.specifier.find('?') {
+            Some(at) => args.specifier.split_at(at),
+            None => (args.specifier, ""),
+        };
         let found: Option<(String, Arc<PkgIndex>, Option<String>)> = if let Some(name) = package_name(spec) {
             let Some(cand) = lazy
                 .candidates(args.importer, name)
@@ -686,7 +689,7 @@ impl LazyInstallPlugin {
         match rel {
             Some(rel) => {
                 let id = lazy.write(&pkg, &idx, &rel)?;
-                let mut out = HookResolveIdOutput::from_id(id);
+                let mut out = HookResolveIdOutput::from_id(format!("{id}{query}"));
                 out.package_json_path = Some(lazy.root.join(&pkg).join("package.json").to_string_lossy().into_owned());
                 if let Some(se) = idx.side_effects(&rel) {
                     out.side_effects = Some(if se {
@@ -1428,6 +1431,77 @@ mod tests {
         .unwrap();
         build(&a).await.unwrap();
         assert!(output(&a.root.join("dist")).contains("one"));
+    }
+
+    fn serving(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/icons.tgz", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let (mut request, mut byte) = (Vec::new(), [0u8; 1]);
+                while !request.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(&body));
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_of_a_package_keeps_the_query_it_was_imported_with() {
+        layerpack_fetch::ensure_tls();
+        let mut tar = layerpack_oci::tar::TarWriter::new(Vec::new());
+        for (name, text) in [
+            ("package/package.json", r#"{"name":"icons","version":"1.0.0"}"#),
+            (
+                "package/small.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><title>SMALL-ICON</title></svg>",
+            ),
+            ("package/worker.js", "export default 'WORKER-CODE';\n"),
+        ] {
+            tar.file_bytes(name, 0o644, text.as_bytes()).unwrap();
+        }
+        let url = serving(tar.finish().unwrap());
+        let icons = || InstallPlan {
+            packages: vec![InstallPackage {
+                path: "node_modules/icons".into(),
+                name: "icons".into(),
+                version: "1.0.0".into(),
+                source: layerpack_npm::Source::Registry {
+                    url: url.clone(),
+                    integrity: None,
+                },
+                bins: None,
+                has_install_script: false,
+                optional: false,
+                dev: false,
+            }],
+            ..Default::default()
+        };
+        let a = app(&[("index.html", INDEX), ("src/main.js", "")]);
+        let import = |specifier: &str| format!("import icon from '{specifier}';\ndocument.title = icon;\n");
+
+        assert_eq!(answer(&a, icons(), &import("icons/small.svg")).await, "built");
+        assert!(output(&a.root.join("dist")).contains("data:image/svg+xml;base64,"));
+        assert_eq!(answer(&a, icons(), &import("icons/small.svg?url")).await, "built");
+        let built = output(&a.root.join("dist"));
+        assert!(
+            built.contains("/assets/small-") && !built.contains("data:image/svg+xml"),
+            "{built}"
+        );
+        assert!(built.contains("SMALL-ICON"));
+        assert_eq!(answer(&a, icons(), &import("icons/worker.js")).await, "built");
+        let refused = answer(&a, icons(), &import("icons/worker.js?worker")).await;
+        assert!(
+            refused.contains("query imports of modules are not supported"),
+            "{refused}"
+        );
     }
 
     const JSX_INDEX: &str =
