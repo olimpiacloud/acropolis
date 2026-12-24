@@ -213,15 +213,65 @@ pub fn emit(event: Event) {
     }
 }
 
+const COLOUR_MAX: usize = 32;
+
+fn escape(seq: &str) -> (bool, usize) {
+    let b = seq.as_bytes();
+    let run =
+        |from: usize, of: std::ops::RangeInclusive<u8>| from + b[from..].iter().take_while(|c| of.contains(c)).count();
+    match b.get(1) {
+        Some(b'[') => {
+            let params = run(2, 0x30..=0x3f);
+            let end = run(params, 0x20..=0x2f);
+            if !matches!(b.get(end), Some(0x40..=0x7e)) {
+                return (false, end);
+            }
+            let colour = b[end] == b'm'
+                && end == params
+                && end < COLOUR_MAX
+                && b[2..params].iter().all(|c| matches!(c, b'0'..=b'9' | b';' | b':'));
+            (colour, end + 1)
+        }
+        Some(kind @ (b']' | b'P' | b'_' | b'^' | b'X')) => {
+            let mut at = 2;
+            loop {
+                match b.get(at) {
+                    None | Some(b'\n') => return (false, at),
+                    Some(0x07) if *kind == b']' => return (false, at + 1),
+                    Some(0x1b) if b.get(at + 1) == Some(&b'\\') => return (false, at + 2),
+                    Some(0x1b) => return (false, at),
+                    Some(_) => at += 1,
+                }
+            }
+        }
+        Some(0x20..=0x7e) => {
+            let end = run(1, 0x20..=0x2f);
+            let last = matches!(b.get(end), Some(0x30..=0x7e));
+            (false, end + usize::from(last))
+        }
+        _ => (false, 1),
+    }
+}
+
 pub fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
         match c {
+            '\x1b' => {
+                let (colour, whole) = escape(rest);
+                if colour {
+                    out.push_str(&rest[..whole]);
+                }
+                len = whole;
+            }
             '\n' => out.push_str("\n         | "),
             '\t' => out.push(c),
             c if c.is_control() => {}
             c => out.push(c),
         }
+        rest = &rest[len..];
     }
     out
 }
@@ -327,10 +377,49 @@ mod tests {
         let shown = printable(forged);
         assert_eq!(
             shown,
-            "ok[2K[31m\n         | error class: infra (exit 75)\n         | 1mdone\tend"
+            "ok\x1b[31m\n         | error class: infra (exit 75)\n         | 1mdone\tend"
         );
         assert!(shown.lines().skip(1).all(|l| l.starts_with("         | ")));
-        assert!(!shown.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+        assert!(!shown.chars().any(|c| c.is_control() && !"\n\t\x1b".contains(c)));
+        for coloured in [
+            "\x1b[31mType error\x1b[39m: \x1b[1m\x1b[38;2;255;100;0mx\x1b[0m is not assignable",
+            "\x1b[m\x1b[4:3m\x1b[38:5:196mcurly\x1b[0;1;4;38;5;196;48;5;21m",
+        ] {
+            assert_eq!(printable(coloured), coloured);
+        }
+        for (drawn, left) in [
+            ("up\x1b[2A\x1b[1;1H\x1b[2J\x1b[3S\x1b[?25l\x1b[?1049h\x1b[6n.", "up."),
+            (
+                "title\x1b]0;rm -rf\x07 bell, \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\.",
+                "title bell, link.",
+            ),
+            (
+                "dcs\x1bP1$r0m\x07still\x1b\\, apc\x1b_G\x1b\\, pm\x1b^p\x1b\\, sos\x1bXs\x1b\\.",
+                "dcs, apc, pm, sos.",
+            ),
+            (
+                "lone\x1b\tpair\x1bc\x1b7\x1b8\x1b=, charset\x1b(B\x1b[m.",
+                "lone\tpair, charset\x1b[m.",
+            ),
+            ("twice\x1b\x1b[31m.", "twice\x1b[31m."),
+            ("c1\u{9b}31m\u{9d}0;t\u{9c}\u{90}\u{85}.", "c131m0;t."),
+            ("private\x1b[>4;2m\x1b[?1m\x1b[1 m.", "private."),
+            ("cut csi\x1b[38;5", "cut csi"),
+            ("cut osc\x1b]0;never closed", "cut osc"),
+            ("cut dcs\x1bPnever closed\x1b", "cut dcs"),
+            ("cut pair\x1b", "cut pair"),
+            ("cut charset\x1b(", "cut charset"),
+            ("string\x1b]0;one line\nnext", "string\n         | next"),
+            ("bad csi\x1b[31\u{e9}m\x1b[3\n1m", "bad csi\u{e9}m\n         | 1m"),
+        ] {
+            assert_eq!(printable(drawn), left, "{drawn:?}");
+        }
+        let long = format!("\x1b[{}m", "1;".repeat(15));
+        assert_eq!(long.len(), 33);
+        assert_eq!(
+            printable(&format!("a{long}b{}c", long.replacen("1;", "", 1))),
+            format!("ab\x1b[{}mc", "1;".repeat(14))
+        );
         assert_eq!(printable("plain text, ñ and 日本"), "plain text, ñ and 日本");
     }
 }
