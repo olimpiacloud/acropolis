@@ -1,5 +1,5 @@
 use crate::detect::Env;
-use crate::plan::{Action, LayerFrom, Plan, PlanBuilder};
+use crate::plan::{Action, LayerFrom, Plan, PlanBuilder, SITE_LAYER};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -72,7 +72,7 @@ pub fn plan_static(dir: &Path, env: &Env, name: &str, root: &str, fallback: bool
         }
     };
     b.step(
-        "layer-site",
+        SITE_LAYER,
         format!("layer {root}"),
         Action::Layer {
             dest: "app/dist".into(),
@@ -84,9 +84,9 @@ pub fn plan_static(dir: &Path, env: &Env, name: &str, root: &str, fallback: bool
         "push",
         "push image",
         Action::Push,
-        &["base", "copy-base", "layer-caddy", "layer-site"],
+        &["base", "copy-base", "layer-caddy", SITE_LAYER],
     );
-    b.plan.image.layers = vec!["layer-caddy".into(), "layer-site".into()];
+    b.plan.image.layers = vec!["layer-caddy".into(), SITE_LAYER.into()];
     b.plan.image.cmd = Some(vec![
         "/bin/sh".into(),
         "-c".into(),

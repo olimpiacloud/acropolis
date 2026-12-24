@@ -46,6 +46,26 @@ sudo layerpack build ./my-app --oci image.tar -e NEXT_PUBLIC_API=https://api.exa
 
 Las variables de `-e` existen durante el build. No quedan en la imagen: dale al contenedor las suyas cuando lo ejecutes.
 
+## Sitios estáticos y la caché del navegador [#static-sites-and-the-browser-cache]
+
+Caddy sirve los sitios estáticos, y toma `ETag` y `Last-Modified` de la fecha de cada archivo. Layerpack escribe los archivos sin fecha, para que el mismo código dé la misma imagen en cualquier máquina. Un sitio así no envía ninguna de las dos cabeceras, y el navegador descarga cada archivo de nuevo.
+
+Dale una fecha al build y el sitio envía las dos:
+
+```bash
+sudo SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" layerpack build ./my-site --oci image.tar
+```
+
+`SOURCE_DATE_EPOCH` es un número de segundos desde 1970. Se lee del entorno de `layerpack`, no de `-e`. Los archivos del sitio reciben esa fecha, que es su `Last-Modified`, y su `ETag` cambia además con el contenido de cada archivo. El mismo código con la misma fecha sigue dando la misma imagen.
+
+Elige una fecha que avance con cada despliegue. Un navegador que solo recibió `Last-Modified` conserva su copia hasta que el sitio muestre una fecha posterior:
+
+- La fecha del commit sirve cuando cada despliegue es un commit más nuevo.
+- Si además construyes un mismo commit otra vez con otras variables, usa la fecha del despliegue.
+- Después de volver a una imagen anterior, ese navegador conserva la copia más nueva hasta el siguiente despliegue.
+
+Una página que tiene `Last-Modified` y no tiene `Cache-Control` puede mostrarse otra vez durante un tiempo sin consultar al sitio: más o menos una décima parte de la antigüedad de la página. Un `Caddyfile` en la raíz de la app reemplaza al de Layerpack, y puede enviar `Cache-Control: no-cache` para que el navegador consulte siempre.
+
 ## Conservar la caché entre máquinas [#keep-the-cache-between-machines]
 
 En CI cada tarea empieza vacía. Trae la caché antes del build y guárdala después:

@@ -46,6 +46,26 @@ sudo layerpack build ./my-app --oci image.tar -e NEXT_PUBLIC_API=https://api.exa
 
 `-e` variables exist during the build. They are not stored in the image: give the container its own when you run it.
 
+## Static sites and the browser cache
+
+Caddy serves a static site, and takes `ETag` and `Last-Modified` from the time of each file. Layerpack writes files without a time, so that the same source gives the same image on every machine. Such a site sends neither header, and a browser downloads every file again.
+
+Give the build a date and the site sends both:
+
+```bash
+sudo SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" layerpack build ./my-site --oci image.tar
+```
+
+`SOURCE_DATE_EPOCH` is a number of seconds since 1970. It is read from the environment of `layerpack`, not from `-e`. The files of the site get that date, which is their `Last-Modified`, and their `ETag` also changes with the content of each file. The same source with the same date still gives the same image.
+
+Choose a date that moves forward with every deploy. A browser that got only `Last-Modified` keeps its copy until the site shows a later date:
+
+- The time of the commit works when every deploy is a newer commit.
+- If you also build one commit again with other variables, use the time of the deploy.
+- After a rollback to an older image, that browser keeps the newer copy until the next deploy.
+
+A page that has `Last-Modified` and no `Cache-Control` may be shown again for a while without asking the site: about a tenth of the page's age. A `Caddyfile` at the root of the app replaces Layerpack's, and can send `Cache-Control: no-cache` to make browsers ask every time.
+
 ## Keep the cache between machines
 
 In CI each job starts empty. Bring the cache in before the build and take it out after:

@@ -17,7 +17,10 @@ pub struct TarWriter<W: Write> {
     entries: u64,
     uid: u32,
     gid: u32,
+    mtime: (u64, u32),
 }
+
+const USTAR_MAX: u64 = 0o77777777777;
 
 fn octal(field: &mut [u8], value: u64) -> bool {
     let width = field.len() - 1;
@@ -68,6 +71,7 @@ impl<W: Write> TarWriter<W> {
             entries: 0,
             uid: 0,
             gid: 0,
+            mtime: (0, 0),
         }
     }
 
@@ -78,6 +82,10 @@ impl<W: Write> TarWriter<W> {
     pub fn set_owner(&mut self, uid: u32, gid: u32) {
         self.uid = uid;
         self.gid = gid;
+    }
+
+    pub fn set_mtime(&mut self, secs: u64, nanos: u32) {
+        self.mtime = (secs, nanos);
     }
 
     pub fn get_mut(&mut self) -> &mut W {
@@ -99,13 +107,27 @@ impl<W: Write> TarWriter<W> {
         } else {
             link
         };
-        let size_fits = size < 0o77777777777;
+        let size_fits = size < USTAR_MAX;
         if !size_fits {
             pax.extend(pax_record("size", &size.to_string()));
         }
+        let (secs, nanos) = self.mtime;
+        if nanos != 0 || secs > USTAR_MAX {
+            pax.extend(pax_record("mtime", &format!("{secs}.{nanos:09}")));
+        }
         if !pax.is_empty() {
             let mut h = [0u8; BLOCK];
-            fill(&mut h, 'x', "././@PaxHeader", 0o644, pax.len() as u64, "", "", (0, 0));
+            fill(
+                &mut h,
+                'x',
+                "././@PaxHeader",
+                0o644,
+                pax.len() as u64,
+                "",
+                "",
+                (0, 0),
+                0,
+            );
             self.out.write_all(&h)?;
             self.out.write_all(&pax)?;
             pad(&mut self.out, pax.len() as u64)?;
@@ -126,6 +148,7 @@ impl<W: Write> TarWriter<W> {
             linkname,
             prefix,
             (self.uid, self.gid),
+            if secs > USTAR_MAX { 0 } else { secs },
         );
         self.out.write_all(&h)?;
         self.entries += 1;
@@ -210,13 +233,14 @@ fn fill(
     link: &str,
     prefix: &str,
     owner: (u32, u32),
+    mtime: u64,
 ) {
     h[..name.len()].copy_from_slice(name.as_bytes());
     octal(&mut h[100..108], (mode & 0o7777) as u64);
     octal(&mut h[108..116], owner.0 as u64);
     octal(&mut h[116..124], owner.1 as u64);
     octal(&mut h[124..136], size);
-    octal(&mut h[136..148], 0);
+    octal(&mut h[136..148], mtime);
     h[156] = flag as u8;
     h[157..157 + link.len()].copy_from_slice(link.as_bytes());
     h[257..263].copy_from_slice(b"ustar\0");
@@ -618,7 +642,7 @@ mod tests {
     /// A header whose base-256 size field declares 1 TiB.
     fn header_of_one_tib(flag: char) -> [u8; BLOCK] {
         let mut h = [0u8; BLOCK];
-        fill(&mut h, flag, "entry", 0o644, 0, "", "", (0, 0));
+        fill(&mut h, flag, "entry", 0o644, 0, "", "", (0, 0), 0);
         h[124..136].fill(0);
         h[124] = 0x80;
         h[130] = 1;
@@ -633,6 +657,32 @@ mod tests {
         let mut r = TarReader::new(&file[..]);
         assert_eq!(r.next_entry().unwrap().unwrap().size, 1 << 40);
         assert!(r.read_data().is_err());
+    }
+
+    #[test]
+    fn an_entry_carries_the_time_set_before_it_and_none_by_default() {
+        let mut w = TarWriter::new(Vec::new());
+        w.file_bytes("plain", 0o644, b"x").unwrap();
+        w.set_mtime(1_766_000_000, 0);
+        w.dir("dir", 0o755).unwrap();
+        w.set_mtime(1_766_000_000, 123_456_789);
+        w.file_bytes("file", 0o644, b"x").unwrap();
+        let tar = w.finish().unwrap();
+        let block = |i: usize| &tar[i * BLOCK..(i + 1) * BLOCK];
+        let time = |i: usize| parse_num(&block(i)[136..148]);
+        assert_eq!((time(0), time(2), time(5)), (0, 1_766_000_000, 1_766_000_000));
+        assert_eq!(block(3)[156], b'x');
+        let record = &block(4)[..parse_num(&block(3)[124..136]) as usize];
+        assert_eq!(
+            parse_pax(record),
+            [("mtime".to_string(), "1766000000.123456789".to_string())]
+        );
+        let mut r = TarReader::new(&tar[..]);
+        let paths: Vec<String> = std::iter::from_fn(|| r.next_entry().unwrap().map(|e| e.path)).collect();
+        assert_eq!(paths, ["plain", "dir/", "file"]);
+        let mut guard = PathGuard::default();
+        guard.feed(&tar).unwrap();
+        guard.finish().unwrap();
     }
 
     #[test]
