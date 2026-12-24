@@ -45,6 +45,7 @@ struct Unit {
     last_use: SystemTime,
     lock: Option<PathBuf>,
     markers: Vec<PathBuf>,
+    layer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +100,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
                     size,
                     lock: None,
                     markers: Vec::new(),
+                    layer: false,
                 });
             }
         }
@@ -114,6 +116,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             path: t,
             lock: None,
             markers: vec![marker],
+            layer: false,
         });
     }
     for r in entries(rootfs) {
@@ -131,6 +134,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             path: r,
             lock: None,
             markers: vec![rootfs.join(format!("{name}.anonymous")), marker],
+            layer: true,
         });
     }
     for a in entries(&home.join("cache").join("apps")) {
@@ -141,6 +145,7 @@ fn units(home: &Path, rootfs: &Path) -> Vec<Unit> {
             path: a,
             lock: Some(lock),
             markers: Vec::new(),
+            layer: false,
         });
     }
     out
@@ -161,6 +166,30 @@ fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_extension("sha256"));
     }
+}
+
+fn evict_layer(u: &Unit, rootfs: &Path, idle: impl Fn(SystemTime) -> bool) -> bool {
+    let aside = {
+        let Ok(_gate) = crate::dirs::layers_gate(rootfs) else {
+            return false;
+        };
+        let Ok(Some(_unused)) = crate::dirs::hold_dir(&u.path, libc::LOCK_EX | libc::LOCK_NB) else {
+            return false;
+        };
+        if !u.markers.last().is_none_or(|complete| idle(mtime(complete))) {
+            return false;
+        }
+        let aside = PathBuf::from(format!("{}.stale", crate::run::staging(&u.path).display()));
+        if std::fs::rename(&u.path, &aside).is_err() {
+            return false;
+        }
+        for marker in &u.markers {
+            let _ = std::fs::remove_file(marker);
+        }
+        aside
+    };
+    remove(&aside);
+    true
 }
 
 fn sweep_leftovers(home: &Path, rootfs: &Path, older_than: Duration) {
@@ -259,20 +288,27 @@ pub fn collect(home: &Path, rootfs: &Path, max_size: u64) -> Result<GcReport> {
     all.sort_by_key(|u| u.last_use);
     let now = SystemTime::now();
     let mut removed = 0;
+    let idle = |last_use: SystemTime| !now.duration_since(last_use).map(|d| d < grace).unwrap_or(true);
     for u in all {
         if total <= max_size {
             break;
         }
-        if now.duration_since(u.last_use).map(|d| d < grace).unwrap_or(true) {
+        if !idle(u.last_use) {
             continue;
         }
         let Ok(_held) = u.lock.as_deref().map_or(Ok(None), try_lock) else {
             continue;
         };
-        for marker in &u.markers {
-            let _ = std::fs::remove_file(marker);
+        if u.layer {
+            if !evict_layer(&u, rootfs, idle) {
+                continue;
+            }
+        } else {
+            for marker in &u.markers {
+                let _ = std::fs::remove_file(marker);
+            }
+            remove(&u.path);
         }
-        remove(&u.path);
         total = total.saturating_sub(u.size);
         removed += 1;
     }
@@ -357,6 +393,58 @@ mod tests {
         let report = collect(&home, &rootfs, 0).unwrap();
         assert_eq!(report.removed, 1);
         assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_layer_is_evicted_only_while_nobody_holds_its_folder_and_it_is_still_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        let (layer, complete) = (rootfs.join("abcd"), rootfs.join("abcd.complete"));
+        std::fs::create_dir_all(layer.join("etc")).unwrap();
+        std::fs::write(layer.join("etc/os-release"), vec![0u8; 4096]).unwrap();
+        std::fs::write(&complete, "").unwrap();
+        std::fs::write(rootfs.join("abcd.anonymous"), "").unwrap();
+        let aged = || {
+            File::options()
+                .write(true)
+                .open(&complete)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap()
+        };
+        let whole = || layer.join("etc/os-release").is_file() && std::fs::read_dir(&rootfs).unwrap().count() == 3;
+        let now = SystemTime::now();
+        let idle = |last_use: SystemTime| {
+            now.duration_since(last_use)
+                .is_ok_and(|d| d >= Duration::from_secs(3600))
+        };
+
+        aged();
+        let listed = units(&home, &rootfs);
+        assert!(listed.len() == 1 && listed[0].layer && idle(listed[0].last_use));
+        touch(&complete);
+        assert!(
+            !evict_layer(&listed[0], &rootfs, idle),
+            "a layer used after it was listed was evicted"
+        );
+        assert!(whole());
+
+        aged();
+        let pull = crate::dirs::hold_dir(&layer, libc::LOCK_SH).unwrap().unwrap();
+        let report = collect(&home, &rootfs, 0).unwrap();
+        assert!(report.exclusive);
+        assert_eq!(report.removed, 0, "a layer was evicted while a pull held its folder");
+        assert!(whole());
+        drop(pull);
+        let evicted = (0..200).any(|_| {
+            collect(&home, &rootfs, 0).unwrap();
+            let left = std::fs::read_dir(&rootfs).unwrap().count();
+            if left > 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            left == 0
+        });
+        assert!(evicted, "an idle layer with a free folder stayed");
     }
 
     #[test]

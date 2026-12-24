@@ -2446,12 +2446,21 @@ async fn image_layer(
     let anonymous = reference
         .anonymous
         .then(|| rootfs_root.join(format!("{hex}.anonymous")));
-    let unpacked = marker.exists() && dir.is_dir();
-    if unpacked {
-        crate::gc::touch(&marker);
-        if anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
-            return Ok(dir);
+    let reused = {
+        let _gate = dirs::layers_gate(rootfs_root)?;
+        let reused = if marker.exists() {
+            dirs::hold_dir(&dir, libc::LOCK_SH).ok().flatten()
+        } else {
+            None
+        };
+        if reused.is_some() {
+            crate::gc::touch(&marker);
         }
+        reused
+    };
+    let unpacked = reused.is_some();
+    if unpacked && anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
+        return Ok(dir);
     }
     let (url, headers) = registry.blob_location(reference, &layer.digest).await?;
     let staged = staging(&dir);
@@ -2494,6 +2503,13 @@ async fn image_layer(
             return Err(e);
         }
     };
+    let gate = match dirs::layers_gate(rootfs_root) {
+        Ok(gate) => gate,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+    };
     if !unpacked {
         if !marker.exists()
             && let Ok(Some(_half_removed)) = dirs::lock_dir(&dir)
@@ -2516,7 +2532,7 @@ async fn image_layer(
     if let Some(pulled) = anonymous {
         std::fs::write(pulled, "")?;
     }
-    drop(held);
+    drop((held, reused, gate));
     if let Some(blob) = downloaded {
         let _ = std::fs::remove_file(&blob.path);
         let _ = std::fs::remove_file(blob.path.with_extension("sha256"));
@@ -2602,7 +2618,7 @@ fn with_config_excludes(ctx: &Ctx, base: &[String]) -> Vec<String> {
     out
 }
 
-fn staging(dest: &Path) -> PathBuf {
+pub(crate) fn staging(dest: &Path) -> PathBuf {
     use std::hash::{BuildHasher, Hasher};
     let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
     let name = dest
@@ -4237,6 +4253,72 @@ mod tests {
         });
         assert!(free, "the lock outlived the pull");
         assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_during_a_pull_leaves_the_layer_it_reuses() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (layer, response, _) = layer_with("usr.txt", "the whole layer");
+        let hex = layer.digest.trim_start_matches("sha256:");
+        let (complete, anonymous) = (
+            rootfs.join(format!("{hex}.complete")),
+            rootfs.join(format!("{hex}.anonymous")),
+        );
+        let (serves, _) = answering(response);
+        let operator = Reference::parse(&format!("localhost:{serves}/team/app:1")).unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator, &layer)
+            .await
+            .unwrap();
+        assert!(complete.is_file() && !anonymous.exists());
+        std::fs::File::options()
+            .write(true)
+            .open(&complete)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+
+        let collections = Arc::new(Mutex::new(Vec::new()));
+        let (seen, h, r) = (collections.clone(), home.clone(), rootfs.clone());
+        let (verifies, _) = answering_after(response, move || {
+            let report = crate::gc::collect(&h, &r, 0).unwrap();
+            seen.lock().unwrap().push((report.exclusive, report.removed));
+        });
+        let named = Reference::parse_untrusted(&format!("localhost:{verifies}/team/app:1"), true).unwrap();
+        let reused = image_layer(&fetcher, &registry, &rootfs, &named, &layer)
+            .await
+            .expect("the layer was collected while its pull was verifying it");
+        let collections = collections.lock().unwrap().clone();
+        assert!(
+            !collections.is_empty() && collections.iter().all(|c| *c == (true, 0)),
+            "{collections:?}"
+        );
+        assert_eq!(reused, dir);
+        assert_eq!(std::fs::read_to_string(dir.join("usr.txt")).unwrap(), "the whole layer");
+        assert!(complete.is_file() && anonymous.is_file());
+
+        let evicted = (0..200).any(|_| {
+            crate::gc::collect(&home, &rootfs, 0).unwrap();
+            let gone = !dir.exists();
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            gone
+        });
+        assert!(evicted, "the lock on the layer outlived the pull");
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+        let again = image_layer(&fetcher, &registry, &rootfs, &operator, &layer)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(again.join("usr.txt")).unwrap(),
+            "the whole layer"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

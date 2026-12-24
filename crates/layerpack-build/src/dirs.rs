@@ -106,6 +106,26 @@ pub(crate) fn lock_dir(dir: &Path) -> std::io::Result<Option<File>> {
     Ok(lock_now(&held)?.then_some(held))
 }
 
+pub(crate) fn hold_dir(dir: &Path, how: libc::c_int) -> std::io::Result<Option<File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let held = File::options().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
+    while unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&held), how) } != 0 {
+        match std::io::Error::last_os_error() {
+            e if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            e if e.kind() == std::io::ErrorKind::Interrupted => {}
+            e => return Err(e),
+        }
+    }
+    let (named, ours) = (std::fs::metadata(dir)?, held.metadata()?);
+    Ok(((named.dev(), named.ino()) == (ours.dev(), ours.ino())).then_some(held))
+}
+
+pub(crate) fn layers_gate(rootfs: &Path) -> Result<File> {
+    hold_dir(rootfs, libc::LOCK_EX)
+        .with_context(|| format!("flock on {}: it must be on a local filesystem", rootfs.display()))?
+        .with_context(|| format!("{} was replaced while it was being locked", rootfs.display()))
+}
+
 pub(crate) fn create_locked(dir: &Path) -> Result<File> {
     std::fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     match lock_dir(dir) {
