@@ -9,6 +9,7 @@ description: Run Layerpack in CI or inside a platform.
 - Give each build its own container, with memory, disk and time limits.
 - Block the internal network and the cloud metadata address (`169.254.169.254`) for that container.
 - Set `LAYERPACK_CACHE_KEY` per app, and don't share a cache between owners.
+- Set `SOURCE_DATE_EPOCH` to the time of each deploy, so that [static sites answer `304`](/usage#static-sites-and-the-browser-cache).
 - Act on the [exit code](/usage#read-the-result-from-a-script): retry only `75`, and only once.
 
 ## Example

@@ -1,7 +1,7 @@
 use crate::detect::Env;
 use crate::dirs::{self, Gates, Party};
 use crate::ignore::Ignore;
-use crate::plan::{Action, LayerFrom, Plan, Step};
+use crate::plan::{Action, LayerFrom, Plan, SITE_LAYER, Step};
 use crate::source;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::FutureExt;
@@ -645,9 +645,21 @@ pub fn make_registry(client: reqwest::Client, mirrors: &[(String, String)]) -> R
     reg
 }
 
+fn source_date(env: &Env) -> Result<Option<u64>> {
+    let Some((value, _)) = env.config("SOURCE_DATE_EPOCH") else {
+        return Ok(None);
+    };
+    match value.parse::<u64>() {
+        Ok(0 | 1) => Ok(None),
+        Ok(secs) if secs <= 0o77777777777 => Ok(Some(secs)),
+        _ => bail!("invalid env SOURCE_DATE_EPOCH={value:?}, expected a whole number of seconds since 1970"),
+    }
+}
+
 pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) -> Result<BuildResult> {
     let start = Instant::now();
     let mut opts = opts;
+    source_date(&opts.env)?;
     opts.home = dirs::canonical_dir(&std::path::absolute(&opts.home)?)?;
     opts.app_dir = std::path::absolute(&opts.app_dir)?;
     let store = Arc::new(Store::open(opts.home.join("store"))?);
@@ -3190,13 +3202,23 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
     let store = ctx.store.clone();
     let comment = step.id.clone();
     let dest = dest.trim_matches('/').to_string();
+    let date = match step.id == SITE_LAYER {
+        true => source_date(&ctx.opts.env)?,
+        false => None,
+    };
+    if step.id == SITE_LAYER && date.is_none() {
+        layerpack_events::log(
+            &step.id,
+            "no date in SOURCE_DATE_EPOCH: the files carry none, and the site sends no ETag or Last-Modified",
+        );
+    }
     match from {
         LayerFrom::AppSource { exclude } => {
             let app = ctx.opts.app_dir.clone();
             let ex = with_config_excludes(ctx, exclude);
             tokio::task::spawn_blocking(move || {
                 let ig = Ignore::load(&app, &ex)?;
-                source::dir_layer(&store, &app, &ig, &dest, &comment, opts)
+                source::dir_layer(&store, &app, &ig, &dest, &comment, opts, date)
             })
             .await?
         }
@@ -3209,7 +3231,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             let ex = exclude.clone();
             tokio::task::spawn_blocking(move || {
                 let ig = Ignore::new(&ex);
-                source::dir_layer(&store, &root, &ig, &dest, &comment, opts)
+                source::dir_layer(&store, &root, &ig, &dest, &comment, opts, date)
             })
             .await?
         }
@@ -3229,7 +3251,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             let ex = exclude.clone();
             pass.hold(move || {
                 let ig = Ignore::new(&ex);
-                source::dir_layer(&store, &root, &ig, &dest, &comment, opts)
+                source::dir_layer(&store, &root, &ig, &dest, &comment, opts, date)
             })
             .await?
         }
@@ -3816,6 +3838,51 @@ mod tests {
             keep_work: true,
             platform: layerpack_oci::image::host_platform(),
             oci_out: None,
+        }
+    }
+
+    async fn layer_of(app: &Path, home: &Path, id: &str, date: Option<&str>) -> Result<Vec<u8>> {
+        let mut b = crate::plan::PlanBuilder::new("site", "staticfile");
+        let from = LayerFrom::AppSource { exclude: vec![] };
+        let dest = "app/dist".to_string();
+        b.step(id, "layer .", Action::Layer { dest, from }, &[]);
+        b.plan.image.layers = vec![id.into()];
+        let mut opts = test_options(app, home, None);
+        opts.layer.compression = layerpack_oci::layer::Compression::None;
+        if let Some(date) = date {
+            opts.env.vars.insert("LAYERPACK_SOURCE_DATE_EPOCH".into(), date.into());
+        }
+        let (exec, _) = Recorder::new(|_| {});
+        let built = execute(b.finish(), opts, exec).await?;
+        Ok(std::fs::read(&built.layers[0].path)?)
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_site_carry_the_source_date_and_the_layer_is_the_same_in_every_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let app = base.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("index.html"), "<h1>one</h1>").unwrap();
+        let has = |tar: &[u8], text: &str| tar.windows(text.len()).any(|w| w == text.as_bytes());
+        let date = Some("1766000000");
+        let dated = layer_of(&app, &base.join("1"), SITE_LAYER, date).await.unwrap();
+        assert!(has(&dated, " mtime=1766000000."));
+        assert_eq!(dated, layer_of(&app, &base.join("2"), SITE_LAYER, date).await.unwrap());
+        let undated = layer_of(&app, &base.join("3"), SITE_LAYER, None).await.unwrap();
+        assert!(!has(&undated, "mtime="));
+        for none in ["0", "1"] {
+            let epoch = layer_of(&app, &base.join("4"), SITE_LAYER, Some(none)).await.unwrap();
+            assert_eq!(epoch, undated);
+        }
+        let other = layer_of(&app, &base.join("5"), "layer-app", date).await.unwrap();
+        assert_eq!(other, undated);
+        for bad in ["yesterday", "-1", "1766000000.5", "8589934592"] {
+            let err = layer_of(&app, &base.join("6"), SITE_LAYER, Some(bad))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("SOURCE_DATE_EPOCH"), "{err:#}");
+            assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::Config);
         }
     }
 

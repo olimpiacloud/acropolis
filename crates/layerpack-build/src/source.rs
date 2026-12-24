@@ -142,7 +142,7 @@ pub fn stream_tree_into<W: std::io::Write>(
     with_ancestors: bool,
     out: &mut W,
 ) -> Result<()> {
-    stream_tree(root, entries, prefix, with_ancestors, &mut |b| {
+    stream_tree(root, entries, prefix, with_ancestors, None, &mut |b| {
         out.write_all(&b)?;
         Ok(())
     })
@@ -153,6 +153,7 @@ fn stream_tree(
     entries: &[SourceEntry],
     prefix: &str,
     with_ancestors: bool,
+    date: Option<u64>,
     sink: &mut dyn FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     const TARGET: u64 = 2 << 20;
@@ -193,7 +194,9 @@ fn stream_tree(
                     })
                     .sum();
                 let mut tw = TarWriter::new(Vec::with_capacity(cap as usize));
+                let secs = date.unwrap_or(0);
                 for e in g.iter() {
+                    tw.set_mtime(secs, 0);
                     let dest = if prefix.is_empty() {
                         e.rel.clone()
                     } else {
@@ -208,10 +211,19 @@ fn stream_tree(
                             } else {
                                 format!("{prefix}/{target}")
                             };
+                            if date.is_some() {
+                                let path = root.join(target);
+                                let mut f = crate::dirs::open_regular(&path, false)
+                                    .with_context(|| format!("opening {}", path.display()))?;
+                                tw.set_mtime(secs, content_nanos(&mut f)?);
+                            }
                             tw.hardlink_mode(&dest, &to, if *exec { 0o755 } else { 0o644 })?
                         }
                         EntryKind::File { size, exec } => {
                             let mut f = open_as_walked(&root.join(&e.rel), *size)?;
+                            if date.is_some() {
+                                tw.set_mtime(secs, content_nanos(&mut f)?);
+                            }
                             tw.file_reader(&dest, if *exec { 0o755 } else { 0o644 }, *size, &mut f)?;
                         }
                     }
@@ -234,6 +246,16 @@ fn open_as_walked(path: &Path, size: u64) -> Result<std::fs::File> {
     Ok(file)
 }
 
+fn content_nanos(file: &mut std::fs::File) -> Result<u32> {
+    use std::io::Seek;
+    let mut hasher = layerpack_store::HashingWriter::new(std::io::sink());
+    std::io::copy(file, &mut hasher)?;
+    file.rewind()?;
+    let (hash, _, _) = hasher.finish();
+    let head: [u8; 8] = hash.digest[..8].try_into()?;
+    Ok((u64::from_be_bytes(head) % 1_000_000_000) as u32)
+}
+
 fn take(mut tw: TarWriter<Vec<u8>>) -> Vec<u8> {
     std::mem::take(tw.get_mut())
 }
@@ -245,10 +267,15 @@ pub fn dir_layer(
     prefix: &str,
     comment: &str,
     opts: LayerOptions,
+    date: Option<u64>,
 ) -> Result<Layer> {
+    use std::io::Write;
     let entries = walk(root, ignore)?;
     let mut b = layer::LayerBuilder::new(store, comment, opts)?;
-    stream_tree_into(root, &entries, prefix, true, &mut b)?;
+    stream_tree(root, &entries, prefix, true, date, &mut |bytes| {
+        b.write_all(&bytes)?;
+        Ok(())
+    })?;
     b.finish()
 }
 
@@ -495,6 +522,70 @@ mod hardlink_tests {
         let second = build("2");
         assert_eq!(second.0, first.0);
         assert!(second.1 > first.1);
+    }
+
+    fn times(tar: &[u8]) -> std::collections::BTreeMap<String, (u64, u32)> {
+        let mut out = std::collections::BTreeMap::new();
+        let (mut at, mut nanos) = (0, 0);
+        while at < tar.len() {
+            let header = &tar[at..at + 512];
+            let text = |field: std::ops::Range<usize>| {
+                let raw = String::from_utf8_lossy(&header[field]).into_owned();
+                raw.trim_end_matches('\0').to_string()
+            };
+            let size = usize::from_str_radix(&text(124..136), 8).unwrap();
+            if header[156] == b'x' {
+                let record = String::from_utf8_lossy(&tar[at + 512..at + 512 + size]).into_owned();
+                let (_, time) = record.trim_end().split_once(" mtime=").unwrap();
+                nanos = time.split_once('.').unwrap().1.parse().unwrap();
+            } else {
+                let secs = u64::from_str_radix(&text(136..148), 8).unwrap();
+                out.insert(text(0..100), (secs, std::mem::take(&mut nanos)));
+            }
+            at += 512 + size.next_multiple_of(512);
+        }
+        out
+    }
+
+    #[test]
+    fn files_of_a_dated_tree_carry_the_date_and_a_fraction_that_follows_their_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dist");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), "<script src=/assets/a1.js>").unwrap();
+        std::fs::write(root.join("assets/app.css"), "body{}").unwrap();
+        std::fs::hard_link(root.join("assets/app.css"), root.join("assets/copy.css")).unwrap();
+        let tar = |date: Option<u64>| {
+            let entries = walk(&root, &Ignore::new(&[])).unwrap();
+            let mut out = Vec::new();
+            stream_tree(&root, &entries, "app/dist", true, date, &mut |bytes| {
+                out.extend(bytes);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        assert!(times(&tar(None)).values().all(|time| *time == (0, 0)));
+        let date = 1_766_000_000;
+        let first = tar(Some(date));
+        assert_eq!(first, tar(Some(date)));
+        let before = times(&first);
+        assert_eq!(before["app/dist/"], (0, 0));
+        assert_eq!(before["app/dist/assets/"], (date, 0));
+        let (html, css) = (before["app/dist/index.html"], before["app/dist/assets/app.css"]);
+        assert_eq!((html.0, css.0), (date, date));
+        assert!(html.1 != 0 && css.1 != 0 && html.1 != css.1);
+        assert_eq!(before["app/dist/assets/copy.css"], css);
+        std::fs::write(root.join("index.html"), "<script src=/assets/b2.js>").unwrap();
+        let after = times(&tar(Some(date)));
+        assert_eq!(after["app/dist/index.html"].0, date);
+        assert_ne!(after["app/dist/index.html"].1, html.1);
+        assert_eq!(after["app/dist/assets/app.css"], css);
+        let later = times(&tar(Some(date + 60)));
+        assert_eq!(
+            later["app/dist/index.html"],
+            (date + 60, after["app/dist/index.html"].1)
+        );
     }
 
     #[test]

@@ -133,6 +133,8 @@ pub enum LayerFrom {
     NodeShim,
 }
 
+pub const SITE_LAYER: &str = "layer-site";
+
 fn default_target() -> String {
     "src".to_string()
 }

@@ -21,6 +21,7 @@ pub const OPERATOR_KEYS: &[&str] = &[
     "PREWARM",
     "NFT_CACHE",
     "NFT_PREWARM_WORKER",
+    "SOURCE_DATE_EPOCH",
 ];
 
 /// Layerpack was called Acropolis until 0.4.0: `ACROPOLIS_X` still works as `LAYERPACK_X` when the latter is not set.
@@ -56,6 +57,8 @@ impl Env {
         for (k, v) in process {
             if k.starts_with("LAYERPACK_") && operator_key(&k) {
                 self.vars.insert(k, v);
+            } else if k == "SOURCE_DATE_EPOCH" {
+                self.vars.entry("LAYERPACK_SOURCE_DATE_EPOCH".into()).or_insert(v);
             }
         }
         self
@@ -1108,6 +1111,23 @@ mod tests {
         assert!(env.config("STEP_TIMEOUT").is_none());
         assert_eq!(env.config("NODE_VERSION").unwrap().0, "22");
         assert!(!env.vars.contains_key("PATH"));
+    }
+
+    #[test]
+    fn the_source_date_comes_from_the_process_under_its_usual_name() {
+        let mut user = Env::default();
+        user.vars.insert("LAYERPACK_SOURCE_DATE_EPOCH".into(), "1".into());
+        user.vars.insert("SOURCE_DATE_EPOCH".into(), "2".into());
+        assert!(user.clone().with_operator([]).config("SOURCE_DATE_EPOCH").is_none());
+        let usual = ("SOURCE_DATE_EPOCH".to_string(), "1766000000".to_string());
+        let own = ("LAYERPACK_SOURCE_DATE_EPOCH".to_string(), "1766000060".to_string());
+        let env = user.clone().with_operator(vec![usual.clone()]);
+        assert_eq!(env.config("SOURCE_DATE_EPOCH").unwrap().0, "1766000000");
+        assert_eq!(env.vars["SOURCE_DATE_EPOCH"], "2");
+        for process in [vec![usual.clone(), own.clone()], vec![own, usual]] {
+            let env = user.clone().with_operator(process);
+            assert_eq!(env.config("SOURCE_DATE_EPOCH").unwrap().0, "1766000060");
+        }
     }
 
     #[test]

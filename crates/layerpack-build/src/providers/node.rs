@@ -1,5 +1,5 @@
 use crate::detect::{Env, Framework, NodeApp, PackageManager};
-use crate::plan::{Action, LayerFrom, Plan, PlanBuilder};
+use crate::plan::{Action, LayerFrom, Plan, PlanBuilder, SITE_LAYER};
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1660,7 +1660,7 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                         &[],
                     );
                     b.step(
-                        "layer-site",
+                        SITE_LAYER,
                         format!("layer {out}"),
                         Action::Layer {
                             dest: "app/dist".into(),
@@ -1675,9 +1675,9 @@ fn plan_inner(app: &NodeApp, env: &Env, name: &str) -> Result<Plan> {
                         "push",
                         "push image",
                         Action::Push,
-                        &["base", "copy-base", "layer-caddy", "layer-site"],
+                        &["base", "copy-base", "layer-caddy", SITE_LAYER],
                     );
-                    b.plan.image.layers = vec!["layer-caddy".into(), "layer-site".into()];
+                    b.plan.image.layers = vec!["layer-caddy".into(), SITE_LAYER.into()];
                     b.plan.image.cmd = Some(vec![
                         "/bin/sh".into(),
                         "-c".into(),
@@ -1971,7 +1971,7 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
                 &[],
             );
             b.step(
-                "layer-site",
+                SITE_LAYER,
                 format!("layer {out}"),
                 Action::Layer {
                     dest: "app/dist".into(),
@@ -1986,9 +1986,9 @@ fn plan_yarn_berry(app: &NodeApp, env: &Env, mut b: PlanBuilder) -> Result<Plan>
                 "push",
                 "push image",
                 Action::Push,
-                &["base", "copy-base", "layer-caddy", "layer-site"],
+                &["base", "copy-base", "layer-caddy", SITE_LAYER],
             );
-            b.plan.image.layers = vec!["layer-caddy".into(), "layer-site".into()];
+            b.plan.image.layers = vec!["layer-caddy".into(), SITE_LAYER.into()];
             b.plan.image.cmd = Some(vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -2342,7 +2342,7 @@ fn plan_native_spa(
     );
     let deps: Vec<&str> = site_deps.iter().map(|s| s.as_str()).collect();
     b.step(
-        "layer-site",
+        SITE_LAYER,
         format!("layer {out}"),
         Action::Layer {
             dest: "app/dist".into(),
@@ -2357,9 +2357,9 @@ fn plan_native_spa(
         "push",
         "push image",
         Action::Push,
-        &["base", "copy-base", "layer-caddy", "layer-site"],
+        &["base", "copy-base", "layer-caddy", SITE_LAYER],
     );
-    b.plan.image.layers = vec!["layer-caddy".into(), "layer-site".into()];
+    b.plan.image.layers = vec!["layer-caddy".into(), SITE_LAYER.into()];
     b.plan.image.cmd = Some(vec![
         "/bin/sh".into(),
         "-c".into(),

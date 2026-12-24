@@ -71,6 +71,7 @@ Son para quien ejecuta Layerpack. Se leen solo de su propio entorno: una app no 
 | `LAYERPACK_NO_CACHE` | `1` construye sin la caché de la app. |
 | `LAYERPACK_BUILD_TIMEOUT`, `LAYERPACK_STEP_TIMEOUT` | Límites en segundos. Un build tiene una hora por defecto. |
 | `LAYERPACK_BUILD_ID` | Identificador que va en cada evento. |
+| `SOURCE_DATE_EPOCH` | Fecha del código, en segundos desde 1970. Los archivos de un sitio estático la llevan, para que [el navegador pueda conservarlos](/es/usage#static-sites-and-the-browser-cache). |
 | `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` permite registries en una red privada y por `http://`. |
 | `LAYERPACK_MASK_PATHS` | Carpetas o archivos de la máquina que los pasos del build no deben ver: rutas absolutas separadas por `:`. |
 | `LAYERPACK_ALLOW_HOST_RUN` | `1` deja que los pasos del build vean `/run` y `/var/run`, que están ocultos por defecto. |
