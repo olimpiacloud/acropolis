@@ -3209,7 +3209,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
     if step.id == SITE_LAYER && date.is_none() {
         layerpack_events::log(
             &step.id,
-            "no SOURCE_DATE_EPOCH: the files carry no date, and the site sends no ETag or Last-Modified",
+            "no date in SOURCE_DATE_EPOCH: the files carry none, and the site sends no ETag or Last-Modified",
         );
     }
     match from {
