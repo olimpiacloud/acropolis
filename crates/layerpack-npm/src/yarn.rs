@@ -289,7 +289,7 @@ pub fn expand_globs(app_dir: &Path, globs: &[String]) -> Vec<(String, serde_json
             vec![g.to_string()]
         };
         for d in dirs {
-            let file = app_dir.join(&d).join("package.json");
+            let file = Path::new(&d).join("package.json");
             // A workspace symlinked out of the repo must not read host files.
             if let Ok(text) = inside.read_capped(&file, layerpack_store::nofollow::MAX_FILE)
                 && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
@@ -327,6 +327,34 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = plan.packages.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(paths, vec!["node_modules/@types/node", "node_modules/undici-types"]);
+    }
+
+    #[test]
+    fn a_relative_app_directory_finds_its_workspaces() {
+        use std::path::PathBuf;
+        let up: PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let deeper: PathBuf = up.components().map(|_| "d").collect();
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("layerpack-ws-relative-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join(deeper).join("app");
+        std::fs::create_dir_all(app.join("packages/a")).unwrap();
+        std::fs::write(app.join("packages/a/package.json"), r#"{"name":"a"}"#).unwrap();
+        let relative = up.join(app.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("packages/a/package.json").is_file());
+        for globs in [["packages/*".to_string()], ["packages/a".to_string()]] {
+            let found = expand_globs(&relative, &globs);
+            let dirs: Vec<&str> = found.iter().map(|(d, _)| d.as_str()).collect();
+            assert_eq!(dirs, ["packages/a"], "{globs:?}");
+            assert_eq!(found[0].1["name"], "a");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
