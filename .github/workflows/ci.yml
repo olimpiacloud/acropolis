@@ -69,9 +69,13 @@ jobs:
           tty || true
           ps -o pid,ppid,pgid,sid,tty,comm -p $$ || true
           set +e
-          cargo test -p layerpack-exec --locked -- --test-threads=1 --nocapture > /tmp/exec.log 2>&1
-          echo "cargo exit $?"
-          tail -n 60 /tmp/exec.log
+          cargo test -p layerpack-exec --locked > /tmp/exec.log 2>&1
+          echo "parallel to a file: cargo exit $?"
+          grep -E "test result|FAILED|panicked|signal|error" /tmp/exec.log | tail -n 20
+          cargo test -p layerpack-exec --locked 2>&1 | cat > /tmp/exec2.log
+          echo "parallel through a pipe: cargo exit ${PIPESTATUS[0]}"
+          grep -E "test result|FAILED|panicked|signal|error" /tmp/exec2.log | tail -n 20
+          tail -n 5 /tmp/exec2.log
 
   msrv:
     name: msrv
