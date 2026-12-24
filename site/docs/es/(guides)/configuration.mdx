@@ -76,3 +76,5 @@ Son para quien ejecuta Layerpack. Se leen solo de su propio entorno: una app no 
 | `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` permite registries en una red privada y por `http://`. |
 | `LAYERPACK_MASK_PATHS` | Carpetas o archivos de la máquina que los pasos del build no deben ver: rutas absolutas separadas por `:`. |
 | `LAYERPACK_ALLOW_HOST_RUN` | `1` deja que los pasos del build vean `/run` y `/var/run`, que están ocultos por defecto. |
+
+`LAYERPACK_MASK_PATHS` y el ocultamiento de `/run` son parte del [aislamiento de los pasos del build](/es/security#build-steps), que necesita root. Sin root, o con `--hermetic off`, un paso ve toda la máquina y estas dos opciones no ocultan nada.
