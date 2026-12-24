@@ -255,6 +255,11 @@ fn remove_entry(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
+fn reserve(out: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    out.try_reserve(size)
+        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))
+}
+
 fn spelled_plainly(path: &Path) -> PathBuf {
     let mut plain: PathBuf = path.components().collect();
     if plain.as_os_str().is_empty() {
@@ -471,8 +476,7 @@ impl Dir {
             return Err(too_large());
         }
         let mut out = Vec::new();
-        out.try_reserve(usize::try_from(size).map_err(|_| too_large())?)
-            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        reserve(&mut out, usize::try_from(size).map_err(|_| too_large())?)?;
         file.take(max.saturating_add(1)).read_to_end(&mut out)?;
         if out.len() as u64 > max {
             return Err(too_large());
@@ -832,8 +836,6 @@ mod tests {
             assert_eq!(root.read("over").unwrap().len(), 65);
             let sparse = root.create_file("sparse", 0o644).unwrap();
             sparse.set_len(1 << 43).unwrap();
-            let refused = root.read("sparse").unwrap_err();
-            assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
             assert!(root.read_capped("sparse", MAX_FILE).is_err());
             assert!(root.read_to_string("sparse").is_err());
             let big = root.create_file("config", 0o644).unwrap();
@@ -844,6 +846,16 @@ mod tests {
             let app = Root::open(&f.root).unwrap();
             assert!(app.read_capped("over", 64).is_err() && app.read_capped("exact", 64).is_ok());
         });
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_reserved_is_an_error_and_not_an_abort() {
+        let mut out = Vec::new();
+        let refused = reserve(&mut out, usize::MAX).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(out.capacity(), 0);
+        reserve(&mut out, 64).unwrap();
+        assert!(out.capacity() >= 64);
     }
 
     #[test]
