@@ -232,8 +232,6 @@ body > header[data-blume-header]:has(~ main > header[data-blume-header]) {
   box-shadow: var(--site-shadow);
 }
 
-.site-menu:hover > .site-menu-panel,
-.site-menu:has(:focus-visible) > .site-menu-panel,
 .site-menu[data-open] > .site-menu-panel {
   visibility: visible;
   opacity: 1;
@@ -247,7 +245,6 @@ body > header[data-blume-header]:has(~ main > header[data-blume-header]) {
   transition: rotate 200ms ease-out;
 }
 
-.site-menu:hover .site-menu-arrow,
 .site-menu[data-open] .site-menu-arrow {
   rotate: 180deg;
 }
