@@ -344,47 +344,59 @@ aside * {
   text-wrap: pretty;
 }
 
+.home-intro h1 span,
+.home-bench h2 span {
+  color: var(--blume-muted-foreground);
+}
+
 .home-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem 1.5rem;
+  gap: 0.625rem;
   margin-top: 1.75rem;
-  font-size: 0.875rem;
   font-weight: 500;
 }
 
-.home-pill {
+.home-pill,
+.home-outline {
   display: inline-flex;
-  height: 2.75rem;
+  height: 3rem;
   align-items: center;
+  border: 1px solid transparent;
   border-radius: 0.5rem;
-  background: var(--blume-action);
   padding-inline: 1.25rem;
+  transition:
+    background-color 150ms ease-out,
+    transform 150ms ease-out;
+}
+
+.home-pill {
+  background: var(--blume-action);
   color: var(--blume-action-foreground);
-  transition: transform 150ms ease-out;
 }
 
-.home-pill:active {
+.home-pill:hover {
+  background: color-mix(in oklab, var(--blume-action), var(--blume-foreground) 16%);
+}
+
+.home-outline {
+  border-color: var(--blume-border);
+  background: var(--blume-background);
+}
+
+.home-outline:hover {
+  background: var(--blume-muted);
+}
+
+:is(.home-pill, .home-outline):active {
   transform: scale(0.97);
-}
-
-.home-link {
-  cursor: pointer;
-  padding-block: 0.75rem;
-  text-decoration: underline;
-  text-decoration-color: var(--blume-border);
-  text-underline-offset: 4px;
-}
-
-.home-link:hover {
-  text-decoration-color: currentColor;
 }
 
 .home-index {
   columns: 4 12rem;
   column-gap: 2rem;
-  padding-block: 5rem;
+  padding-block: 5rem 2.5rem;
 }
 
 .home-index section {
@@ -446,10 +458,11 @@ aside * {
   align-items: center;
   gap: 0.5rem;
   margin-top: 2rem;
-  border: 1px solid var(--blume-border);
-  border-radius: 0.625rem;
-  background: var(--blume-code-background);
+  border: 1px solid color-mix(in oklab, var(--blume-foreground) 8%, transparent);
+  border-radius: 0.75rem;
+  background: var(--site-code);
   padding: 0.375rem 0.375rem 0.375rem 1rem;
+  color: #d8e8fe;
 }
 
 .home-command code {
@@ -466,11 +479,27 @@ aside * {
   height: 2.25rem;
   flex-shrink: 0;
   cursor: pointer;
-  border-radius: 0.375rem;
-  background: var(--blume-background);
+  border-radius: 0.5rem;
   padding-inline: 0.875rem;
+  color: rgb(255 255 255 / 0.7);
   font-size: 0.8125rem;
   font-weight: 500;
+  transition:
+    background-color 150ms ease-out,
+    color 150ms ease-out;
+}
+
+.home-command button:hover {
+  background: rgb(255 255 255 / 0.1);
+  color: #fff;
+}
+
+.home-band {
+  border-top: 1px solid var(--blume-border);
+}
+
+.home-top + .home-band {
+  margin-top: 4.5rem;
 }
 
 .home-facts {
@@ -478,13 +507,57 @@ aside * {
   width: 100%;
   max-width: 1264px;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2rem 3rem;
-  margin: 4.5rem auto 0;
-  padding-inline: 1.25rem;
+  margin-inline: auto;
+}
+
+.home-facts > div {
+  padding: 1.75rem 1.25rem;
+}
+
+.home-facts > div + div {
+  border-left: 1px solid var(--blume-border);
 }
 
 .home-facts dt {
+  font-size: 1.125rem;
   font-weight: 500;
+}
+
+.home-bench {
+  display: grid;
+  width: 100%;
+  max-width: 1264px;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  align-items: start;
+  gap: 2.5rem 4rem;
+  margin-inline: auto;
+  padding: 5rem 1.25rem;
+}
+
+.home-bench h2 {
+  max-width: 21em;
+  font-family: var(--blume-font-display);
+  font-size: clamp(1.75rem, 2.6vw, 2.375rem);
+  font-weight: 380;
+  letter-spacing: -0.028em;
+  line-height: 1.17;
+  text-wrap: pretty;
+}
+
+.home-more {
+  display: inline-block;
+  margin-top: 1.25rem;
+  color: var(--blume-accent);
+  font-weight: 500;
+  text-underline-offset: 4px;
+}
+
+.home-more:hover {
+  text-decoration: underline;
+}
+
+.home-bench .bars {
+  margin-block: 0;
 }
 
 .home-facts dd {
@@ -501,8 +574,12 @@ aside * {
 
 @media (min-width: 40rem) {
   .home-top,
-  .home-facts,
+  .home-bench,
   .home-index {
+    padding-inline: 2rem;
+  }
+
+  .home-facts > div {
     padding-inline: 2rem;
   }
 }
@@ -536,9 +613,22 @@ aside * {
     object-position: 50% 13%;
   }
 
-  .home-facts {
+  .home-facts,
+  .home-bench {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .home-facts > div + div {
+    border-top: 1px solid var(--blume-border);
+    border-left: 0;
+  }
+
+  .home-top + .home-band {
     margin-top: 3rem;
+  }
+
+  .home-bench {
+    padding-block: 3.5rem;
   }
 }
 
@@ -625,4 +715,109 @@ aside * {
   font-size: 1.375rem;
   font-weight: 600;
   letter-spacing: -0.035em;
+}
+
+.bars {
+  --bars-main: #1457e0;
+  --bars-rest: #7d90b8;
+  margin-block: 1.75rem;
+}
+
+:root[data-theme="dark"] .bars {
+  --bars-main: #2c69ee;
+  --bars-rest: #7b8fb9;
+}
+
+.bars-plot {
+  border-top: 1px solid var(--blume-border);
+}
+
+.bars-group {
+  display: grid;
+  gap: 0.375rem 1.5rem;
+  border-bottom: 1px solid var(--blume-border);
+  padding-block: 0.875rem;
+}
+
+@media (min-width: 40rem) {
+  .bars-group {
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+  }
+}
+
+.bars-group :is(p, ul, li) {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bars-name {
+  color: var(--blume-foreground);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1.375rem;
+}
+
+.bars-group li {
+  display: grid;
+  grid-template-columns: 4.75rem minmax(0, 1fr);
+  align-items: center;
+  height: 1.375rem;
+  color: var(--blume-muted-foreground);
+  font-size: 0.8125rem;
+}
+
+.bars-group li[data-main] {
+  color: var(--blume-foreground);
+  font-weight: 500;
+}
+
+.bars-track {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bars-bar {
+  width: calc((100% - 5rem) * var(--share));
+  min-width: 2px;
+  height: 0.625rem;
+  border-radius: 0 4px 4px 0;
+  background: var(--bars-rest);
+}
+
+li[data-main] .bars-bar {
+  background: var(--bars-main);
+}
+
+.bars-value {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bars-note {
+  margin-top: 0.625rem;
+  color: var(--blume-muted-foreground);
+  font-size: 0.8125rem;
+}
+
+.bars-table {
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+}
+
+.bars-table summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--blume-muted-foreground);
+}
+
+.bars-table summary:hover {
+  color: var(--blume-foreground);
+}
+
+@media (forced-colors: active) {
+  .bars-bar {
+    background: CanvasText;
+  }
 }

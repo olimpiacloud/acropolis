@@ -1,0 +1,59 @@
+---
+const { note, table = "Table" } = Astro.props;
+const html = await Astro.slots.render("default");
+const text = (cell: string) =>
+  cell
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .trim();
+const rows = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map((row) =>
+  [...row[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((cell) => cell[1]),
+);
+const [head = [], ...body] = rows;
+const tools = head.slice(1).map((cell) => ({ name: text(cell), main: cell.includes("<strong") }));
+const amount = (value: string) => Number.parseFloat(value.replace(",", "."));
+const groups = body.map(([name, ...cells]) => {
+  const values = cells.map((cell) => text(cell));
+  const top = Math.max(...values.map(amount));
+  return {
+    name: text(name),
+    bars: values.map((value, index) => ({
+      ...tools[index],
+      value,
+      share: (amount(value) / top).toFixed(4),
+    })),
+  };
+});
+---
+
+<div class="bars">
+  <div class="bars-plot not-prose">
+    {
+      groups.map((group) => (
+        <div class="bars-group">
+          <p class="bars-name">{group.name}</p>
+          <ul>
+            {group.bars.map((bar) => (
+              <li data-main={bar.main ? "" : undefined} title={`${group.name} · ${bar.name}: ${bar.value}`}>
+                <span class="bars-tool">{bar.name}</span>
+                <span class="bars-track">
+                  <span class="bars-bar" style={`--share:${bar.share}`} />
+                  <span class="bars-value">{bar.value}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))
+    }
+  </div>
+  {note && <p class="bars-note">{note}</p>}
+  {
+    table && (
+      <details class="bars-table">
+        <summary>{table}</summary>
+        <Fragment set:html={html} />
+      </details>
+    )
+  }
+</div>
