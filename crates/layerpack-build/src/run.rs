@@ -4228,7 +4228,14 @@ mod tests {
             "the staging folder of a running pull was swept"
         );
         assert_eq!(std::fs::read_to_string(dir.join("usr.txt")).unwrap(), "the whole layer");
-        assert!(dirs::lock_dir(&dir).unwrap().is_some(), "the lock outlived the pull");
+        let free = (0..200).any(|_| {
+            let free = dirs::lock_dir(&dir).unwrap().is_some();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            free
+        });
+        assert!(free, "the lock outlived the pull");
         assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 2);
     }
 

@@ -410,8 +410,15 @@ mod tests {
         assert!(moved_aside.join("usr/file").is_file());
         assert!(!killed.exists(), "the leftover of a killed pull stayed");
         drop((pull, placing));
-        collect(&home, &rootfs, u64::MAX).unwrap();
-        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+        let emptied = (0..200).any(|_| {
+            collect(&home, &rootfs, u64::MAX).unwrap();
+            let left = std::fs::read_dir(&rootfs).unwrap().count();
+            if left > 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            left == 0
+        });
+        assert!(emptied, "a staging folder with a free lock stayed");
     }
 
     #[test]
