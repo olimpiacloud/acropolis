@@ -831,7 +831,7 @@ mod tests {
             assert!(root.read_capped("over", 64).is_err());
             assert_eq!(root.read("over").unwrap().len(), 65);
             let sparse = root.create_file("sparse", 0o644).unwrap();
-            sparse.set_len(1 << 50).unwrap();
+            sparse.set_len(1 << 43).unwrap();
             let refused = root.read("sparse").unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
             assert!(root.read_capped("sparse", MAX_FILE).is_err());
