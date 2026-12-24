@@ -474,13 +474,14 @@ mod tests {
             return;
         };
         let marker = format!("layerpack-rootfs-escape-{}", std::process::id());
-        let running = || {
+        let running = |command_line: &str| {
             let ps = std::process::Command::new("pgrep")
-                .args(["-f", &marker])
+                .args(["-f", command_line])
                 .output()
                 .unwrap();
             !String::from_utf8_lossy(&ps.stdout).trim().is_empty()
         };
+        let detached = format!("^busybox sh -c busybox sleep 300; echo {marker}$");
         let script = format!("busybox setsid busybox sh -c 'busybox sleep 300; echo {marker}' & busybox sleep 300");
         let mut step = Box::pin(run(step(&tmp.join("run"), &lower, &script, Vec::new())));
         let mut started = false;
@@ -491,7 +492,7 @@ mod tests {
             {
                 panic!("the step ended early");
             }
-            started = running();
+            started = running(&detached);
             if started {
                 break;
             }
@@ -500,7 +501,7 @@ mod tests {
         drop(step);
         let mut gone = false;
         for _ in 0..200 {
-            gone = !running();
+            gone = !running(&marker);
             if gone {
                 break;
             }
