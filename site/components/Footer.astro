@@ -1,0 +1,93 @@
+---
+import data from "blume:data";
+import Icon from "blume/components/Icon.astro";
+
+import symbol from "../public/logo.svg?raw";
+import { siteFor } from "./site.ts";
+
+const { locale } = Astro.props;
+const t = siteFor(locale);
+const fallback = data.config.i18n?.defaultLocale ?? "en";
+const current = locale ?? fallback;
+const path = Astro.url.pathname.replace(/\/$/, "") || "/";
+const bare = current === fallback ? path : path.slice(current.length + 1) || "/";
+const locales = (data.config.i18n?.locales ?? []).map(({ code }) => ({
+  code,
+  href: code === fallback ? bare : `/${code}${bare === "/" ? "" : bare}`,
+}));
+const mark = symbol.replace("<svg ", '<svg aria-hidden="true" class="size-7" ');
+const link =
+  "-my-1.5 py-1.5 text-[15px] text-muted-foreground transition-colors duration-150 hover:text-foreground";
+---
+
+<footer class="site-frame pt-16 pb-10" data-site-footer>
+  <div class="grid gap-12 sm:grid-cols-2 lg:grid-cols-[1.6fr_1fr_1fr_1fr]">
+    <div>
+      <a class="inline-flex items-center gap-2 text-[1.375rem] font-semibold tracking-[-0.035em]" href={t.home}>
+        <Fragment set:html={mark} />
+        Layerpack
+      </a>
+      <p class="mt-4 max-w-[30ch] text-[15px] text-pretty text-muted-foreground">{t.tagline}</p>
+      <p class="mt-5 text-[15px]">
+        <span class="inline-flex items-center gap-1.5" title={t.region.title}>
+          <svg
+            aria-hidden="true"
+            class="h-[0.7em] w-auto shrink-0 rounded-[2px] outline -outline-offset-1 outline-foreground/15"
+            viewBox="0 0 18 12"
+          >
+            <rect fill="#74acdf" height="12" width="18"></rect>
+            <rect fill="#fff" height="4" width="18" y="4"></rect>
+            <circle cx="9" cy="6" fill="#f6b40e" r="1.4"></circle>
+          </svg>
+          <span>{t.region.city}</span>
+        </span>
+      </p>
+    </div>
+    <nav aria-label={t.sections} class="contents">
+      {
+        t.columns.map((column) => (
+          <div class="flex flex-col items-start gap-3">
+            <p class="text-sm font-medium">{column.label}</p>
+            {column.links.map((item) => (
+              <a class={link} href={item.href}>
+                {item.label}
+              </a>
+            ))}
+          </div>
+        ))
+      }
+    </nav>
+  </div>
+  <div
+    class="mt-16 flex flex-wrap items-center justify-between gap-x-8 gap-y-4 border-border border-t pt-6 text-sm text-muted-foreground"
+  >
+    <span>© {new Date().getFullYear()} Olimpia Cloud</span>
+    <div class="flex items-center gap-2">
+      <nav aria-label={t.language} class="flex items-center gap-1 text-[13px]">
+        {
+          locales.map((item) => (
+            <a
+              aria-current={item.code === current ? "true" : undefined}
+              class="-my-2 inline-flex min-h-11 min-w-11 items-center justify-center text-muted-foreground uppercase transition-colors duration-150 hover:text-foreground aria-[current]:font-medium aria-[current]:text-foreground md:min-h-8 md:min-w-8"
+              href={item.href}
+              hreflang={item.code}
+              lang={item.code}
+            >
+              {item.code}
+            </a>
+          ))
+        }
+      </nav>
+      <button
+        aria-label={t.theme}
+        class="grid size-9 cursor-pointer place-items-center rounded-md text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.94]"
+        data-blume-theme-toggle
+        title={t.theme}
+        type="button"
+      >
+        <span class="inline-flex dark:hidden"><Icon name="moon" size={18} /></span>
+        <span class="hidden dark:inline-flex"><Icon name="sun" size={18} /></span>
+      </button>
+    </div>
+  </div>
+</footer>

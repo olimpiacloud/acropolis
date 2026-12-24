@@ -2,6 +2,10 @@
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
 
+import Footer from "../../components/Footer.astro";
+import Header from "../../components/Header.astro";
+import Logo from "../../components/Logo.astro";
+
 interface Props {
   locale: "en" | "es";
 }
@@ -47,6 +51,7 @@ const { config } = data;
 const t = copy[locale];
 const home = (code: string) => (code === config.i18n?.defaultLocale ? "/" : `/${code}`);
 const navigation = data.navigationByLocale?.[locale] ?? data.navigation;
+const ui = data.uiByLocale[locale] ?? data.ui;
 const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
   code: item.code,
   label: item.label,
@@ -66,7 +71,7 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
   appleIcon={config.appleIcon}
   fontCssVars={data.fontCssVars}
   themeMode={config.theme.mode}
-  searchEnabled={config.search.enabled}
+  searchEnabled={false}
   siteUrl={config.site}
   ogEnabled={config.og.enabled}
   ogImage="/arte/og.png"
@@ -74,10 +79,23 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
   ogImageSize={{ width: 1200, height: 630 }}
   structuredDataEnabled={config.structuredData}
   locale={locale}
-  ui={data.uiByLocale[locale] ?? data.ui}
+  ui={ui}
   localeSwitch={localeSwitch}
   page={{ title: t.meta, description: t.body, route: home(locale) }}
 >
+  <Header
+    embedded
+    transparent
+    hasDrawer={false}
+    layout={{ Logo }}
+    locale={locale}
+    logo={config.logo && { ...config.logo, href: home(locale) }}
+    navigation={navigation}
+    searchEnabled={config.search.enabled}
+    searchLocale={locale}
+    searchStrings={ui.search}
+    site={{ title: config.title }}
+  />
   <div class="home-top">
     <header class="home-intro">
       <h1>{t.title}</h1>
@@ -125,6 +143,7 @@ const localeSwitch = (config.i18n?.locales ?? []).map((item) => ({
       )
     }
   </nav>
+  <Footer slot="footer" locale={locale} />
 </PageLayout>
 
 <script>
