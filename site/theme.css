@@ -817,7 +817,8 @@ li[data-main] .bars-bar {
 }
 
 @media (forced-colors: active) {
-  .bars-bar {
+  .bars-bar,
+  li[data-main] .bars-bar {
     background: CanvasText;
   }
 }
