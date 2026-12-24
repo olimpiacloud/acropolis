@@ -27,7 +27,7 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
     // Without a lockfile cargo takes the newest crates, which need a recent compiler. Cargo reads version 4 of the
     // lockfile since 1.78, whatever the edition.
     .filter(|v| {
-        std::fs::read_to_string(dir.join("Cargo.lock"))
+        crate::detect::app_text(dir, "Cargo.lock")
             .is_ok_and(|lock| !lock.contains("\nversion = 4\n") || !matches!(*v, "1.30.0" | "1.55.0"))
     });
     let rust = if let Some(v) = crate::detect::tool_version(dir, "rust") {
@@ -98,6 +98,10 @@ pub fn detect(dir: &Path, env: &Env) -> Result<RustApp> {
                 members.push(m.clone());
             }
         }
+        members.retain(|m| {
+            let path = Path::new(m);
+            !path.is_absolute() && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        });
         for m in &members {
             let mdir = dir.join(m);
             if mdir.join("src/main.rs").exists()
@@ -152,8 +156,8 @@ const SYSTEM_SYS_CRATES: &[&str] = &[
 ];
 
 fn needs_system_libs(dir: &Path) -> bool {
-    let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
-    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+    let lock = crate::detect::app_text(dir, "Cargo.lock").unwrap_or_default();
+    let toml = crate::detect::app_text(dir, "Cargo.toml").unwrap_or_default();
     SYSTEM_SYS_CRATES.iter().any(|c| {
         let locked = lock.contains(&format!("name = \"{c}\"")) || toml.contains(c);
         // Cargo.lock lists optional dependencies whatever features are on: every sqlx app locks libsqlite3-sys.
@@ -165,12 +169,12 @@ fn needs_system_libs(dir: &Path) -> bool {
 }
 
 fn has_git_crates(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("Cargo.lock")).is_ok_and(|l| l.contains("source = \"git+"))
+    crate::detect::app_text(dir, "Cargo.lock").is_ok_and(|l| l.contains("source = \"git+"))
 }
 
 /// Tools that the build scripts of some crates run and neither the rust image nor a host is sure to have.
 fn build_tools(dir: &Path) -> Vec<&'static str> {
-    let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+    let lock = crate::detect::app_text(dir, "Cargo.lock").unwrap_or_default();
     // aws-lc-sys lists them too, but ships its own objects and bindings for linux.
     let packages: Vec<&str> = lock
         .split("[[package]]")
@@ -323,7 +327,7 @@ pub fn plan(app: &RustApp, env: &Env, dir: &Path, name: &str) -> Result<Plan> {
     // highest `rust-version` among them.
     let raise = app.has_lock && matches!(app.rust.source.as_str(), "default" | "Cargo.toml edition");
     if app.has_lock {
-        let lock = std::fs::read(dir.join("Cargo.lock"))?;
+        let lock = crate::detect::app_bytes(dir, "Cargo.lock")?;
         b.step(
             "crates",
             "fetch crates",

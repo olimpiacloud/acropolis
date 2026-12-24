@@ -10,7 +10,7 @@ Layerpack está hecho para construir código que no escribiste tú. Esta página
 ## En resumen
 
 - Todo lo que descarga se comprueba antes de usarlo.
-- Un paso del build no puede leer tus credenciales ni escribir fuera de su carpeta.
+- Cuando Layerpack se ejecuta como root, un paso del build no puede leer tus credenciales de registry ni las variables con las que se inició Layerpack, y no puede escribir fuera de sus carpetas. Sí puede leer los demás archivos de la máquina, incluidos los de `/root` y `/home`. Sin root, los pasos del build no quedan aislados.
 - **No es una máquina virtual.** El código de dueños distintos necesita un contenedor o una máquina aparte en cada build.
 
 ## Descargas
@@ -29,11 +29,16 @@ Layerpack rechaza `http://` y las direcciones privadas en sus propias descargas.
 
 ## Pasos del build [#build-steps]
 
-Cada paso se ejecuta con sus propios procesos y montajes. Tiene:
+Este aislamiento necesita root. Cuando Layerpack se ejecuta como root, cada paso se ejecuta con sus propios procesos y montajes. Tiene:
 
-- el sistema en modo de solo lectura, salvo su carpeta de trabajo, la caché de su app y las carpetas temporales;
+- el sistema en modo de solo lectura. Un paso escribe solo en sus propias carpetas: la copia de la app que construye, las cachés de sus herramientas, y un `/tmp` y un `/var/tmp` que son del build, no de la máquina;
+- de la carpeta de Layerpack, solo las herramientas, su carpeta de trabajo y la caché de su app. No ve las descargas, las cachés de otras apps ni otros builds;
 - los permisos de un contenedor común, y un filtro de llamadas al sistema basado en el de Docker;
 - nada de red, salvo que haga falta para instalar o construir.
+
+`/run` queda oculto para los pasos, porque ahí están los sockets de servicios como Docker. `LAYERPACK_ALLOW_HOST_RUN=1` lo vuelve a mostrar, y `LAYERPACK_MASK_PATHS` oculta más carpetas o archivos de la máquina: consulta [Opciones de la máquina](/es/configuration#settings-of-the-machine). Un socket unix en cualquier otro lugar, por ejemplo bajo `/var/lib` o `/var/snap`, sigue al alcance de un paso salvo que pongas su carpeta en `LAYERPACK_MASK_PATHS`.
+
+Sin root no hay aislamiento de los pasos del build. Un paso se ejecuta con tu usuario: lee y escribe lo mismo que tú, incluidas tus credenciales y la carpeta de Layerpack, y se conecta a los mismos sockets. Construye así solo tu propio código.
 
 Un paso con red puede llegar a todo lo que alcance el contenedor. `--hermetic off` quita este aislamiento: úsalo solo con tu propio código.
 
@@ -41,7 +46,7 @@ Python, Ruby, PHP, Java, .NET y Elixir instalan sus paquetes con red y ejecutan 
 
 ## Credenciales
 
-Las claves de un registry van solo a ese registry. Los pasos del build no pueden verlas.
+Las claves de un registry van solo a ese registry. Cuando Layerpack se ejecuta como root, los pasos del build no pueden verlas. Sin root, un paso lee los mismos archivos que tu usuario, incluido `~/.docker`.
 
 Las variables de `-e` sí llegan al build, porque puede necesitarlas. Un script de la app, o de uno de sus paquetes, puede imprimirlas. Pasa solo las que el build usa.
 

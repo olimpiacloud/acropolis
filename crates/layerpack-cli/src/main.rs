@@ -230,6 +230,33 @@ fn adopt_former_env() {
     }
 }
 
+fn masked_with_the_home(
+    current: Option<std::ffi::OsString>,
+    home: &std::path::Path,
+    rootfs: Option<std::ffi::OsString>,
+) -> std::ffi::OsString {
+    let mut list = current.unwrap_or_default();
+    for hidden in [Some(home.to_path_buf()), rootfs.map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+    {
+        if !list.is_empty() {
+            list.push(":");
+        }
+        list.push(std::path::absolute(&hidden).unwrap_or(hidden));
+    }
+    list
+}
+
+fn hide_the_home(home: &std::path::Path) {
+    let list = masked_with_the_home(
+        std::env::var_os("LAYERPACK_MASK_PATHS"),
+        home,
+        std::env::var_os("LAYERPACK_ROOTFS"),
+    );
+    unsafe { std::env::set_var("LAYERPACK_MASK_PATHS", list) };
+}
+
 fn mirrors(list: &[String]) -> Result<Vec<(String, String)>> {
     list.iter()
         .map(|m| m.trim())
@@ -379,7 +406,7 @@ fn dev_command(cli: &Cli) -> Option<Result<i32>> {
 
 fn fail(class: layerpack_build::errors::ErrorClass, error: String) -> i32 {
     if layerpack_events::mode() != layerpack_events::Mode::Json {
-        eprintln!("error: {error}");
+        eprintln!("error: {}", layerpack_events::printable(&error));
         eprintln!("error class: {} (exit {})", class.name(), class.exit_code());
     }
     layerpack_events::emit(layerpack_events::Event::BuildFailed {
@@ -427,6 +454,9 @@ fn main() {
             format!("panic: {info}"),
         ));
     }));
+    if matches!(cli.cmd, Command::Build { .. }) {
+        hide_the_home(&cli.home.clone().unwrap_or_else(default_home));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -476,12 +506,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 let target = tag.as_deref().map(Reference::parse).transpose()?;
                 let abs_home = std::path::absolute(&home)?;
-                // The whole home (store, toolchains, rootfs, other apps' caches) is read-only for steps;
-                // the build re-opens its own work dir and app cache for writing.
-                let mut readonly = vec![abs_home.clone()];
-                if let Some(rootfs) = std::env::var_os("LAYERPACK_ROOTFS") {
-                    readonly.push(PathBuf::from(rootfs));
-                }
+                let app_dir = std::fs::canonicalize(&dir).with_context(|| format!("{} not found", dir.display()))?;
+                // Steps see the toolchains and the app read-only. The rest of the home is hidden from them
+                // (`hide_the_home`); the build gives each step its own work dir and the directories of the app
+                // cache it uses.
+                let mut readonly = vec![abs_home.join("toolchains"), app_dir.clone()];
+                readonly.extend(layerpack_build::run::step_readonly(&abs_home, &app_dir, &env));
                 let exec: Arc<dyn Executor> = if hermetic == "off" {
                     Arc::new(HostExecutor { isolation: Isolation::None, readonly: Vec::new() })
                 } else {
@@ -492,7 +522,7 @@ async fn run(cli: Cli) -> Result<()> {
                     Arc::new(e.with_readonly(readonly))
                 };
                 let opts = BuildOptions {
-                    app_dir: std::fs::canonicalize(&dir).with_context(|| format!("{} not found", dir.display()))?,
+                    app_dir,
                     home,
                     target,
                     env: env.clone(),
@@ -664,6 +694,16 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_home_and_the_unpacked_images_join_the_hidden_paths() {
+        let home = std::path::Path::new("/var/lib/layerpack");
+        assert_eq!(masked_with_the_home(None, home, None), "/var/lib/layerpack");
+        assert_eq!(
+            masked_with_the_home(Some("/srv/secrets:/root/.aws".into()), home, Some("/mnt/rootfs".into())),
+            "/srv/secrets:/root/.aws:/var/lib/layerpack:/mnt/rootfs"
+        );
+    }
 
     #[test]
     fn empty_cache_key_rejected() {

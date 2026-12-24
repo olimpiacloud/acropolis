@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::try_join_all;
 use layerpack_fetch::Fetcher;
+use layerpack_store::nofollow::{Dir, Root};
 use layerpack_store::{Algo, Integrity};
-use layerpack_toolchain::{Installed, extract_tar_filtered};
+use layerpack_toolchain::{Installed, check_spec, extract_tar_filtered, extract_tar_into};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -69,6 +70,7 @@ pub fn channel_name(spec: &str) -> String {
 
 pub async fn resolve(fetcher: &Fetcher, spec: &str, targets: &[String]) -> Result<RustRelease> {
     let channel = channel_name(spec);
+    check_spec("rust", &channel)?;
     let url = if let Some(date) = channel.strip_prefix("nightly-") {
         format!("https://static.rust-lang.org/dist/{date}/channel-rust-nightly.toml")
     } else if let Some(date) = channel.strip_prefix("beta-") {
@@ -197,11 +199,13 @@ pub fn parse_rust_version(v: &str) -> Option<(u64, u64, u64)> {
 
 /// Highest `rust-version` declared by the locked crates.io packages vendored in `vendor_dir` (see `vendor`).
 pub fn max_rust_version(lock: &CargoLock, vendor_dir: &Path) -> Option<(u64, u64, u64)> {
+    let vendor = Dir::open(vendor_dir).ok()?;
     lock.packages
         .iter()
         .filter(|p| p.source.is_some())
         .filter_map(|p| {
-            let text = std::fs::read_to_string(vendor_dir.join(format!("{}-{}", p.name, p.version)).join("Cargo.toml"))
+            let text = vendor
+                .read_to_string(format!("{}-{}/Cargo.toml", p.name, p.version))
                 .ok()?;
             let manifest: toml::Value = toml::from_str(&text).ok()?;
             parse_rust_version(manifest.get("package")?.get("rust-version")?.as_str()?)
@@ -322,26 +326,30 @@ pub async fn vendor(fetcher: &Fetcher, lock: &CargoLock, vendor_dir: &Path) -> R
             );
         }
     }
-    std::fs::create_dir_all(vendor_dir)?;
+    let vendor =
+        Dir::create(vendor_dir).with_context(|| format!("opening the vendor directory {}", vendor_dir.display()))?;
+    let vendor = &vendor;
     let futs = regs.iter().map(|p| {
-        let dir = vendor_dir.join(format!("{}-{}", p.name, p.version));
+        let rel = format!("{}-{}", p.name, p.version);
         async move {
             let checksum = p
                 .checksum
                 .clone()
                 .ok_or_else(|| anyhow!("{} {} has no checksum in Cargo.lock", p.name, p.version))?;
             let marker = format!("{{\"files\":{{}},\"package\":\"{checksum}\"}}");
-            if std::fs::read_to_string(dir.join(".cargo-checksum.json"))
-                .map(|m| m == marker)
-                .unwrap_or(false)
+            if vendor
+                .read_to_string(format!("{rel}/.cargo-checksum.json"))
+                .is_ok_and(|m| m == marker)
             {
                 return Ok::<u64, anyhow::Error>(0);
             }
-            let _ = std::fs::remove_dir_all(&dir);
             let expected = Integrity::parse_hex(Algo::Sha256, &checksum)?;
+            let dir = vendor
+                .replace_dir(&rel)
+                .with_context(|| format!("replacing {rel} in the vendor directory"))?;
             let url = format!("https://static.crates.io/crates/{0}/{0}-{1}.crate", p.name, p.version);
             let headers = HeaderMap::new();
-            let d2 = dir.clone();
+            let d2 = dir.try_clone()?;
             let (stats, _) = fetcher
                 .blob_streaming(
                     &format!("{}-{}.crate", p.name, p.version),
@@ -353,11 +361,11 @@ pub async fn vendor(fetcher: &Fetcher, lock: &CargoLock, vendor_dir: &Path) -> R
                             inner: flate2::read::GzDecoder::new(r),
                             left: MAX_CRATE_UNPACKED,
                         };
-                        extract_tar_filtered(&mut gz, &d2, 1, &|rel| rel != ".cargo-checksum.json")
+                        extract_tar_into(&mut gz, &d2, 1, &|rel| rel != ".cargo-checksum.json")
                     },
                 )
                 .await?;
-            std::fs::write(dir.join(".cargo-checksum.json"), &marker)?;
+            dir.write(".cargo-checksum.json", &marker, 0o666)?;
             Ok::<u64, anyhow::Error>(stats.bytes)
         }
     });
@@ -406,11 +414,7 @@ pub struct RustProject {
 
 /// Repo files may be symlinks; one pointing at /proc/self/environ or a host secret must not reach logs or errors.
 fn read_app_file(dir: &Path, rel: &str) -> Option<String> {
-    let real = std::fs::canonicalize(dir.join(rel)).ok()?;
-    if !real.starts_with(std::fs::canonicalize(dir).ok()?) || !real.is_file() {
-        return None;
-    }
-    std::fs::read_to_string(real).ok()
+    Root::open(dir).ok()?.read_to_string(rel).ok()
 }
 
 pub fn read_project(dir: &Path) -> Result<RustProject> {
@@ -523,6 +527,93 @@ mod tests {
         .unwrap();
         assert!(futures::executor::block_on(vendor(&fetcher, &lock, &tmp.path().join("vendor"))).is_err());
         assert!(victim.exists());
+    }
+
+    fn crate_tarball(prefix: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut tw = layerpack_oci::tar::TarWriter::new(Vec::new());
+        for (rel, data) in files {
+            tw.file_bytes(&format!("{prefix}/{rel}"), 0o644, data).unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tw.finish().unwrap()).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn vendor_never_deletes_or_writes_through_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (vendor_dir, outside) = (tmp.path().join("vendor"), tmp.path().join("outside"));
+        std::fs::create_dir_all(outside.join("demo-1.0.0")).unwrap();
+        std::fs::write(outside.join("demo-1.0.0/keep"), "keep").unwrap();
+        let store = std::sync::Arc::new(layerpack_store::Store::open(tmp.path().join("store")).unwrap());
+        let tarball = crate_tarball(
+            "demo-1.0.0",
+            &[
+                ("Cargo.toml", b"[package]\nname = \"demo\"\nrust-version = \"1.70\"\n"),
+                ("src/lib.rs", b"pub fn demo() {}\n"),
+                (".cargo-checksum.json", b"{}"),
+            ],
+        );
+        let blob = store.put_bytes("demo", &tarball, None).unwrap();
+        let fetcher = Fetcher::new(store, 1).unwrap();
+        let lock = parse_lock(&format!(
+            "[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO}\"\nchecksum = \"{}\"\n",
+            blob.sha256.hex()
+        ))
+        .unwrap();
+
+        symlink(&outside, &vendor_dir).unwrap();
+        assert!(vendor(&fetcher, &lock, &vendor_dir).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("demo-1.0.0/keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(std::fs::read_dir(outside.join("demo-1.0.0")).unwrap().count(), 1);
+        assert_eq!(max_rust_version(&lock, &vendor_dir), None);
+        std::fs::remove_file(&vendor_dir).unwrap();
+
+        std::fs::create_dir_all(vendor_dir.join("demo-1.0.0")).unwrap();
+        std::fs::write(vendor_dir.join("demo-1.0.0/stale.rs"), "stale").unwrap();
+        symlink(&outside, vendor_dir.join("demo-1.0.0/src")).unwrap();
+        symlink(outside.join("created"), vendor_dir.join("demo-1.0.0/Cargo.toml")).unwrap();
+        assert_eq!(vendor(&fetcher, &lock, &vendor_dir).await.unwrap().crates, 1);
+        let dir = vendor_dir.join("demo-1.0.0");
+        assert!(!dir.join("stale.rs").exists());
+        assert!(std::fs::symlink_metadata(dir.join("src")).unwrap().is_dir());
+        assert_eq!(std::fs::read(dir.join("src/lib.rs")).unwrap(), b"pub fn demo() {}\n");
+        assert!(
+            std::fs::read_to_string(dir.join(".cargo-checksum.json"))
+                .unwrap()
+                .contains(&blob.sha256.hex())
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(outside.join("demo-1.0.0")).unwrap().count(), 1);
+        assert_eq!(max_rust_version(&lock, &vendor_dir), Some((1, 70, 0)));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(outside.join("demo-1.0.0"), &dir).unwrap();
+        vendor(&fetcher, &lock, &vendor_dir).await.unwrap();
+        assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
+        assert_eq!(std::fs::read_dir(outside.join("demo-1.0.0")).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_rust_channel_is_checked_before_it_reaches_a_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(layerpack_store::Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store, 1).unwrap();
+        for bad in [
+            "../../x",
+            "nightly-../..",
+            "stable/../../x",
+            "1.80?x",
+            "nightly-2026-01-01/x",
+        ] {
+            let err = resolve(&fetcher, bad, &[]).await.unwrap_err().to_string();
+            assert!(err.contains("invalid toolchain version"), "{bad}: {err}");
+        }
     }
 
     #[test]

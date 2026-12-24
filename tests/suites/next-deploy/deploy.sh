@@ -70,7 +70,7 @@ start=$(date +%s.%N)
 export LAYERPACK_NO_CACHE=1
 if ! "$LAYERPACK_BIN" --home "$home" build . --oci .layerpack-image.tar --info .layerpack-info.json "${args[@]}" \
   >> .adapter-build.log 2>&1; then
-  tail -400 .adapter-build.log >&2
+  tail -400 .adapter-build.log | sed 's/^         | //' >&2
   exit 1
 fi
 build_s=$(python3 -c "import time; print(round(time.time() - $start, 1))")

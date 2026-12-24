@@ -74,3 +74,7 @@ These are for whoever runs Layerpack. They are read only from its own environmen
 | `LAYERPACK_BUILD_TIMEOUT`, `LAYERPACK_STEP_TIMEOUT` | Limits in seconds. A build has one hour by default. |
 | `LAYERPACK_BUILD_ID` | Identifier that goes in every event. |
 | `LAYERPACK_ALLOW_PRIVATE_REGISTRY` | `1` allows registries on a private network and over `http://`. |
+| `LAYERPACK_MASK_PATHS` | Folders or files of the machine that build steps must not see: absolute paths separated by `:`. |
+| `LAYERPACK_ALLOW_HOST_RUN` | `1` lets build steps see `/run` and `/var/run`, which are hidden by default. |
+
+`LAYERPACK_MASK_PATHS` and the hiding of `/run` are part of the [isolation of build steps](/security#build-steps), which needs root. Without root, or with `--hermetic off`, a step sees the whole machine and these two settings hide nothing.

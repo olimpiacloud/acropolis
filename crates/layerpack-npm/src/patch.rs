@@ -1,8 +1,8 @@
 use crate::install::Inside;
 use anyhow::{Context, Result, anyhow, bail};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 struct Hunk {
     old_start: usize,
@@ -116,9 +116,10 @@ fn parse(diff: &str) -> Result<Vec<FilePatch>> {
 }
 
 fn find(lines: &[String], want: &[String], hint: usize) -> Option<usize> {
-    let fits = |pos: usize| pos + want.len() <= lines.len() && lines[pos..pos + want.len()] == *want;
+    let hint = hint.min(lines.len());
+    let fits = |pos: usize| lines.get(pos..).is_some_and(|rest| rest.starts_with(want));
     if want.is_empty() {
-        return Some(hint.min(lines.len()));
+        return Some(hint);
     }
     for delta in 0..=lines.len() {
         if hint >= delta && fits(hint - delta) {
@@ -134,15 +135,27 @@ fn find(lines: &[String], want: &[String], hint: usize) -> Option<usize> {
     None
 }
 
-fn checked(inside: &Inside, root: &Path, rel: &str) -> Result<PathBuf> {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent()
-        && parent.exists()
-        && !inside.contains(parent)
-    {
+fn hint(old_start: usize, offset: isize) -> usize {
+    let start = old_start.max(1) - 1;
+    if offset >= 0 {
+        start.saturating_add(offset.unsigned_abs())
+    } else {
+        start.saturating_sub(offset.unsigned_abs())
+    }
+}
+
+fn split(rel: &str) -> (&Path, &str) {
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    (Path::new(dir), name)
+}
+
+fn checked<'a>(inside: &Inside, root: &Path, rel: &'a str) -> Result<(&'a Path, &'a str)> {
+    let (dir, name) = split(rel);
+    let parent = root.join(dir);
+    if parent.exists() && !inside.contains(&parent) {
         bail!("patch: {rel} resolves outside the package directory");
     }
-    Ok(path)
+    Ok((dir, name))
 }
 
 fn apply_file(inside: &Inside, root: &Path, f: &FilePatch) -> Result<()> {
@@ -154,17 +167,19 @@ fn apply_file(inside: &Inside, root: &Path, f: &FilePatch) -> Result<()> {
     let Some(target) = f.new_path.as_ref().or(f.old_path.as_ref()) else {
         return Ok(());
     };
-    let path = checked(inside, root, target)?;
+    let (dir, name) = checked(inside, root, target)?;
     if f.new_path.is_none() {
-        let _ = std::fs::remove_file(&path);
+        if let Ok(parent) = inside.existing_dir(dir) {
+            let _ = parent.remove_file(name);
+        }
         return Ok(());
     }
     let (source, mode) = match &f.old_path {
         Some(old) => {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(checked(inside, root, old)?)
+            let (old_dir, old_name) = checked(inside, root, old)?;
+            let mut file = inside
+                .existing_dir(old_dir)
+                .and_then(|parent| Ok(parent.open_file(old_name)?))
                 .with_context(|| format!("patch: reading {old}"))?;
             let mode = file.metadata()?.permissions().mode() & 0o777;
             let mut text = String::new();
@@ -182,8 +197,7 @@ fn apply_file(inside: &Inside, root: &Path, f: &FilePatch) -> Result<()> {
     let mut offset: isize = 0;
     let mut no_eol = !had_eol && !source.is_empty();
     for h in &f.hunks {
-        let hint = (h.old_start.max(1) as isize - 1 + offset).max(0) as usize;
-        let pos = find(&lines, &h.old, hint)
+        let pos = find(&lines, &h.old, hint(h.old_start, offset))
             .ok_or_else(|| anyhow!("patch: hunk at line {} does not apply to {target}", h.old_start))?;
         lines.splice(pos..pos + h.old.len(), h.new.iter().cloned());
         offset += h.new.len() as isize - h.old.len() as isize;
@@ -195,23 +209,17 @@ fn apply_file(inside: &Inside, root: &Path, f: &FilePatch) -> Result<()> {
     if !no_eol && !lines.is_empty() {
         text.push('\n');
     }
-    if let Some(parent) = path.parent() {
-        inside.dir(parent)?;
-    }
+    let parent = inside.dir(dir)?;
     if let Some(old) = &f.old_path
         && old != target
     {
-        let _ = std::fs::remove_file(root.join(old));
+        let (old_dir, old_name) = split(old);
+        if let Ok(old_parent) = inside.existing_dir(old_dir) {
+            let _ = old_parent.remove_file(old_name);
+        }
     }
-    let _ = std::fs::remove_file(&path);
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(mode)
-        .open(&path)
-        .with_context(|| format!("patch: writing {target}"))?;
-    out.write_all(text.as_bytes())
+    parent
+        .write(name, text.as_bytes(), mode)
         .with_context(|| format!("patch: writing {target}"))?;
     Ok(())
 }
@@ -281,6 +289,30 @@ mod tests {
         assert!(out.ends_with("line 30\n"));
         assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "hello");
         assert!(apply("--- a/../x\n+++ b/../x\n@@ -1 +1 @@\n-a\n+b\n", &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_line_numbers_are_only_a_hint() {
+        let dir = std::env::temp_dir().join(format!("layerpack-patch-huge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for start in ["9223372036854775807", "9223372036854775808", "18446744073709551615"] {
+            std::fs::write(dir.join("f"), "keep\na\nb\n").unwrap();
+            let diff = format!(
+                "--- a/f\n+++ b/f\n@@ -1 +1,3 @@\n keep\n+one\n+two\n@@ -{start},1 +{start},1 @@\n-a\n+A\n@@ -{start} +{start} @@\n-b\n+B\n"
+            );
+            assert_eq!(apply(&diff, &dir).unwrap(), 1, "{start}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("f")).unwrap(),
+                "keep\none\ntwo\nA\nB\n"
+            );
+        }
+        assert!(apply("--- a/f\n+++ b/f\n@@ -18446744073709551616 +1 @@\n-a\n+b\n", &dir).is_err());
+        assert_eq!(hint(usize::MAX, isize::MAX), usize::MAX);
+        assert_eq!(hint(0, isize::MIN), 0);
+        assert_eq!(find(&["a".to_string()], &["a".to_string()], usize::MAX), Some(0));
+        assert_eq!(find(&[], &[], usize::MAX), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

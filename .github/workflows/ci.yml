@@ -97,6 +97,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Look for unsafe patterns in the workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: pipx run zizmor==1.33.1 .github/workflows
 
   deny:

@@ -21,7 +21,7 @@ pub struct Registry {
     client: Client,
     noredirect: Client,
     seg: Client,
-    tokens: Mutex<HashMap<(String, String), String>>,
+    tokens: Mutex<HashMap<(String, String, bool), String>>,
     creds: HashMap<String, Basic>,
     mirrors: HashMap<String, String>,
     hub_down: std::sync::atomic::AtomicBool,
@@ -192,7 +192,7 @@ impl Registry {
     where
         F: Fn(&Client) -> RequestBuilder,
     {
-        let key = (self.host_for(r), format!("repository:{}:{}", r.repository, actions));
+        let key = self.token_key(r, actions);
         let mut attempt = 0;
         let mut authed = false;
         loop {
@@ -272,8 +272,16 @@ impl Registry {
         }
     }
 
+    fn token_key(&self, r: &Reference, actions: &str) -> (String, String, bool) {
+        (
+            self.host_for(r),
+            format!("repository:{}:{}", r.repository, actions),
+            r.anonymous,
+        )
+    }
+
     async fn authenticate(&self, r: &Reference, host: &str, challenge: &str, scope: &str) -> Result<String> {
-        let basic = self.cred_for(host);
+        let basic = if r.anonymous { None } else { self.cred_for(host) };
         let lower = challenge.to_ascii_lowercase();
         if lower.starts_with("basic") {
             let b = basic.ok_or_else(|| anyhow!("{host} requires credentials"))?;
@@ -607,19 +615,13 @@ impl Registry {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("redirect without Location for {digest}"))?
                 .to_string();
-            let loc = if loc.starts_with("http") {
-                loc
-            } else {
-                format!("{}{}", self.base(r), loc)
-            };
-            self.check_target(r, &url::Url::parse(&loc)?)?;
-            return Ok((loc, reqwest::header::HeaderMap::new()));
+            return Ok((self.redirect_target(r, &loc)?, reqwest::header::HeaderMap::new()));
         }
         if !status.is_success() {
             bail!("GET blob {digest} from {r}: {status}");
         }
         drop(resp);
-        let key = (self.host_for(r), format!("repository:{}:pull", r.repository));
+        let key = self.token_key(r, "pull");
         let mut h = reqwest::header::HeaderMap::new();
         if let Some(t) = self.tokens.lock().unwrap().get(&key) {
             h.insert(AUTHORIZATION, HeaderValue::from_str(t)?);
@@ -694,6 +696,21 @@ impl Registry {
         }
         layerpack_events::add_uploaded(body.len() as u64);
         Ok(layerpack_store::sha256_bytes(&body).to_oci())
+    }
+
+    fn redirect_target(&self, r: &Reference, loc: &str) -> Result<String> {
+        let base = self.base(r);
+        let loc = if loc.starts_with("http") {
+            loc.to_string()
+        } else {
+            format!("{base}{loc}")
+        };
+        let target = url::Url::parse(&loc)?;
+        if target.scheme() != "https" && base.starts_with("https://") {
+            bail!("{r} redirected a blob from https to {}", target.scheme());
+        }
+        self.check_target(r, &target)?;
+        Ok(loc)
     }
 
     /// A public registry must not send layerpack to a private or link-local host (cloud metadata,
@@ -905,10 +922,10 @@ mod tests {
         );
         let (registry, started) = serve(accepted.into_bytes());
         let r = Reference::parse(&format!("localhost:{registry}/app")).unwrap();
-        reg.tokens.lock().unwrap().insert(
-            (reg.host_for(&r), "repository:app:pull,push".into()),
-            "Bearer secret".into(),
-        );
+        reg.tokens
+            .lock()
+            .unwrap()
+            .insert(reg.token_key(&r, "pull,push"), "Bearer secret".into());
         reg.put_upload(&r, "sha256:00", 0, || reqwest::Body::from(Vec::new()))
             .await
             .unwrap();
@@ -933,6 +950,77 @@ mod tests {
         reg.hub_down.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(reg.host_for(&r), HUB_FALLBACK);
         assert!(reg.cred_for(&reg.host_for(&r)).is_none());
+    }
+
+    #[tokio::test]
+    async fn references_from_the_repo_get_no_operator_credentials() {
+        let mut reg = Registry::new(client());
+        let (tokens, asked) =
+            serve(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"token\":\"t\"}".to_vec());
+        let (registry, pulled) = serve(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec());
+        let name = format!("localhost:{registry}/app");
+        reg.creds = HashMap::from([(
+            format!("localhost:{registry}"),
+            Basic {
+                user: "operator".into(),
+                pass: "secret".into(),
+            },
+        )]);
+        let ours = Reference::parse(&name).unwrap();
+        let theirs = Reference::parse_untrusted(&name, true).unwrap();
+        let host = reg.host_for(&ours);
+        let bearer = format!(r#"Bearer realm="http://127.0.0.1:{tokens}/token",service="x""#);
+
+        assert!(reg.authenticate(&ours, &host, "Basic realm=x", "s").await.is_ok());
+        let err = reg
+            .authenticate(&theirs, &host, "Basic realm=x", "s")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("requires credentials"), "{err}");
+
+        reg.authenticate(&ours, &host, &bearer, "repository:app:pull")
+            .await
+            .unwrap();
+        reg.authenticate(&theirs, &host, &bearer, "repository:app:pull")
+            .await
+            .unwrap();
+        {
+            let asked = asked.lock().unwrap();
+            assert!(asked[0].contains("authorization: basic"), "{}", asked[0]);
+            assert!(!asked[1].contains("authorization"), "{}", asked[1]);
+        }
+
+        reg.tokens
+            .lock()
+            .unwrap()
+            .insert(reg.token_key(&ours, "pull"), "Bearer operator".into());
+        reg.get_manifest_once(&ours, "latest").await.unwrap();
+        reg.get_manifest_once(&theirs, "latest").await.unwrap();
+        let (_, headers) = reg.blob_location_once(&theirs, "sha256:00").await.unwrap();
+        assert!(headers.is_empty());
+        let pulled = pulled.lock().unwrap();
+        assert!(pulled[0].contains("authorization: bearer operator"), "{}", pulled[0]);
+        assert!(!pulled[1].contains("authorization"), "{}", pulled[1]);
+        assert!(!pulled[2].contains("authorization"), "{}", pulled[2]);
+    }
+
+    #[test]
+    fn blob_redirects_cannot_downgrade_to_http() {
+        let reg = Registry::new(client());
+        let public = Reference::parse("registry.example.com/app").unwrap();
+        let err = reg.redirect_target(&public, "http://cdn.example.com/blob").unwrap_err();
+        assert!(err.to_string().contains("from https to http"), "{err}");
+        assert_eq!(
+            reg.redirect_target(&public, "https://cdn.example.com/blob").unwrap(),
+            "https://cdn.example.com/blob"
+        );
+        assert_eq!(
+            reg.redirect_target(&public, "/v2/app/blobs/x").unwrap(),
+            "https://registry.example.com/v2/app/blobs/x"
+        );
+        assert!(reg.redirect_target(&public, "https://10.0.0.1/blob").is_err());
+        let local = Reference::parse("localhost:5000/app").unwrap();
+        assert!(reg.redirect_target(&local, "http://127.0.0.1:9000/blob").is_ok());
     }
 
     #[tokio::test]

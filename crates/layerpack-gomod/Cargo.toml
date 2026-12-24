@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 layerpack-events.workspace = true
 layerpack-fetch.workspace = true
+layerpack-store.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 futures.workspace = true

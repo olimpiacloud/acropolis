@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Base images are pinned by digest. To bump one, resolve the tag and replace the digest:
 #   docker buildx imagetools inspect rust:1.99-bookworm      (at least rust-version in Cargo.toml; Dependabot bumps it)
 #   docker buildx imagetools inspect debian:bookworm-slim

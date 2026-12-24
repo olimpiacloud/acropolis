@@ -1,4 +1,5 @@
 use crate::detect::Env;
+use crate::dirs::{self, Gates, Party};
 use crate::ignore::Ignore;
 use crate::plan::{Action, LayerFrom, Plan, Step};
 use crate::source;
@@ -14,6 +15,7 @@ use layerpack_oci::layer::{self, Layer, LayerOptions};
 use layerpack_oci::tar::TarWriter;
 use layerpack_oci::{Reference, Registry, ResolvedImage};
 use layerpack_store::Store;
+use layerpack_store::nofollow::Dir;
 use layerpack_toolchain::Installed;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -48,6 +50,7 @@ pub struct BuildResult {
 pub struct NpmState {
     pub plan: InstallPlan,
     pub tarballs: Tarballs,
+    pub unlocked: Option<String>,
 }
 
 #[derive(Clone)]
@@ -63,25 +66,41 @@ enum Out {
 
 struct AppCache {
     dir: PathBuf,
+    root: Dir,
     _lock: std::fs::File,
 }
 
-fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
-    if opts.env.flag("NO_CACHE") {
+fn drop_foreign_entries(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| !t.is_dir() && !t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn cache_key(app_dir: &Path, env: &Env) -> Option<String> {
+    if env.flag("NO_CACHE") {
         return None;
     }
-    let key = opts.env.config("CACHE_KEY").map(|(v, _)| v).unwrap_or_else(|| {
-        let canon = std::fs::canonicalize(&opts.app_dir).unwrap_or_else(|_| opts.app_dir.clone());
+    Some(env.config("CACHE_KEY").map(|(v, _)| v).unwrap_or_else(|| {
+        let canon = std::fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
         layerpack_store::sha256_bytes(canon.to_string_lossy().as_bytes()).hex()[..16].to_string()
-    });
-    let dir = crate::cache::app_dir(&opts.home, &key);
-    std::fs::create_dir_all(&dir).ok()?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".lock"))
-        .ok()?;
+    }))
+}
+
+pub fn step_readonly(home: &Path, app_dir: &Path, env: &Env) -> Vec<PathBuf> {
+    let Some(key) = cache_key(app_dir, env) else {
+        return Vec::new();
+    };
+    let dir = crate::cache::app_dir(home, &key);
+    vec![dir.join("gomodcache"), dir.join("cargo-vendor")]
+}
+
+fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
+    let key = cache_key(&opts.app_dir, &opts.env)?;
+    let dir = dirs::canonical_dir(&crate::cache::app_dir(&opts.home, &key)).ok()?;
+    let lock = dirs::open_lock(&dir).ok()?;
     let rc = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         layerpack_events::log(
@@ -91,7 +110,9 @@ fn open_app_cache(opts: &BuildOptions) -> Option<AppCache> {
         return None;
     }
     crate::gc::touch(&dir.join(".lock"));
-    Some(AppCache { dir, _lock: lock })
+    drop_foreign_entries(&dir);
+    let root = Dir::open(&dir).ok()?;
+    Some(AppCache { dir, root, _lock: lock })
 }
 
 /// sha256 of `packages/yarnpkg-cli/bin/yarn.js` for every yarn 2.x tag on repo.yarnpkg.com
@@ -286,27 +307,25 @@ const YARN2_SHA256: &[(&str, &str)] = &[
 
 const NODE_CACHE_DIRS: &[&str] = &[".next/cache", "node_modules/.cache"];
 
-fn restore_node_caches(cache: &Path, cwd: &Path) {
+fn restore_node_caches(base: &Path, cache: &Path, cwd: &Path) {
     for rel in NODE_CACHE_DIRS {
         let saved = cache.join("node").join(rel.replace('/', "__"));
         let live = cwd.join(rel);
-        if saved.is_dir() && !symlink_on_the_way(cwd, rel) && std::fs::symlink_metadata(&live).is_err() {
-            if let Some(parent) = live.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::rename(&saved, &live);
+        if std::fs::symlink_metadata(&saved).is_ok_and(|m| m.is_dir()) && std::fs::symlink_metadata(&live).is_err() {
+            let _ = dirs::rename_below(base, &saved, &live);
         }
     }
 }
 
-fn save_node_caches(cache: &Path, cwd: &Path) {
+fn save_node_caches(base: &Path, cache: &Path, cwd: &Path) {
     for rel in NODE_CACHE_DIRS {
         let live = cwd.join(rel);
-        if !symlink_on_the_way(cwd, rel) && std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_dir()) {
-            let saved = cache.join("node").join(rel.replace('/', "__"));
-            let _ = std::fs::create_dir_all(cache.join("node"));
-            let _ = std::fs::remove_dir_all(&saved);
-            let _ = std::fs::rename(&live, &saved);
+        if std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_dir()) {
+            let name = rel.replace('/', "__");
+            if let Ok(node) = Dir::open(cache).and_then(|c| c.create_dir_all("node")) {
+                let _ = node.remove_all(&name);
+            }
+            let _ = dirs::rename_below(base, &live, &cache.join("node").join(name));
         }
     }
 }
@@ -342,7 +361,12 @@ fn find_node_modules(root: &Path) -> Vec<String> {
             if !ft.is_dir() {
                 continue;
             }
-            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if name.chars().any(char::is_control) {
+                continue;
+            }
             let r = if rel.is_empty() {
                 name.clone()
             } else {
@@ -358,58 +382,68 @@ fn find_node_modules(root: &Path) -> Vec<String> {
     out
 }
 
-fn stash_node_modules(cache: &Path, src: &Path) {
-    let prev = cache.join("nm-prev");
-    if prev.exists() {
-        let old = cache.join(format!(".nm-old-{}", std::process::id()));
-        if std::fs::rename(&prev, &old).is_ok() {
+fn stash_node_modules(cache: &Dir, src: &Path) {
+    if cache.exists("nm-prev").unwrap_or(true) {
+        let old = format!(".nm-old-{}", std::process::id());
+        let _ = cache.remove_all(&old);
+        if cache.rename("nm-prev", &old).is_ok()
+            && let Ok(dir) = cache.try_clone()
+        {
             std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(old);
+                let _ = dir.remove_all(&old);
             });
         }
     }
-    let Ok(key) = std::fs::read_to_string(cache.join("nm.key")) else {
+    let Ok(key) = cache.read_to_string("nm.key") else {
         return;
     };
-    let _ = std::fs::remove_file(cache.join("nm.key"));
-    let dirs = find_node_modules(src);
-    if dirs.is_empty() || std::fs::create_dir_all(&prev).is_err() {
+    let _ = cache.remove_file("nm.key");
+    let found = find_node_modules(src);
+    if found.is_empty() || cache.create_dir_all("nm-prev").is_err() {
         return;
     }
     let mut list = Vec::new();
-    for (i, rel) in dirs.iter().enumerate() {
-        if std::fs::rename(src.join(rel), prev.join(i.to_string())).is_ok() {
+    for (i, rel) in found.iter().enumerate() {
+        if cache.rename(format!("src/{rel}"), format!("nm-prev/{i}")).is_ok() {
             list.push(format!("{i}\t{rel}"));
         }
     }
-    let _ = std::fs::write(prev.join(".list"), list.join("\n"));
-    let _ = std::fs::write(prev.join(".key"), key);
+    let _ = cache.write("nm-prev/.list", list.join("\n"), 0o644);
+    let _ = cache.write("nm-prev/.key", key, 0o644);
 }
 
-fn restore_node_modules(cache: &Path, src: &Path, key: &str) -> bool {
-    let prev = cache.join("nm-prev");
-    if std::fs::read_to_string(prev.join(".key")).ok().as_deref() != Some(key) {
+fn restore_node_modules(cache: &Dir, key: &str) -> bool {
+    if cache.read_to_string("nm-prev/.key").ok().as_deref() != Some(key) {
         return false;
     }
-    let Ok(list) = std::fs::read_to_string(prev.join(".list")) else {
+    let Ok(list) = cache.read_to_string("nm-prev/.list") else {
         return false;
     };
     for line in list.lines() {
         let Some((i, rel)) = line.split_once('\t') else {
             continue;
         };
-        if clean_relative(rel).is_err() || symlink_on_the_way(src, rel) {
+        if i.is_empty()
+            || !i.bytes().all(|b| b.is_ascii_digit())
+            || rel.chars().any(char::is_control)
+            || clean_relative(rel).is_err()
+        {
             return false;
         }
-        let dest = src.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let (from, dest) = (format!("nm-prev/{i}"), format!("src/{rel}"));
+        if !cache.is_dir(&from).unwrap_or(false) {
+            return false;
         }
-        if dest.exists() || std::fs::rename(prev.join(i), &dest).is_err() {
+        if let Some(parent) = Path::new(&dest).parent()
+            && cache.create_dir_all(parent).is_err()
+        {
+            return false;
+        }
+        if cache.exists(&dest).unwrap_or(true) || cache.rename(&from, &dest).is_err() {
             return false;
         }
     }
-    let _ = std::fs::remove_dir_all(&prev);
+    let _ = cache.remove_all("nm-prev");
     true
 }
 
@@ -428,6 +462,8 @@ struct Ctx {
     late: Mutex<HashMap<String, Vec<StepFuture>>>,
     /// Layer steps whose result goes to the app's cache, with its key.
     system_layers: Mutex<HashMap<String, String>>,
+    step_dirs: Vec<PathBuf>,
+    gates: Gates,
 }
 
 type StepFuture = Shared<BoxFuture<'static, Result<(), Arc<anyhow::Error>>>>;
@@ -451,19 +487,12 @@ impl std::error::Error for StepError {
 
 impl Ctx {
     fn cache_path(&self, kind: &str) -> PathBuf {
-        match &self.cache {
-            Some(c) => c.dir.join(kind),
-            None => self.work.join(kind),
-        }
+        cache_or_work(&self.cache, &self.work, kind)
     }
 
-    /// What a host step may write: this build's work dir and this app's cache. The rest of the
-    /// builder (the app dir, other apps' caches, the store, /usr, /etc) is read-only for it.
-    fn step_writable(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![self.work.clone()];
-        if let Some(c) = &self.cache {
-            dirs.push(c.dir.clone());
-        }
+    fn step_writable(&self, tree: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = self.step_dirs.clone();
+        dirs.extend(tree.map(Path::to_path_buf));
         dirs
     }
 
@@ -556,6 +585,58 @@ impl Ctx {
     }
 }
 
+fn cache_or_work(cache: &Option<AppCache>, work: &Path, kind: &str) -> PathBuf {
+    match cache {
+        Some(c) => c.dir.join(kind),
+        None => work.join(kind),
+    }
+}
+
+fn step_dirs(plan: &Plan, cache: &Option<AppCache>, work: &Path, src: &Path) -> Result<Vec<PathBuf>> {
+    let tool = |name: &str| {
+        plan.steps
+            .iter()
+            .any(|s| matches!(&s.action, Action::Toolchain { tool, .. } if tool == name))
+    };
+    let mut out = vec![
+        cache_or_work(cache, work, "home"),
+        work.join("home"),
+        work.join("tmp"),
+        work.join("out"),
+    ];
+    if tool("go") {
+        out.push(cache_or_work(cache, work, "gocache"));
+        out.push(work.join("gopath"));
+    }
+    if tool("rust") {
+        out.push(cache_or_work(cache, work, "cargo-home"));
+        out.push(cache_or_work(cache, work, "cargo-target"));
+    }
+    if tool("node") && cache.is_some() {
+        out.push(cache_or_work(cache, work, "node-compile"));
+    }
+    out.sort();
+    out.dedup();
+    for dir in out.iter().map(PathBuf::as_path).chain([src]) {
+        dirs::real_dir(dir)?;
+    }
+    Ok(out)
+}
+
+fn work_tree(work: &Path, target: &str) -> Result<PathBuf> {
+    const TAKEN: &[&str] = &["src", "home", "tmp", "out", "step-tmp", "bundle", "gopath"];
+    let plain = !target.is_empty()
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !plain || TAKEN.contains(&target) || target.starts_with("run-") {
+        bail!("invalid install target {target:?}");
+    }
+    let dir = work.join(target);
+    dirs::real_dir(&dir)?;
+    Ok(dir)
+}
+
 pub fn make_registry(client: reqwest::Client, mirrors: &[(String, String)]) -> Registry {
     let mut reg = Registry::new(client);
     for (from, to) in mirrors {
@@ -567,21 +648,27 @@ pub fn make_registry(client: reqwest::Client, mirrors: &[(String, String)]) -> R
 pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) -> Result<BuildResult> {
     let start = Instant::now();
     let mut opts = opts;
-    opts.home = std::path::absolute(&opts.home)?;
+    opts.home = dirs::canonical_dir(&std::path::absolute(&opts.home)?)?;
     opts.app_dir = std::path::absolute(&opts.app_dir)?;
     let store = Arc::new(Store::open(opts.home.join("store"))?);
     let fetcher = Fetcher::new(store.clone(), opts.concurrency)?;
     let registry = Arc::new(make_registry(fetcher.client().clone(), &opts.mirrors));
-    let work = opts
-        .home
-        .join("work")
-        .join(format!("{}-{}", &plan.hash[..12], std::process::id()));
-    std::fs::create_dir_all(&work)?;
+    let work_root = dirs::canonical_dir(&opts.home.join("work"))?;
+    let ownerless = dirs::ownerless_work(&work_root, crate::gc::SHARED_LEFTOVER_AGE);
+    if !ownerless.is_empty() {
+        std::thread::spawn(move || ownerless.into_iter().for_each(dirs::Ownerless::remove));
+    }
+    let work_dir = dirs::WorkDir::create(&work_root, &plan.hash[..12], opts.keep_work)?;
+    let work = work_dir.path.clone();
 
     layerpack_events::emit(layerpack_events::Event::PlanReady {
         hash: plan.hash.clone(),
         steps: plan.steps.len(),
     });
+    let _ = rootfs_root(&opts.home);
+    for warning in exec.warnings() {
+        layerpack_events::log("sandbox", format!("warning: {warning}"));
+    }
     let home_lock = crate::gc::shared(&opts.home);
     let cache = open_app_cache(&opts);
     let stable_src = opts.env.config("CACHE_SRC").map(|(v, _)| v != "0").unwrap_or(true);
@@ -589,8 +676,8 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         Some(c) => {
             layerpack_events::log("cache", format!("using app cache {}", c.dir.display()));
             let src = c.dir.join("src");
-            if src.exists() {
-                stash_node_modules(&c.dir, &src);
+            if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                stash_node_modules(&c.root, &src);
                 let old = c.dir.join(format!(".src-old-{}", std::process::id()));
                 if std::fs::rename(&src, &old).is_ok() {
                     std::thread::spawn(move || {
@@ -617,6 +704,7 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         }
         None => work.join("src"),
     };
+    let step_dirs = step_dirs(&plan, &cache, &work, &src)?;
     let ctx = Arc::new(Ctx {
         cache,
         opts: opts.clone(),
@@ -631,6 +719,8 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         base_copy: Mutex::new(None),
         late: Mutex::new(HashMap::new()),
         system_layers: Mutex::new(HashMap::new()),
+        step_dirs,
+        gates: Gates::default(),
     });
     let secs = |name: &str| {
         opts.env
@@ -750,7 +840,11 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
         if let Some(reason) = interrupted
             && first_err.is_none()
         {
-            first_err = Some(Arc::new(anyhow!(reason)));
+            first_err = Some(Arc::new(if reason.starts_with("build interrupted") {
+                anyhow::Error::new(crate::errors::Interrupted(reason)).context("the build was stopped")
+            } else {
+                anyhow!(reason)
+            }));
         }
         if first_err.is_some() {
             for a in &aborts {
@@ -761,18 +855,14 @@ pub async fn execute(plan: Plan, opts: BuildOptions, exec: Arc<dyn Executor>) ->
             }
         }
     }
-    if !opts.keep_work {
-        let _ = std::fs::remove_dir_all(&work);
-    }
+    drop(work_dir);
     drop(home_lock);
     if let Some(max) = opts
         .env
         .config("CACHE_MAX")
         .and_then(|(v, _)| crate::gc::parse_size(&v))
     {
-        let rootfs = std::env::var_os("LAYERPACK_ROOTFS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| opts.home.join("rootfs"));
+        let rootfs = rootfs_path(&opts.home);
         let home = opts.home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::collect(&home, &rootfs, max)).await;
     }
@@ -902,7 +992,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     let marker = dest.join(".layerpack-complete");
                     if marker.exists() {
                         if ctx.opts.env.flag("PREWARM") {
-                            precompile_go_std(ctx, step, &dest).await?;
+                            precompile_go_std(step, &dest).await?;
                         }
                         return Ok(Out::Tool(Installed {
                             name: "go".into(),
@@ -917,7 +1007,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     publish(&tmp, &dest)?;
                     layerpack_events::log(&step.id, format!("go {version}"));
                     if ctx.opts.env.flag("PREWARM") {
-                        precompile_go_std(ctx, step, &dest).await?;
+                        precompile_go_std(step, &dest).await?;
                     }
                     Ok(Out::Tool(Installed {
                         name: "go".into(),
@@ -1007,6 +1097,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     let tag = if spec.is_empty() || spec == "latest" {
                         github_latest_tag("jdx/mise").await?
                     } else {
+                        layerpack_toolchain::check_spec("mise", spec)?;
                         format!("v{}", spec.trim_start_matches('v'))
                     };
                     let dest = toolchain_dir(&ctx.opts.home, &format!("mise-{tag}"))?;
@@ -1095,17 +1186,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         let tmp = staging(&dest);
                         let install_dir = PathBuf::from(format!("{}.uv", tmp.display()));
                         let _ = std::fs::remove_dir_all(&install_dir);
-                        let mut cmd = tokio::process::Command::new(uv_dest.join("bin/uv"));
-                        cmd.arg("python").arg("install").arg("--install-dir").arg(&install_dir);
-                        if !spec.is_empty() {
-                            cmd.arg("--").arg(spec);
-                        }
-                        let out = cmd
-                            .env("UV_CACHE_DIR", ctx.work.join("uv-cache"))
-                            .env("UV_PYTHON_BIN_DIR", install_dir.join(".bin"))
-                            .env_remove("UV_PYTHON")
-                            .output()
-                            .await?;
+                        let neutral = ctx.work.join("uv-home");
+                        dirs::real_dir(&neutral)?;
+                        let out = uv_python_install(
+                            &uv_dest.join("bin/uv"),
+                            &install_dir,
+                            spec,
+                            &ctx.work.join("uv-cache"),
+                            &neutral,
+                        )
+                        .output()
+                        .await?;
                         if !out.status.success() {
                             bail!("uv python install {key}: {}", String::from_utf8_lossy(&out.stderr));
                         }
@@ -1127,9 +1218,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         }
                         publish(&tmp, &dest)?;
                     }
-                    let version = tokio::process::Command::new(dest.join("bin/python3"))
-                        .arg("-c")
-                        .arg("import platform; print(platform.python_version())")
+                    let version = python_version_probe(&dest)
                         .output()
                         .await
                         .ok()
@@ -1153,6 +1242,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                             .context("Cargo.lock is not UTF-8")?;
                         let lock = layerpack_cargo::parse_lock(&text)?;
                         let vendor_dir = ctx.cache_path("cargo-vendor");
+                        dirs::real_dir(&vendor_dir)?;
                         let need =
                             tokio::task::spawn_blocking(move || layerpack_cargo::max_rust_version(&lock, &vendor_dir))
                                 .await?;
@@ -1211,6 +1301,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     .await??,
                 )
             };
+            let mut unlocked = None;
             let plan = match locked {
                 Some(Some(plan)) => plan,
                 out_of_sync => {
@@ -1237,6 +1328,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         }
                         ws.push((dir, local));
                     }
+                    if out_of_sync.is_some() {
+                        unlocked = Some(manifests_hash(&pj, &ws));
+                    }
                     layerpack_npm::resolve::plan_without_lockfile(&ctx.fetcher, &pj, &ws, &opts).await?
                 }
             };
@@ -1257,7 +1351,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 &step.id,
                 format!("{} packages ({} tarballs)", plan.packages.len(), tarballs.len()),
             );
-            Ok(Out::Npm(Arc::new(NpmState { plan, tarballs })))
+            Ok(Out::Npm(Arc::new(NpmState {
+                plan,
+                tarballs,
+                unlocked,
+            })))
         }
         Action::CopySource { exclude } => {
             let app = ctx.opts.app_dir.clone();
@@ -1266,15 +1364,17 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             // Only cargo looks at them.
             let rust = ctx.plan.facts.contains_key("rust");
             let times = ctx.cache.as_ref().filter(|_| rust).map(|c| c.dir.join("src.times"));
-            let n = tokio::task::spawn_blocking(move || {
-                let ig = Ignore::load(&app, &ex);
-                let n = source::copy_tree(&app, &src, &ig)?;
-                if let Some(times) = times {
-                    source::keep_times(&src, &times)?;
-                }
-                Ok::<_, anyhow::Error>(n)
-            })
-            .await??;
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            let n = pass
+                .hold(move || {
+                    let ig = Ignore::load(&app, &ex)?;
+                    let n = source::copy_tree(&app, &src, &ig)?;
+                    if let Some(times) = times {
+                        source::keep_times(&src, &times)?;
+                    }
+                    Ok::<_, anyhow::Error>(n)
+                })
+                .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB", n as f64 / 1e6));
             Ok(Out::None)
         }
@@ -1293,17 +1393,16 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             let root = if target == "src" {
                 ctx.src.clone()
             } else {
-                ctx.work.join(target)
+                work_tree(&ctx.work, target)?
             };
-            std::fs::create_dir_all(&root)?;
             let reuse = ctx
                 .cache
                 .as_ref()
-                .filter(|c| target == "src" && ctx.src.starts_with(&c.dir))
-                .map(|c| c.dir.clone());
+                .filter(|c| target == "src" && ctx.src == c.dir.join("src"));
             if reuse.is_some() {
                 ctx.await_late(step).await?;
             }
+            let pass = ctx.gates.enter(&root, Party::Layerpack).await;
             let mut versions: Vec<String> = ctx
                 .dep_outputs(step)
                 .into_iter()
@@ -1318,50 +1417,49 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             versions.sort();
             // The release salts the key: a newer install plan (more links, other paths) must not reuse the tree an
             // older Layerpack materialized from the same lockfile.
-            let key = format!("{} {} {}", env!("CARGO_PKG_VERSION"), step.hash, versions.join(" "));
-            if let Some(cache_dir) = &reuse {
-                if restore_node_modules(cache_dir, &root, &key) {
-                    std::fs::write(cache_dir.join("nm.key"), &key)?;
+            let key = nm_reuse_key(&step.hash, &versions, state.unlocked.as_deref());
+            if let Some(cache) = reuse {
+                if restore_node_modules(&cache.root, &key) {
+                    cache.root.write("nm.key", &key, 0o644)?;
                     layerpack_events::log(
                         &step.id,
                         "reused node_modules from the previous build (same lockfile and toolchains)",
                     );
                     return Ok(Out::None);
                 }
-                let prev = cache_dir.join("nm-prev");
-                if prev.exists() {
-                    let old = cache_dir.join(format!(".nm-old-{}-{}", std::process::id(), step.id));
-                    if std::fs::rename(&prev, &old).is_ok() {
+                if cache.root.exists("nm-prev").unwrap_or(true) {
+                    let old = format!(".nm-old-{}-{}", std::process::id(), step.id);
+                    if cache.root.rename("nm-prev", &old).is_ok()
+                        && let Ok(dir) = cache.root.try_clone()
+                    {
                         std::thread::spawn(move || {
-                            let _ = std::fs::remove_dir_all(old);
+                            let _ = dir.remove_all(&old);
                         });
                     }
                 }
             }
+            let tree = Dir::open(&root)?;
             if target != "src"
                 && let Ok(pj) = read_app_file(&ctx.opts.app_dir, "package.json")
             {
-                std::fs::write(root.join("package.json"), pj)?;
+                tree.write("package.json", pj, 0o644)?;
             }
             let r2 = root.clone();
             let s2 = state.clone();
             let types = *types_only;
-            let n = tokio::task::spawn_blocking(move || {
-                layerpack_npm::install::materialize_with(&s2.plan, &s2.tarballs, &r2, types)
-            })
-            .await??;
+            let n = pass
+                .share()
+                .hold(move || layerpack_npm::install::materialize_with(&s2.plan, &s2.tarballs, &r2, types))
+                .await??;
             layerpack_events::log(&step.id, format!("{:.1} MB written", n as f64 / 1e6));
             for line in apply_patched_dependencies(&ctx.opts.app_dir, &state.plan, &root)? {
                 layerpack_events::log(&step.id, line);
             }
-            if manager == "pnpm"
-                && !symlink_on_the_way(&root, "node_modules/.modules.yaml")
-                && !root.join("node_modules/.modules.yaml").exists()
-            {
-                std::fs::create_dir_all(root.join("node_modules"))?;
-                std::fs::write(
-                    root.join("node_modules/.modules.yaml"),
+            if manager == "pnpm" && matches!(tree.exists("node_modules/.modules.yaml"), Ok(false)) {
+                tree.create_dir_all("node_modules")?.write(
+                    ".modules.yaml",
                     "hoistPattern:\n  - '*'\nhoistedDependencies: {}\nincluded:\n  dependencies: true\n  devDependencies: true\n  optionalDependencies: true\nlayoutVersion: 5\nnodeLinker: isolated\npendingBuilds: []\npublicHoistPattern: []\nregistries:\n  default: https://registry.npmjs.org/\nskipped: []\nvirtualStoreDir: .pnpm\n",
+                    0o644,
                 )?;
             }
             ctx.await_late(step).await?;
@@ -1378,19 +1476,20 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                         commands: vec![("install".into(), "node cli.js install --only-shell".into())],
                     });
                 }
+                drop(pass);
                 run_lifecycle(ctx, step, &root, &jobs).await?;
             }
-            if let Some(cache_dir) = &reuse {
-                std::fs::write(cache_dir.join("nm.key"), &key)?;
+            if let Some(cache) = reuse {
+                cache.root.write("nm.key", &key, 0o644)?;
             }
             Ok(Out::None)
         }
         Action::GoModules { .. } => {
             let text = String::from_utf8(read_app_file(&ctx.opts.app_dir, "go.sum")?).context("go.sum is not UTF-8")?;
             let sum = layerpack_gomod::parse_go_sum(&text)?;
-            let cache = layerpack_gomod::ModCache {
-                root: ctx.cache_path("gomodcache"),
-            };
+            let root = ctx.cache_path("gomodcache");
+            dirs::real_dir(&root)?;
+            let cache = layerpack_gomod::ModCache { root };
             let proxy = ctx
                 .opts
                 .env
@@ -1420,25 +1519,23 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             check_package_urls(&plan, &ctx.opts.env)?;
             let out = clean_relative(out)?.trim_end_matches('/').to_string();
             let root = ctx.work.join("bundle");
+            dirs::real_dir(&root)?;
             let app = ctx.opts.app_dir.clone();
             let r2 = root.clone();
             tokio::task::spawn_blocking(move || {
                 source::copy_tree(
                     &app,
                     &r2,
-                    &Ignore::load(&app, &["**/node_modules".to_string(), "dist".to_string()]),
-                )
+                    &Ignore::load(&app, &["**/node_modules".to_string(), "dist".to_string()])?,
+                )?;
+                source::drop_links_leaving(&r2)
             })
             .await??;
             let out_dir = root.join(&out);
             if matches!(out.as_str(), "" | ".") || symlink_on_the_way(&root, &out) {
                 bail!("output directory {out:?} must stay inside the app directory");
             }
-            match std::fs::symlink_metadata(&out_dir) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&out_dir)?,
-                Ok(_) => std::fs::remove_file(&out_dir)?,
-                Err(_) => {}
-            }
+            Dir::open(&root)?.remove_all(&out)?;
             let env = ctx
                 .opts
                 .env
@@ -1476,13 +1573,11 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 .context("Cargo.lock is not UTF-8")?;
             let lock = layerpack_cargo::parse_lock(&text)?;
             let vendor_dir = ctx.cache_path("cargo-vendor");
+            dirs::real_dir(&vendor_dir)?;
             let stats = layerpack_cargo::vendor(&ctx.fetcher, &lock, &vendor_dir).await?;
             let cargo_home = ctx.cache_path("cargo-home");
-            std::fs::create_dir_all(&cargo_home)?;
-            std::fs::write(
-                cargo_home.join("config.toml"),
-                layerpack_cargo::cargo_config(&vendor_dir),
-            )?;
+            dirs::real_dir(&cargo_home)?;
+            Dir::open(&cargo_home)?.write("config.toml", layerpack_cargo::cargo_config(&vendor_dir), 0o644)?;
             layerpack_events::log(
                 &step.id,
                 format!("{} crates, {:.1} MB", stats.crates, stats.bytes as f64 / 1e6),
@@ -1516,9 +1611,6 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
             let home = ctx.cache_path("home");
             let tmp = ctx.work.join("tmp");
-            std::fs::create_dir_all(&home)?;
-            std::fs::create_dir_all(&tmp)?;
-            std::fs::create_dir_all(ctx.work.join("out"))?;
             let mut full_env: BTreeMap<String, String> = BTreeMap::new();
             full_env.insert("PATH".into(), path.join(":"));
             full_env.insert("HOME".into(), home.to_string_lossy().into_owned());
@@ -1530,10 +1622,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             if tools.iter().any(|t| t.name == "npm:pnpm") {
                 // node_modules comes from Layerpack, so pnpm must not check or reinstall it. A file because Turborepo
                 // does not pass the variables on to its tasks.
-                let config = home.join(".config/pnpm");
-                std::fs::create_dir_all(&config)?;
-                std::fs::write(config.join("config.yaml"), "verifyDepsBeforeRun: false\n")?;
-                std::fs::write(config.join("rc"), "verify-deps-before-run=false\n")?;
+                write_pnpm_config(&home)?;
             }
             let pnpm_hoisted = ctx.src.join("node_modules/.pnpm/node_modules");
             if pnpm_hoisted.is_dir() {
@@ -1543,6 +1632,7 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 if env.get("CGO_ENABLED").map(|v| v == "0").unwrap_or(false) {
                     seed_go_cache(&go.root, &ctx.cache_path("gocache"));
                 }
+                dirs::real_dir(&ctx.cache_path("gomodcache"))?;
                 full_env.insert("GOPATH".into(), ctx.work.join("gopath").to_string_lossy().into_owned());
                 full_env.insert(
                     "GOMODCACHE".into(),
@@ -1559,7 +1649,6 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
             }
             if tools.iter().any(|t| t.name == "rust") {
                 let cargo_home = ctx.cache_path("cargo-home");
-                std::fs::create_dir_all(&cargo_home)?;
                 full_env.insert("CARGO_HOME".into(), cargo_home.to_string_lossy().into_owned());
                 full_env.insert(
                     "CARGO_TARGET_DIR".into(),
@@ -1589,24 +1678,33 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 full_env.insert(k.clone(), ctx.subst(v));
             }
             if env.contains_key("LAYERPACK_NFT_CACHE") {
-                std::fs::write(ctx.work.join("layerpack-nft-cache.js"), NFT_CACHE_HOOK)?;
+                Dir::open(&ctx.work)?.write("layerpack-nft-cache.js", NFT_CACHE_HOOK, 0o644)?;
             }
             let argv: Vec<String> = argv.iter().map(|a| ctx.subst(a)).collect();
             let goflags_vendor = argv.iter().any(|a| a == "-mod=vendor");
             if goflags_vendor {
                 full_env.remove("GOFLAGS");
             }
+            let tree = (cwd != "@app").then_some(ctx.src.as_path());
             let node_cache = ctx
                 .cache
                 .as_ref()
-                .filter(|_| {
-                    (cwd_path.starts_with(&ctx.src) || cwd_path.starts_with(&ctx.work))
-                        && cwd_path.join("package.json").exists()
-                })
-                .map(|c| c.dir.clone());
-            if let Some(c) = &node_cache {
-                restore_node_caches(c, &cwd_path);
+                .filter(|_| tree.is_some() && cwd_path.join("package.json").exists())
+                .map(|c| {
+                    let base = if cwd_path.starts_with(&c.dir) {
+                        c.dir.clone()
+                    } else {
+                        ctx.opts.home.clone()
+                    };
+                    (base, c.dir.clone())
+                });
+            if let Some((base, c)) = &node_cache {
+                restore_node_caches(base, c, &cwd_path);
             }
+            let pass = match tree {
+                Some(t) => Some(ctx.gates.enter(t, Party::Steps).await),
+                None => None,
+            };
             let res = ctx
                 .exec
                 .run(Cmd {
@@ -1615,11 +1713,14 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                     cwd: cwd_path.clone(),
                     env: full_env,
                     network: *network,
-                    writable: ctx.step_writable(),
+                    writable: ctx.step_writable(tree),
+                    readonly: vec![ctx.work.clone()],
+                    tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await;
-            if let Some(c) = &node_cache {
-                save_node_caches(c, &cwd_path);
+            drop(pass);
+            if let Some((base, c)) = &node_cache {
+                save_node_caches(base, c, &cwd_path);
             }
             res?;
             Ok(Out::None)
@@ -1710,26 +1811,15 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 full_env.insert("PATH".into(), format!("{}:{p}", extra_path.join(":")));
             }
             if *mount_app {
-                std::fs::create_dir_all(&ctx.src)?;
                 binds.push(layerpack_exec::rootfs::Bind {
                     host: ctx.src.clone(),
                     guest: "/app".into(),
                     readonly: false,
                 });
                 if let Some(c) = &ctx.cache {
-                    for (name, guest) in [
-                        ("root-cache", "/root/.cache"),
-                        ("m2", "/root/.m2"),
-                        ("gradle", "/root/.gradle"),
-                        ("nuget", "/root/.nuget"),
-                        ("hex", "/root/.hex"),
-                        ("mix", "/root/.mix"),
-                        ("image-cargo-home", "/root/.cargo"),
-                        ("image-cargo-target", "/root/.cargo-target"),
-                        ("gem-cache", "/usr/local/bundle/cache"),
-                    ] {
+                    for (name, guest) in dirs::IMAGE_CACHES.iter().copied() {
                         let host = c.dir.join(name);
-                        std::fs::create_dir_all(&host)?;
+                        dirs::real_dir(&host)?;
                         binds.push(layerpack_exec::rootfs::Bind {
                             host,
                             guest: guest.into(),
@@ -1762,6 +1852,10 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 env: full_env,
                 cwd: if *mount_app { "/app".into() } else { "/".into() },
                 network: *network,
+            };
+            let _pass = match mount_app {
+                true => Some(ctx.gates.enter(&ctx.src, Party::Steps).await),
+                false => None,
             };
             layerpack_exec::rootfs::run(spec).await?;
             Ok(Out::Upper(upper))
@@ -1823,7 +1917,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
                 .collect::<Result<_>>()?;
             let spec = &ctx.plan.image;
             if let Some((k, _)) = spec.env.iter().find(|(_, v)| v.contains("{env:")) {
-                bail!("internal error: image env {k} still holds an {{env:}} placeholder");
+                bail!(
+                    "image env {k} holds an {{env:}} placeholder: text of the app that reaches the image must not contain it"
+                );
             }
             let mut labels = BTreeMap::new();
             labels.insert("dev.layerpack.plan".to_string(), ctx.plan.hash.clone());
@@ -1863,6 +1959,9 @@ async fn run_step(ctx: &Arc<Ctx>, step: &Step) -> Result<Out> {
 }
 
 fn contained(base: &Path, path: &Path) -> Result<()> {
+    if !std::fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+        bail!("{} is not a directory, outside of the build", base.display());
+    }
     let real = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
     let root = std::fs::canonicalize(base).with_context(|| format!("resolving {}", base.display()))?;
     if !real.starts_with(&root) {
@@ -1876,14 +1975,35 @@ fn contained(base: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_work_file(bases: &[PathBuf], file: &Path) -> Result<std::fs::File> {
+    for base in bases {
+        let Ok(rel) = file.strip_prefix(base) else { continue };
+        if !std::fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        return Dir::open(base)
+            .and_then(|dir| dir.open_file(rel))
+            .with_context(|| format!("opening {}", file.display()));
+    }
+    bail!("{} is outside the build directories", file.display())
+}
+
+fn gate_tree(ctx: &Ctx, path: &Path) -> PathBuf {
+    match path.strip_prefix(&ctx.work) {
+        Ok(rel) if !path.starts_with(&ctx.src) => match rel.components().next() {
+            Some(first) => ctx.work.join(first),
+            None => ctx.work.clone(),
+        },
+        _ => ctx.src.clone(),
+    }
+}
+
 fn read_app_file(app_dir: &Path, rel: &str) -> Result<Vec<u8>> {
-    let path = app_dir.join(rel);
-    contained(app_dir, &path)?;
-    std::fs::read(&path).with_context(|| format!("reading {rel}"))
+    crate::detect::app_bytes(app_dir, rel).with_context(|| format!("reading {rel}"))
 }
 
 fn toolchain_dir(home: &Path, name: &str) -> Result<PathBuf> {
-    if name.contains(['/', '\0']) || name.starts_with('.') {
+    if name.contains(['/', '\0']) || name.starts_with('.') || name.contains("..") || name.len() > 200 {
         bail!("invalid toolchain version in {name:?}");
     }
     Ok(home.join("toolchains").join(name))
@@ -2177,12 +2297,13 @@ async fn run_lifecycle(
         .ok_or_else(|| anyhow!("install scripts need the node toolchain"))?;
     let npm_dir = node.root.join("lib/node_modules/npm");
     let home = ctx.work.join("home");
-    std::fs::create_dir_all(&home)?;
+    let tree = layerpack_store::nofollow::Root::open(root)?;
     for job in jobs {
         let pkg_dir = root.join(&job.path);
-        let version = std::fs::read(pkg_dir.join("package.json"))
+        let version = tree
+            .open_file(Path::new(&job.path).join("package.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|f| serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(f, 4 << 20)).ok())
             .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .unwrap_or_default();
         for (stage, command) in &job.commands {
@@ -2243,14 +2364,29 @@ async fn run_lifecycle(
             );
             env.insert("NODE_ENV".to_string(), "production".to_string());
             layerpack_events::log(&step.id, format!("{} {stage}: {command}", job.name));
+            let _pass = ctx.gates.enter(root, Party::Steps).await;
+            let Some(cwd) = tree
+                .resolve(&job.path)
+                .ok()
+                .filter(|real| tree.dir().is_dir(real).unwrap_or(false))
+                .map(|real| tree.path().join(real))
+            else {
+                bail!(
+                    "{stage} script of {}: {} is not a directory of the install tree any more",
+                    job.name,
+                    job.path
+                );
+            };
             ctx.exec
                 .run(Cmd {
                     step: step.id.clone(),
                     argv: vec!["/bin/sh".into(), "-c".into(), command.clone()],
-                    cwd: pkg_dir.clone(),
+                    cwd,
                     env,
                     network: true,
-                    writable: ctx.step_writable(),
+                    writable: ctx.step_writable(Some(root)),
+                    readonly: vec![ctx.work.clone()],
+                    tmp: Some(ctx.work.join("step-tmp")),
                 })
                 .await
                 .with_context(|| format!("{stage} script of {}", job.name))?;
@@ -2290,6 +2426,120 @@ async fn resolve_image(ctx: &Arc<Ctx>, image: &str) -> Result<ResolvedImage> {
         .await
 }
 
+fn repo_image(image: &str, env: &Env) -> Result<Reference> {
+    Reference::parse_untrusted(image, env.flag("ALLOW_PRIVATE_REGISTRY"))
+}
+
+async fn image_layer(
+    fetcher: &Fetcher,
+    registry: &Registry,
+    rootfs_root: &Path,
+    reference: &Reference,
+    layer: &layerpack_oci::image::Descriptor,
+) -> Result<PathBuf> {
+    if !layerpack_oci::reference::valid_digest(&layer.digest) {
+        bail!("invalid layer digest {:?} in {}", layer.digest, reference);
+    }
+    let hex = layer.digest.trim_start_matches("sha256:");
+    let dir = rootfs_root.join(hex);
+    let marker = rootfs_root.join(format!("{hex}.complete"));
+    let anonymous = reference
+        .anonymous
+        .then(|| rootfs_root.join(format!("{hex}.anonymous")));
+    let reused = {
+        let _gate = dirs::layers_gate(rootfs_root)?;
+        let reused = if marker.exists() {
+            dirs::hold_dir(&dir, libc::LOCK_SH).ok().flatten()
+        } else {
+            None
+        };
+        if reused.is_some() {
+            crate::gc::touch(&marker);
+        }
+        reused
+    };
+    let unpacked = reused.is_some();
+    if unpacked && anonymous.as_ref().is_none_or(|pulled| pulled.exists()) {
+        return Ok(dir);
+    }
+    let (url, headers) = registry.blob_location(reference, &layer.digest).await?;
+    let staged = staging(&dir);
+    let expected = layerpack_store::Integrity::parse_oci(&layer.digest)?;
+    let (media_type, into) = (layer.media_type.clone(), staged.clone());
+    let unpack = move |r: &mut dyn std::io::Read| -> Result<u64> {
+        if unpacked {
+            return Ok(std::io::copy(r, &mut std::io::sink())?);
+        }
+        let reader: Box<dyn std::io::Read + '_> = if media_type.contains("zstd") {
+            Box::new(zstd::stream::read::Decoder::new(r)?)
+        } else if media_type.contains("gzip") {
+            Box::new(flate2::read::MultiGzDecoder::new(r))
+        } else {
+            Box::new(std::io::Read::take(r, u64::MAX))
+        };
+        layerpack_oci::unpack::unpack_for_overlay(reader, &into)
+    };
+    let held = if unpacked {
+        None
+    } else {
+        Some(dirs::create_locked(&staged)?)
+    };
+    let downloaded = if anonymous.is_some() {
+        fetcher
+            .stream_verified(&layer.digest, &url, &headers, expected, unpack)
+            .await
+            .map(|_| None)
+    } else {
+        let kept = fetcher.store().get(&expected).is_some();
+        fetcher
+            .blob_streaming(&layer.digest, &url, &headers, Some(expected), unpack)
+            .await
+            .map(|(_, stored)| (!kept).then_some(stored))
+    };
+    let downloaded = match downloaded {
+        Ok(blob) => blob,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+    };
+    let gate = match dirs::layers_gate(rootfs_root) {
+        Ok(gate) => gate,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+    };
+    if !unpacked {
+        if !marker.exists()
+            && let Ok(Some(_half_removed)) = dirs::lock_dir(&dir)
+        {
+            let stale = PathBuf::from(format!("{}.stale", staged.display()));
+            if std::fs::rename(&dir, &stale).is_ok() {
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(stale);
+                });
+            }
+        }
+        if std::fs::rename(&staged, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+    }
+    if !dir.is_dir() {
+        bail!("could not place image layer {} at {}", layer.digest, dir.display());
+    }
+    std::fs::write(&marker, "")?;
+    if let Some(pulled) = anonymous {
+        std::fs::write(pulled, "")?;
+    }
+    drop((held, reused, gate));
+    if let Some(blob) = downloaded {
+        let _ = std::fs::remove_file(&blob.path);
+        let _ = std::fs::remove_file(blob.path.with_extension("sha256"));
+    }
+    Ok(dir)
+}
+
 async fn image_rootfs(ctx: &Arc<Ctx>, image: &str) -> Result<(Vec<PathBuf>, BTreeMap<String, String>)> {
     resolved_rootfs(ctx, &resolve_image(ctx, image).await?).await
 }
@@ -2308,55 +2558,11 @@ async fn resolved_rootfs(ctx: &Arc<Ctx>, resolved: &ResolvedImage) -> Result<(Ve
             }
         }
     }
-    let futs = resolved.manifest.layers.iter().map(|d| {
+    let rootfs_root = rootfs_root(&ctx.opts.home)?;
+    let futs = resolved.manifest.layers.iter().map(|layer| {
         let ctx = ctx.clone();
-        let reference = resolved.reference.clone();
-        let d = d.clone();
-        async move {
-            if !layerpack_oci::reference::valid_digest(&d.digest) {
-                bail!("invalid layer digest {:?} in {}", d.digest, reference);
-            }
-            let hex = d.digest.trim_start_matches("sha256:").to_string();
-            let rootfs_root = std::env::var("LAYERPACK_ROOTFS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| ctx.opts.home.join("rootfs"));
-            std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
-                .create(&rootfs_root)?;
-            let dir = rootfs_root.join(&hex);
-            let marker = rootfs_root.join(format!("{hex}.complete"));
-            if marker.exists() {
-                crate::gc::touch(&marker);
-                return Ok::<PathBuf, anyhow::Error>(dir);
-            }
-            let staged = staging(&dir);
-            let (url, headers) = ctx.registry.blob_location(&reference, &d.digest).await?;
-            let expected = layerpack_store::Integrity::parse_oci(&d.digest)?;
-            let mt = d.media_type.clone();
-            let dir2 = staged.clone();
-            let (_, stored) = ctx
-                .fetcher
-                .blob_streaming(&d.digest, &url, &headers, Some(expected), move |r| {
-                    let reader: Box<dyn std::io::Read + '_> = if mt.contains("zstd") {
-                        Box::new(zstd::stream::read::Decoder::new(r)?)
-                    } else if mt.contains("gzip") {
-                        Box::new(flate2::read::MultiGzDecoder::new(r))
-                    } else {
-                        Box::new(std::io::Read::take(r, u64::MAX))
-                    };
-                    layerpack_oci::unpack::unpack_for_overlay(reader, &dir2)
-                })
-                .await?;
-            if std::fs::rename(&staged, &dir).is_err() {
-                let _ = std::fs::remove_dir_all(&staged);
-            }
-            if !dir.is_dir() {
-                bail!("could not place image layer {} at {}", d.digest, dir.display());
-            }
-            std::fs::write(&marker, "")?;
-            let _ = std::fs::remove_file(&stored.path);
-            let _ = std::fs::remove_file(stored.path.with_extension("sha256"));
-            Ok(dir)
-        }
+        let rootfs_root = rootfs_root.clone();
+        async move { image_layer(&ctx.fetcher, &ctx.registry, &rootfs_root, &resolved.reference, layer).await }
     });
     let dirs = futures::future::try_join_all(futs).await?;
     Ok((dirs, env))
@@ -2378,6 +2584,32 @@ fn npm_lock_out_of_sync(app_dir: &Path, root: Option<&serde_json::Value>) -> boo
         })
 }
 
+fn write_pnpm_config(home: &Path) -> Result<()> {
+    let config = Dir::open(home)
+        .and_then(|h| h.create_dir_all(".config/pnpm"))
+        .with_context(|| format!("{}/.config/pnpm must be a directory", home.display()))?;
+    config.write("config.yaml", "verifyDepsBeforeRun: false\n", 0o644)?;
+    config.write("rc", "verify-deps-before-run=false\n", 0o644)?;
+    Ok(())
+}
+
+fn rootfs_path(home: &Path) -> PathBuf {
+    std::env::var_os("LAYERPACK_ROOTFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("rootfs"))
+}
+
+fn rootfs_root(home: &Path) -> Result<PathBuf> {
+    canonical_rootfs(rootfs_path(home))
+}
+
+fn canonical_rootfs(root: PathBuf) -> Result<PathBuf> {
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&root)
+        .with_context(|| format!("creating {}", root.display()))?;
+    std::fs::canonicalize(&root).with_context(|| format!("resolving {}", root.display()))
+}
+
 fn with_config_excludes(ctx: &Ctx, base: &[String]) -> Vec<String> {
     let mut out = base.to_vec();
     if let Some(extra) = ctx.opts.env.vars.get("LAYERPACK_EXCLUDE") {
@@ -2386,7 +2618,7 @@ fn with_config_excludes(ctx: &Ctx, base: &[String]) -> Vec<String> {
     out
 }
 
-fn staging(dest: &Path) -> PathBuf {
+pub(crate) fn staging(dest: &Path) -> PathBuf {
     use std::hash::{BuildHasher, Hasher};
     let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
     let name = dest
@@ -2398,7 +2630,7 @@ fn staging(dest: &Path) -> PathBuf {
 
 const GO_STD_CACHE: &str = ".layerpack-std-cgo0";
 
-async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<()> {
+async fn precompile_go_std(step: &Step, root: &Path) -> Result<()> {
     let done = root.join(GO_STD_CACHE).join(".complete");
     if done.exists() {
         return Ok(());
@@ -2406,22 +2638,13 @@ async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<(
     let staged = staging(&root.join(GO_STD_CACHE));
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(&staged)?;
-    let home = ctx.work.join("prewarm-home");
+    let home = PathBuf::from(format!("{}.home", staged.display()));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home)?;
     let started = Instant::now();
-    let out = tokio::process::Command::new(root.join("bin/go"))
-        .args(["build", "-trimpath", "std"])
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
-        .env("HOME", &home)
-        .env("GOCACHE", &staged)
-        .env("GOROOT", root)
-        .env("CGO_ENABLED", "0")
-        .env("GOTOOLCHAIN", "local")
-        .env("GOFLAGS", "")
-        .current_dir(&home)
-        .output()
-        .await?;
+    let out = go_std_build(root, &home, &staged).output().await;
+    let _ = std::fs::remove_dir_all(&home);
+    let out = out?;
     if !out.status.success() {
         bail!(
             "precompiling the Go standard library failed: {}",
@@ -2442,6 +2665,74 @@ async fn precompile_go_std(ctx: &Arc<Ctx>, step: &Step, root: &Path) -> Result<(
     Ok(())
 }
 
+const PASSED_TO_HELPERS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn helper(program: &Path, cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+fn uv_python_install(
+    uv: &Path,
+    install_dir: &Path,
+    spec: &str,
+    cache: &Path,
+    neutral: &Path,
+) -> tokio::process::Command {
+    let mut cmd = helper(uv, neutral);
+    cmd.args(["--no-config", "python", "install", "--install-dir"])
+        .arg(install_dir);
+    if !spec.is_empty() {
+        cmd.arg("--").arg(spec);
+    }
+    for name in PASSED_TO_HELPERS.iter().chain(&["UV_PYTHON_INSTALL_MIRROR"]) {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd.env("HOME", neutral)
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_CACHE_DIR", cache)
+        .env("UV_PYTHON_BIN_DIR", install_dir.join(".bin"));
+    cmd
+}
+
+fn python_version_probe(python_root: &Path) -> tokio::process::Command {
+    let mut cmd = helper(&python_root.join("bin/python3"), python_root);
+    cmd.args(["-I", "-c", "import platform; print(platform.python_version())"]);
+    cmd
+}
+
+fn go_std_build(go_root: &Path, home: &Path, gocache: &Path) -> tokio::process::Command {
+    let mut cmd = helper(&go_root.join("bin/go"), home);
+    cmd.args(["build", "-trimpath", "std"])
+        .env("PATH", format!("{}:/usr/bin:/bin", go_root.join("bin").display()))
+        .env("HOME", home)
+        .env("GOENV", "off")
+        .env("GOCACHE", gocache)
+        .env("GOROOT", go_root)
+        .env("CGO_ENABLED", "0")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOFLAGS", "");
+    cmd
+}
+
 fn seed_go_cache(go_root: &Path, gocache: &Path) {
     let std_cache = go_root.join(GO_STD_CACHE);
     if !std_cache.join(".complete").exists() {
@@ -2453,8 +2744,11 @@ fn seed_go_cache(go_root: &Path, gocache: &Path) {
     if !empty {
         return;
     }
+    let staged = staging(gocache);
     let ig = crate::ignore::Ignore::new(&[".complete".to_string()]);
-    let _ = source::copy_tree(&std_cache, gocache, &ig);
+    if source::copy_tree(&std_cache, &staged, &ig).is_err() || std::fs::rename(&staged, gocache).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+    }
 }
 
 fn publish(staged: &Path, dest: &Path) -> Result<()> {
@@ -2656,11 +2950,38 @@ async fn write_oci_layout(
 
 const NFT_CACHE_HOOK: &str = include_str!("nft-cache.js");
 
+fn manifests_hash(root: &serde_json::Value, workspaces: &[(String, serde_json::Value)]) -> String {
+    let mut text = root.to_string();
+    for (dir, manifest) in workspaces {
+        text.push('\0');
+        text.push_str(dir);
+        text.push('\0');
+        text.push_str(&manifest.to_string());
+    }
+    layerpack_store::sha256_bytes(text.as_bytes()).hex()
+}
+
+fn nm_reuse_key(step_hash: &str, versions: &[String], unlocked: Option<&str>) -> String {
+    let key = format!("{} {step_hash} {}", env!("CARGO_PKG_VERSION"), versions.join(" "));
+    match unlocked {
+        Some(manifests) => format!("{key} manifests:{manifests}"),
+        None => key,
+    }
+}
+
+fn shared_layer(from: &LayerFrom, deps: &[Out]) -> bool {
+    let unlocked = deps
+        .iter()
+        .any(|o| matches!(o, Out::Npm(state) if state.unlocked.is_some()));
+    match from {
+        LayerFrom::NodeModules { .. } => !unlocked,
+        LayerFrom::Tool { .. } | LayerFrom::ToolTree { .. } | LayerFrom::Inline { .. } => true,
+        _ => false,
+    }
+}
+
 fn layer_cache_key(ctx: &Arc<Ctx>, step: &Step, from: &LayerFrom) -> Option<String> {
-    if !matches!(
-        from,
-        LayerFrom::Tool { .. } | LayerFrom::ToolTree { .. } | LayerFrom::NodeModules { .. } | LayerFrom::Inline { .. }
-    ) {
+    if !shared_layer(from, &ctx.dep_outputs(step)) {
         return None;
     }
     let mut versions: Vec<String> = ctx
@@ -2743,17 +3064,50 @@ async fn load_system_layer(ctx: &Arc<Ctx>, id: &str, key: &str) -> Option<Layer>
         return None;
     }
     let mut layer = layer_from_json(&v, PathBuf::new())?;
-    let (store, digest) = (ctx.store.clone(), layer.digest.clone());
+    layer.comment = id.to_string();
+    let store = ctx.store.clone();
     let blob = dir.join(format!("system-{id}.blob"));
-    let stored = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+    let checked = tokio::task::spawn_blocking(move || -> Result<Layer> {
         let mut file = open_in_cache(&blob)?;
         // The store checks the digest while it takes the file.
-        Ok(store.put_reader("system layer", &mut file, Some(digest))?.path)
+        layer.path = store
+            .put_reader("system layer", &mut file, Some(layer.digest.clone()))?
+            .path;
+        check_kept_layer(&layer)?;
+        Ok(layer)
     })
     .await
     .ok()?;
-    layer.path = stored.ok()?;
-    Some(layer)
+    match checked {
+        Ok(layer) => Some(layer),
+        Err(e) => {
+            layerpack_events::log(id, format!("not reusing the layer of the previous build: {e:#}"));
+            None
+        }
+    }
+}
+
+fn check_kept_layer(layer: &Layer) -> Result<()> {
+    use layerpack_oci::layer::{MT_OCI_LAYER_GZIP, MT_OCI_LAYER_TAR, MT_OCI_LAYER_ZSTD};
+    let file = std::fs::File::open(&layer.path)?;
+    if file.metadata()?.len() != layer.size {
+        bail!("its size is not the recorded one");
+    }
+    let file = std::io::BufReader::with_capacity(1 << 20, file);
+    let plain: Box<dyn std::io::Read> = match layer.media_type.as_str() {
+        MT_OCI_LAYER_ZSTD => Box::new(zstd::stream::read::Decoder::new(file)?),
+        MT_OCI_LAYER_GZIP => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        MT_OCI_LAYER_TAR => Box::new(file),
+        other => bail!("unknown layer type {other:?}"),
+    };
+    let mut hashed = layerpack_store::HashingReader::new(plain, layerpack_store::Algo::Sha256);
+    layerpack_oci::layer::verify_unique_paths(MT_OCI_LAYER_TAR, &mut hashed)?;
+    std::io::copy(&mut hashed, &mut std::io::sink())?;
+    let (diff_id, size, _) = hashed.finish();
+    if diff_id != layer.diff_id || size != layer.uncompressed_size {
+        bail!("its content is not the recorded one");
+    }
+    Ok(())
 }
 
 fn save_system_layer(ctx: &Ctx, id: &str, key: &str, layer: &Layer) {
@@ -2841,7 +3195,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             let app = ctx.opts.app_dir.clone();
             let ex = with_config_excludes(ctx, exclude);
             tokio::task::spawn_blocking(move || {
-                let ig = Ignore::load(&app, &ex);
+                let ig = Ignore::load(&app, &ex)?;
                 source::dir_layer(&store, &app, &ig, &dest, &comment, opts)
             })
             .await?
@@ -2867,12 +3221,13 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             } else {
                 (ctx.src.clone(), ctx.src.join(clean_relative(path)?))
             };
+            let pass = ctx.gates.enter(&gate_tree(ctx, &root), Party::Layerpack).await;
             if !root.exists() {
                 bail!("build output {} does not exist", root.display());
             }
             contained(&base, &root)?;
             let ex = exclude.clone();
-            tokio::task::spawn_blocking(move || {
+            pass.hold(move || {
                 let ig = Ignore::new(&ex);
                 source::dir_layer(&store, &root, &ig, &dest, &comment, opts)
             })
@@ -2881,7 +3236,10 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
         LayerFrom::Paths { items } => {
             let src = ctx.src.clone();
             let items = items.clone();
-            tokio::task::spawn_blocking(move || {
+            let pass = ctx.gates.enter(&ctx.src, Party::Layerpack).await;
+            pass.hold(move || {
+                let tree = layerpack_store::nofollow::Root::open(&src)
+                    .with_context(|| format!("opening {}", src.display()))?;
                 let mut b = layer::LayerBuilder::new(&store, &comment, opts)?;
                 let mut head = TarWriter::new(Vec::new());
                 for d in source::ancestors(&dest) {
@@ -2889,11 +3247,14 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                 }
                 std::io::Write::write_all(&mut b, head.get_mut())?;
                 for (from, to) in &items {
-                    let root = src.join(clean_relative(from)?);
-                    if !root.exists() {
+                    let from = clean_relative(from)?;
+                    if !src.join(from).exists() {
                         continue;
                     }
-                    contained(&src, &root)?;
+                    let inside = tree
+                        .resolve(from)
+                        .with_context(|| format!("{from} must stay inside the build directory"))?;
+                    let root = src.join(&inside);
                     if root.is_file() {
                         let prefix = if dest.is_empty() {
                             to.clone()
@@ -2911,7 +3272,10 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                         {
                             tw.dir(&d, 0o755)?;
                         }
-                        let mut f = std::fs::File::open(&root)?;
+                        let mut f = tree
+                            .dir()
+                            .open_file(&inside)
+                            .with_context(|| format!("opening {}", root.display()))?;
                         let meta = f.metadata()?;
                         use std::os::unix::fs::PermissionsExt;
                         tw.file_reader(
@@ -2954,9 +3318,7 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             if let Some(c) = &ctx.cache {
                 bases.push(c.dir.clone());
             }
-            if !bases.iter().any(|b| contained(b, &file).is_ok()) {
-                bail!("{} is outside the build directories", file.display());
-            }
+            let mut f = open_work_file(&bases, &file)?;
             let mode = *mode;
             tokio::task::spawn_blocking(move || {
                 let mut tw = TarWriter::new(layer::LayerBuilder::new(&store, &comment, opts)?);
@@ -2967,7 +3329,6 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
                 for d in source::ancestors(&parent) {
                     tw.dir(&d, 0o755)?;
                 }
-                let mut f = std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
                 let size = f.metadata()?.len();
                 tw.file_reader(&dest, mode, size, &mut f)?;
                 tw.into_inner().finish()
@@ -3098,7 +3459,9 @@ async fn build_layer(ctx: &Arc<Ctx>, step: &Step, dest: &str, from: &LayerFrom) 
             .await?
         }
         LayerFrom::Image { image, include } => {
-            let (layers, _) = image_rootfs(ctx, image).await?;
+            let named = repo_image(image, &ctx.opts.env)?;
+            let resolved = ctx.registry.resolve(&named, &ctx.opts.platform).await?;
+            let (layers, _) = resolved_rootfs(ctx, &resolved).await?;
             let include = include.clone();
             let image = image.clone();
             tokio::task::spawn_blocking(move || {
@@ -3255,6 +3618,8 @@ mod tests {
         assert!(check_fetch_url("GOPROXY", "https://[::ffff:169.254.169.254]/").is_err());
         assert!(check_fetch_url("GOPROXY", "http://proxy.example.com").is_err());
         assert!(check_fetch_url("GOPROXY", "https://proxy.golang.org").is_ok());
+        assert!(check_fetch_url("GOPROXY", "https://localhost./").is_err());
+        assert!(check_fetch_url("GOPROXY", "https://proxy.internal.:8443/").is_err());
     }
 
     #[test]
@@ -3334,17 +3699,1166 @@ mod tests {
     #[test]
     fn node_modules_restore_stays_inside_src() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cache, src) = (tmp.path().join("cache"), tmp.path().join("src"));
-        std::fs::create_dir_all(cache.join("nm-prev/0")).unwrap();
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(cache.join("nm-prev/.key"), "k").unwrap();
-        std::fs::write(cache.join("nm-prev/.list"), "0\t../escape/node_modules").unwrap();
-        assert!(!restore_node_modules(&cache, &src, "k"));
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir_all(dir.join("nm-prev/0")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let cache = Dir::open(&dir).unwrap();
+        std::fs::write(dir.join("nm-prev/.key"), "k").unwrap();
+        std::fs::write(dir.join("nm-prev/.list"), "0\t../escape/node_modules").unwrap();
+        assert!(!restore_node_modules(&cache, "k"));
         assert!(!tmp.path().join("escape").exists());
-        std::os::unix::fs::symlink(tmp.path(), src.join("pkg")).unwrap();
-        std::fs::write(cache.join("nm-prev/.list"), "0\tpkg/node_modules").unwrap();
-        assert!(!restore_node_modules(&cache, &src, "k"));
+        std::os::unix::fs::symlink(tmp.path(), dir.join("src/pkg")).unwrap();
+        std::fs::write(dir.join("nm-prev/.list"), "0\tpkg/node_modules").unwrap();
+        assert!(!restore_node_modules(&cache, "k"));
         assert!(!tmp.path().join("node_modules").exists());
+        std::fs::write(dir.join("nm-prev/.list"), "0\tweb/node_modules").unwrap();
+        assert!(restore_node_modules(&cache, "k"));
+        assert!(dir.join("src/web/node_modules").is_dir());
+        assert!(!dir.join("nm-prev").exists());
+    }
+
+    #[test]
+    fn the_node_modules_list_cannot_name_a_path_outside_the_stash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("keys")).unwrap();
+        for index in [
+            outside.to_str().unwrap().to_string(),
+            "../../outside".to_string(),
+            "0/../../../outside".to_string(),
+            "link".to_string(),
+            "1".to_string(),
+            "2".to_string(),
+            String::new(),
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("nm-prev/0")).unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("nm-prev/link")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("nm-prev/1")).unwrap();
+            std::fs::write(dir.join("nm-prev/2"), "a file").unwrap();
+            std::fs::write(dir.join("nm-prev/.key"), "k").unwrap();
+            std::fs::write(dir.join("nm-prev/.list"), format!("{index}\tnode_modules")).unwrap();
+            assert!(!restore_node_modules(&Dir::open(&dir).unwrap(), "k"), "{index:?}");
+            assert!(outside.join("keys").is_dir(), "{index:?}");
+            assert!(!dir.join("src/node_modules").exists(), "{index:?}");
+        }
+    }
+
+    #[test]
+    fn folders_with_control_characters_are_not_stashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir_all(dir.join("src/web/node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("src/a\n/root/.docker\tx/node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("src/b\tc/node_modules")).unwrap();
+        assert_eq!(find_node_modules(&dir.join("src")), ["web/node_modules"]);
+        std::fs::write(dir.join("nm.key"), "k").unwrap();
+        let cache = Dir::open(&dir).unwrap();
+        stash_node_modules(&cache, &dir.join("src"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nm-prev/.list")).unwrap(),
+            "0\tweb/node_modules"
+        );
+        assert!(dir.join("nm-prev/0").is_dir());
+        assert!(!dir.join("nm.key").exists());
+    }
+
+    type Seen = Arc<Mutex<Vec<Cmd>>>;
+
+    struct Recorder {
+        seen: Seen,
+        during: Box<dyn Fn(&Cmd) + Send + Sync>,
+    }
+
+    impl Recorder {
+        fn new(during: impl Fn(&Cmd) + Send + Sync + 'static) -> (Arc<Self>, Seen) {
+            let seen = Seen::default();
+            let exec = Recorder {
+                seen: seen.clone(),
+                during: Box::new(during),
+            };
+            (Arc::new(exec), seen)
+        }
+    }
+
+    impl Executor for Recorder {
+        fn name(&self) -> &'static str {
+            "recorder"
+        }
+        fn hermetic(&self) -> bool {
+            true
+        }
+        fn run(&self, cmd: Cmd) -> BoxFuture<'_, Result<layerpack_exec::Output>> {
+            Box::pin(async move {
+                (self.during)(&cmd);
+                self.seen.lock().unwrap().push(cmd);
+                Ok(layerpack_exec::Output { tail: vec![] })
+            })
+        }
+    }
+
+    fn test_options(app: &Path, home: &Path, cache_key: Option<&str>) -> BuildOptions {
+        let mut env = Env::default();
+        match cache_key {
+            Some(key) => env.vars.insert("LAYERPACK_CACHE_KEY".into(), key.into()),
+            None => env.vars.insert("LAYERPACK_NO_CACHE".into(), "1".into()),
+        };
+        BuildOptions {
+            app_dir: app.to_path_buf(),
+            home: home.to_path_buf(),
+            target: None,
+            env,
+            layer: LayerOptions::default(),
+            mirrors: vec![],
+            concurrency: 2,
+            keep_work: true,
+            platform: layerpack_oci::image::host_platform(),
+            oci_out: None,
+        }
+    }
+
+    fn kept_work(home: &Path, plan: &Plan) -> PathBuf {
+        let mut kept: Vec<PathBuf> = std::fs::read_dir(home.join("work"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let work = kept.remove(0);
+        let name = work.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{}-", &plan.hash[..12])), "{name}");
+        work
+    }
+
+    fn run_in(cwd: &str) -> Action {
+        Action::Run {
+            argv: vec!["true".into()],
+            env: BTreeMap::new(),
+            network: false,
+            cwd: cwd.into(),
+        }
+    }
+
+    fn test_ctx(app: &Path, home: &Path, exec: Arc<dyn Executor>) -> Arc<Ctx> {
+        let opts = test_options(app, home, None);
+        let store = Arc::new(Store::open(home.join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = Arc::new(make_registry(fetcher.client().clone(), &[]));
+        let work = home.join("work/build");
+        let node = home.join("toolchains/node");
+        for dir in [&work.join("src"), &work.join("home"), &node.join("bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let tool = Out::Tool(Installed {
+            name: "node".into(),
+            version: "22.1.0".into(),
+            bin_dir: node.join("bin"),
+            root: node,
+            archive: None,
+        });
+        Arc::new(Ctx {
+            cache: None,
+            opts,
+            plan: crate::plan::PlanBuilder::new("t", "test").finish(),
+            src: work.join("src"),
+            step_dirs: vec![work.join("home")],
+            work,
+            store,
+            fetcher,
+            registry,
+            exec,
+            out: Mutex::new(HashMap::from([("node".to_string(), tool)])),
+            base_copy: Mutex::new(None),
+            late: Mutex::new(HashMap::new()),
+            system_layers: Mutex::new(HashMap::new()),
+            gates: Gates::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_install_script_does_not_start_in_a_package_directory_swapped_for_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let targets = [
+            base.join("var-tmp/secrets"),
+            base.join("masked/inner"),
+            home.join("cache/apps/other/home"),
+        ];
+        for target in &targets {
+            std::fs::create_dir_all(target).unwrap();
+            let link_to = target.clone();
+            let (exec, seen) = Recorder::new(move |cmd| {
+                if cmd.env["npm_lifecycle_event"] == "preinstall" {
+                    std::fs::rename(&cmd.cwd, cmd.cwd.with_extension("real")).unwrap();
+                    std::os::unix::fs::symlink(&link_to, &cmd.cwd).unwrap();
+                }
+            });
+            let ctx = test_ctx(&app, &home, exec);
+            let pkg = ctx.src.join("vendor/xnode_modules/b");
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+            let mut b = crate::plan::PlanBuilder::new("t", "test");
+            b.step("install", "install", run_in("."), &[]);
+            let step = b.finish().steps.remove(0);
+            let job = |commands: &[&str]| layerpack_npm::scripts::ScriptJob {
+                path: "vendor/xnode_modules/b".into(),
+                name: "b".into(),
+                commands: commands.iter().map(|c| (c.to_string(), "true".to_string())).collect(),
+            };
+            let err = run_lifecycle(&ctx, &step, &ctx.src, &[job(&["preinstall", "postinstall"])])
+                .await
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("postinstall script of b") && text.contains("not a directory of the install tree"),
+                "{text}"
+            );
+            assert_eq!(crate::errors::classify(&err), crate::errors::ErrorClass::User);
+            let ran: Vec<String> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.env["npm_lifecycle_event"].clone())
+                .collect();
+            assert_eq!(ran, ["preinstall"]);
+            std::fs::remove_file(&pkg).unwrap();
+            std::fs::rename(pkg.with_extension("real"), &pkg).unwrap();
+            let parent = pkg.parent().unwrap();
+            std::fs::rename(parent, parent.with_extension("real")).unwrap();
+            std::os::unix::fs::symlink(parent.with_extension("real"), parent).unwrap();
+            run_lifecycle(&ctx, &step, &ctx.src, &[job(&["install"])])
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.lock().unwrap().last().unwrap().cwd,
+                parent.with_extension("real").join("b")
+            );
+            std::fs::remove_file(parent).unwrap();
+            std::os::unix::fs::symlink(target.parent().unwrap(), parent).unwrap();
+            let name = target.file_name().unwrap().to_str().unwrap();
+            let through = layerpack_npm::scripts::ScriptJob {
+                path: format!("vendor/xnode_modules/{name}"),
+                ..job(&["install"])
+            };
+            assert!(run_lifecycle(&ctx, &step, &ctx.src, &[through]).await.is_err());
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            std::fs::remove_file(parent).unwrap();
+            std::fs::remove_dir_all(parent.with_extension("real")).unwrap();
+        }
+    }
+
+    fn answering(response: &'static str) -> (u16, Arc<Mutex<usize>>) {
+        answering_after(response, || {})
+    }
+
+    fn answering_after(response: &'static str, before: impl Fn() + Send + 'static) -> (u16, Arc<Mutex<usize>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                *count.lock().unwrap() += 1;
+                before();
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, asked)
+    }
+
+    fn layer_with(name: &str, text: &str) -> (layerpack_oci::image::Descriptor, &'static str, String) {
+        let mut tar = layerpack_oci::tar::TarWriter::new(Vec::new());
+        tar.file_bytes(name, 0o644, text.as_bytes()).unwrap();
+        let body = String::from_utf8(tar.finish().unwrap()).unwrap();
+        let layer = layerpack_oci::image::Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: layerpack_store::sha256_bytes(body.as_bytes()).to_oci(),
+            size: body.len() as u64,
+            platform: None,
+            annotations: None,
+            artifact_type: None,
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        (layer, Box::leak(response.into_boxed_str()), body)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repo_named_image_gets_only_the_layers_its_own_pull_downloaded() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (private, private_response, _) = layer_with("secret.txt", "of the operator's image");
+        let (stored, _, stored_body) = layer_with("cached.txt", "a layer another build keeps in the store");
+        let (public, public_response, _) = layer_with("public.txt", "anyone can pull this");
+        let (has_private, asked_private) = answering(private_response);
+        let (has_public, asked_public) = answering(public_response);
+        let (claims, asked_claims) = answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let named = |port: u16| Reference::parse_untrusted(&format!("localhost:{port}/team/app:1"), true).unwrap();
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let hex = |layer: &layerpack_oci::image::Descriptor| layer.digest.trim_start_matches("sha256:").to_string();
+
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("secret.txt")).unwrap(),
+            "of the operator's image"
+        );
+        assert!(!rootfs.join(format!("{}.anonymous", hex(&private))).exists());
+        let asked = *asked_private.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert_eq!(
+            *asked_private.lock().unwrap(),
+            asked,
+            "an unpacked layer was asked for again"
+        );
+
+        let taken = image_layer(&fetcher, &registry, &rootfs, &named(claims), &private).await;
+        assert!(taken.is_err(), "reused a layer that the named registry never served");
+        assert!(*asked_claims.lock().unwrap() >= 2);
+        assert!(dir.join("secret.txt").is_file());
+
+        let kept = store.put_bytes("cached", stored_body.as_bytes(), None).unwrap();
+        assert_eq!(kept.integrity.to_oci(), stored.digest);
+        let taken = image_layer(&fetcher, &registry, &rootfs, &named(claims), &stored).await;
+        assert!(taken.is_err(), "served a blob of the store without a download");
+        assert!(kept.path.is_file());
+        assert!(!rootfs.join(hex(&stored)).exists());
+        image_layer(&fetcher, &registry, &rootfs, &operator(claims), &stored)
+            .await
+            .unwrap();
+        assert!(
+            kept.path.is_file(),
+            "deleted a blob that was in the store before the pull"
+        );
+        assert!(rootfs.join(hex(&stored)).join("cached.txt").is_file());
+
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_public), &public)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public.txt")).unwrap(),
+            "anyone can pull this"
+        );
+        assert!(rootfs.join(format!("{}.anonymous", hex(&public))).is_file());
+        assert!(
+            store
+                .get(&layerpack_store::Integrity::parse_oci(&public.digest).unwrap())
+                .is_none()
+        );
+        let asked = *asked_public.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &named(claims), &public)
+            .await
+            .unwrap();
+        assert_eq!(*asked_public.lock().unwrap(), asked);
+
+        let asked = *asked_private.lock().unwrap();
+        image_layer(&fetcher, &registry, &rootfs, &named(has_private), &private)
+            .await
+            .unwrap();
+        assert!(
+            *asked_private.lock().unwrap() > asked,
+            "the named registry was not asked for the bytes"
+        );
+        assert!(rootfs.join(format!("{}.anonymous", hex(&private))).is_file());
+        assert!(dir.parent().unwrap().join(hex(&private)).join("secret.txt").is_file());
+        let leftovers = std::fs::read_dir(&rootfs)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".staging-"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    struct LooksForTheRootfs {
+        rootfs: PathBuf,
+        there: Mutex<Option<bool>>,
+    }
+
+    impl Executor for LooksForTheRootfs {
+        fn name(&self) -> &'static str {
+            "looks-for-the-rootfs"
+        }
+        fn hermetic(&self) -> bool {
+            true
+        }
+        fn run(&self, _cmd: Cmd) -> BoxFuture<'_, Result<layerpack_exec::Output>> {
+            Box::pin(async { Ok(layerpack_exec::Output { tail: vec![] }) })
+        }
+        fn warnings(&self) -> Vec<String> {
+            *self.there.lock().unwrap() = Some(self.rootfs.is_dir());
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rootfs_folder_exists_before_the_missing_masks_are_looked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.go"), "package main").unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let exec = Arc::new(LooksForTheRootfs {
+            rootfs: rootfs_path(&home),
+            there: Mutex::new(None),
+        });
+        execute(b.finish(), test_options(&app, &home, None), exec.clone())
+            .await
+            .unwrap();
+        assert_eq!(*exec.there.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_counts_as_unpacked_only_with_its_marker_and_its_folder() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (private, private_response, _) = layer_with("secret.txt", "of the operator's image");
+        let (public, public_response, _) = layer_with("public.txt", "anyone can pull this");
+        let named = |port: u16| Reference::parse_untrusted(&format!("localhost:{port}/team/app:1"), true).unwrap();
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let file = |layer: &layerpack_oci::image::Descriptor, suffix: &str| {
+            rootfs.join(format!("{}{suffix}", layer.digest.trim_start_matches("sha256:")))
+        };
+        let age = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap().elapsed().unwrap();
+
+        let (has_private, _) = answering(private_response);
+        let (has_public, _) = answering(public_response);
+        std::fs::write(file(&public, ".complete"), "").unwrap();
+        std::fs::write(file(&public, ".anonymous"), "").unwrap();
+        std::fs::write(file(&private, ".complete"), "").unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_public), &public)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public.txt")).unwrap(),
+            "anyone can pull this",
+            "markers without a folder were taken for an unpacked layer"
+        );
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(has_private), &private)
+            .await
+            .unwrap();
+        assert!(dir.join("secret.txt").is_file());
+
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let complete = file(&private, ".complete");
+        std::fs::File::options()
+            .write(true)
+            .open(&complete)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let (first, marker) = (seen.clone(), complete.clone());
+        let (verifies, _) = answering_after(private_response, move || {
+            first.lock().unwrap().get_or_insert_with(|| age(&marker));
+        });
+        image_layer(&fetcher, &registry, &rootfs, &named(verifies), &private)
+            .await
+            .unwrap();
+        let during = seen.lock().unwrap().unwrap();
+        assert!(
+            during < std::time::Duration::from_secs(3600),
+            "the marker was {during:?} old while its layer was being verified"
+        );
+        assert!(file(&private, ".anonymous").is_file() && dir.join("secret.txt").is_file());
+
+        std::fs::remove_file(file(&private, ".anonymous")).unwrap();
+        let collected = [complete.clone(), file(&private, ".anonymous"), dir.clone()];
+        let (collects, _) = answering_after(private_response, move || {
+            let _ = std::fs::remove_file(&collected[0]);
+            let _ = std::fs::remove_file(&collected[1]);
+            let _ = std::fs::remove_dir_all(&collected[2]);
+        });
+        let pulled = image_layer(&fetcher, &registry, &rootfs, &named(collects), &private).await;
+        assert!(pulled.is_err(), "a layer whose folder was collected was returned");
+        assert!(
+            !complete.exists() && !file(&private, ".anonymous").exists() && !dir.exists(),
+            "markers were written back for a layer without a folder"
+        );
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 3);
+        let dir = image_layer(&fetcher, &registry, &rootfs, &named(has_private), &private)
+            .await
+            .unwrap();
+        assert!(dir.join("secret.txt").is_file() && file(&private, ".anonymous").is_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_during_a_pull_leaves_its_staging_folder() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (layer, response, _) = layer_with("usr.txt", "the whole layer");
+        let survived = Arc::new(Mutex::new(Vec::new()));
+        let (seen, folder) = (survived.clone(), rootfs.clone());
+        let (slow, _) = answering_after(response, move || {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let staged = entry.unwrap().path();
+                std::fs::File::open(&staged)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600))
+                    .unwrap();
+                assert!(crate::gc::collect(&home, &folder, u64::MAX).unwrap().exclusive);
+                seen.lock().unwrap().push(staged.is_dir());
+            }
+        });
+        let reference = Reference::parse(&format!("localhost:{slow}/team/app:1")).unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &reference, &layer)
+            .await
+            .unwrap();
+        assert_eq!(
+            *survived.lock().unwrap(),
+            [true],
+            "the staging folder of a running pull was swept"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("usr.txt")).unwrap(), "the whole layer");
+        let free = (0..200).any(|_| {
+            let free = dirs::lock_dir(&dir).unwrap().is_some();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            free
+        });
+        assert!(free, "the lock outlived the pull");
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_during_a_pull_leaves_the_layer_it_reuses() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, rootfs) = (tmp.path().join("home"), tmp.path().join("rootfs"));
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let (layer, response, _) = layer_with("usr.txt", "the whole layer");
+        let hex = layer.digest.trim_start_matches("sha256:");
+        let (complete, anonymous) = (
+            rootfs.join(format!("{hex}.complete")),
+            rootfs.join(format!("{hex}.anonymous")),
+        );
+        let (serves, _) = answering(response);
+        let operator = Reference::parse(&format!("localhost:{serves}/team/app:1")).unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator, &layer)
+            .await
+            .unwrap();
+        assert!(complete.is_file() && !anonymous.exists());
+        std::fs::File::options()
+            .write(true)
+            .open(&complete)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+
+        let collections = Arc::new(Mutex::new(Vec::new()));
+        let (seen, h, r) = (collections.clone(), home.clone(), rootfs.clone());
+        let (verifies, _) = answering_after(response, move || {
+            let report = crate::gc::collect(&h, &r, 0).unwrap();
+            seen.lock().unwrap().push((report.exclusive, report.removed));
+        });
+        let named = Reference::parse_untrusted(&format!("localhost:{verifies}/team/app:1"), true).unwrap();
+        let reused = image_layer(&fetcher, &registry, &rootfs, &named, &layer)
+            .await
+            .expect("the layer was collected while its pull was verifying it");
+        let collections = collections.lock().unwrap().clone();
+        assert!(
+            !collections.is_empty() && collections.iter().all(|c| *c == (true, 0)),
+            "{collections:?}"
+        );
+        assert_eq!(reused, dir);
+        assert_eq!(std::fs::read_to_string(dir.join("usr.txt")).unwrap(), "the whole layer");
+        assert!(complete.is_file() && anonymous.is_file());
+
+        let evicted = (0..200).any(|_| {
+            crate::gc::collect(&home, &rootfs, 0).unwrap();
+            let gone = !dir.exists();
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            gone
+        });
+        assert!(evicted, "the lock on the layer outlived the pull");
+        assert_eq!(std::fs::read_dir(&rootfs).unwrap().count(), 0);
+        let again = image_layer(&fetcher, &registry, &rootfs, &operator, &layer)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(again.join("usr.txt")).unwrap(),
+            "the whole layer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_half_removed_layer_folder_is_replaced_by_the_next_pull() {
+        layerpack_fetch::ensure_tls();
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let fetcher = Fetcher::new(store.clone(), 2).unwrap();
+        let registry = make_registry(fetcher.client().clone(), &[]);
+        let operator = |port: u16| Reference::parse(&format!("localhost:{port}/team/app:1")).unwrap();
+        let file = |layer: &layerpack_oci::image::Descriptor, suffix: &str| {
+            rootfs.join(format!("{}{suffix}", layer.digest.trim_start_matches("sha256:")))
+        };
+
+        let (half, half_response, _) = layer_with("usr.txt", "the whole layer");
+        let (serves_half, _) = answering(half_response);
+        std::fs::create_dir_all(file(&half, "").join("var")).unwrap();
+        std::fs::write(
+            file(&half, "").join("var/left"),
+            "what the collector had not removed yet",
+        )
+        .unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(serves_half), &half)
+            .await
+            .unwrap();
+        assert!(file(&half, ".complete").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("usr.txt")).ok().as_deref(),
+            Some("the whole layer"),
+            "a half-removed folder was marked complete"
+        );
+        assert!(!dir.join("var").exists());
+        let staged = || {
+            std::fs::read_dir(&rootfs)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".staging-"))
+                .count()
+        };
+        for _ in 0..500 {
+            if staged() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(staged(), 0, "the folder moved aside was not removed");
+
+        let (placed, placed_response, _) = layer_with("usr.txt", "pulled again");
+        let (serves_placed, _) = answering(placed_response);
+        std::fs::create_dir(file(&placed, "")).unwrap();
+        std::fs::write(file(&placed, "").join("usr.txt"), "placed by another pull").unwrap();
+        let other_pull = dirs::lock_dir(&file(&placed, "")).unwrap().unwrap();
+        let dir = image_layer(&fetcher, &registry, &rootfs, &operator(serves_placed), &placed)
+            .await
+            .unwrap();
+        drop(other_pull);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("usr.txt")).unwrap(),
+            "placed by another pull",
+            "the folder another pull had just placed was moved aside"
+        );
+        assert!(file(&placed, ".complete").is_file());
+        assert_eq!(staged(), 0);
+    }
+
+    fn real_directory(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) && std::fs::canonicalize(path).unwrap() == path
+    }
+
+    #[tokio::test]
+    async fn host_steps_write_their_own_directories_and_never_the_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home, outside) = (base.join("app"), base.join("home"), base.join("outside"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(app.join("main.go"), "package main").unwrap();
+        let cache = crate::cache::app_dir(&home, "app");
+        std::fs::create_dir_all(cache.join("gomodcache")).unwrap();
+        for planted in ["home", "src", "m2", "root-cache", "node", "nm-prev", "nm.key", ".lock"] {
+            std::os::unix::fs::symlink(&outside, cache.join(planted)).unwrap();
+        }
+        let pipe = std::ffi::CString::new(cache.join("src.times").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        b.step("compile", "compile", run_in("@app"), &[]);
+        let plan = b.finish();
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(plan.clone(), test_options(&app, &home, Some("app")), exec)
+            .await
+            .unwrap();
+        let work = kept_work(&home, &plan);
+        let seen = seen.lock().unwrap();
+        let of = |step: &str| seen.iter().find(|c| c.step == step).unwrap();
+        for cmd in seen.iter() {
+            assert!(!cmd.writable.is_empty());
+            for dir in &cmd.writable {
+                assert!(real_directory(dir), "{}", dir.display());
+                assert!(!cache.starts_with(dir) && !work.starts_with(dir), "{}", dir.display());
+                let parent = dir.parent().unwrap();
+                assert!(parent == cache || parent == work, "{}", dir.display());
+            }
+            for kept in [
+                "gomodcache",
+                "cargo-vendor",
+                "nm-prev",
+                "node",
+                "m2",
+                "root-cache",
+                "bundle",
+            ] {
+                assert!(!cmd.writable.contains(&cache.join(kept)), "{kept}");
+                assert!(!cmd.writable.contains(&work.join(kept)), "{kept}");
+            }
+            assert_eq!(cmd.readonly, std::slice::from_ref(&work));
+            assert!(cmd.writable.contains(&cache.join("home")));
+            assert!(cmd.writable.contains(&work.join("tmp")));
+            assert!(cmd.writable.contains(&work.join("out")));
+        }
+        assert_eq!(of("build").cwd, cache.join("src"));
+        assert!(of("build").writable.contains(&cache.join("src")));
+        assert!(!of("compile").writable.contains(&cache.join("src")));
+        assert_eq!(
+            std::fs::read_to_string(cache.join("src/main.go")).unwrap(),
+            "package main"
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        for gone in ["m2", "root-cache", "node", "nm-prev", "nm.key", "src.times"] {
+            assert!(std::fs::symlink_metadata(cache.join(gone)).is_err(), "{gone}");
+        }
+        assert!(std::fs::symlink_metadata(cache.join(".lock")).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_steps_get_directories_of_the_work_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let plan = b.finish();
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(plan.clone(), test_options(&app, &home, None), exec)
+            .await
+            .unwrap();
+        let work = kept_work(&home, &plan);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].cwd, work.join("src"));
+        assert!(!seen[0].writable.contains(&work));
+        for dir in &seen[0].writable {
+            assert_eq!(dir.parent(), Some(work.as_path()));
+            assert!(real_directory(dir));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_builds_of_one_plan_work_in_directories_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let plan = b.finish();
+        let inside = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let i2 = inside.clone();
+        let (exec, seen) = Recorder::new(move |cmd| {
+            let (count, both) = &*i2;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            let mine = *count;
+            both.notify_all();
+            drop(
+                both.wait_timeout_while(count, std::time::Duration::from_secs(20), |n| *n < 2)
+                    .unwrap(),
+            );
+            let work = &cmd.readonly[0];
+            std::fs::write(work.join("out").join(mine.to_string()), "mine").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let build = |exec: Arc<Recorder>| {
+            let (plan, opts) = (plan.clone(), test_options(&app, &home, None));
+            tokio::spawn(async move { execute(plan, opts, exec).await })
+        };
+        let (first, second) = (build(exec.clone()), build(exec));
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].readonly, seen[1].readonly);
+        assert_ne!(seen[0].cwd, seen[1].cwd);
+        for cmd in seen.iter() {
+            let work = &cmd.readonly[0];
+            assert_eq!(cmd.cwd, work.join("src"));
+            assert_eq!(
+                std::fs::read_dir(work.join("out")).unwrap().count(),
+                1,
+                "{}",
+                work.display()
+            );
+        }
+        assert_eq!(std::fs::read_dir(home.join("work")).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_build_removes_the_work_directory_a_killed_one_left_and_no_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        let work = home.join("work");
+        let killed = work.join("0123456789ab-1");
+        std::fs::create_dir_all(killed.join("src/node_modules")).unwrap();
+        std::fs::write(killed.join(".lock"), "").unwrap();
+        let running = dirs::WorkDir::create(&work, "0123456789ab", false).unwrap();
+        std::fs::create_dir(running.path.join("src")).unwrap();
+        let unlocked = work.join("0123456789ab-7");
+        std::fs::create_dir_all(unlocked.join("src")).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("build", "build", run_in("@app"), &[]);
+        let (exec, _) = Recorder::new(|_| {});
+        let mut opts = test_options(&app, &home, None);
+        opts.keep_work = false;
+        execute(b.finish(), opts, exec).await.unwrap();
+        for _ in 0..100 {
+            if !killed.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!killed.exists());
+        assert!(running.path.join("src").is_dir());
+        assert!(unlocked.join("src").is_dir());
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_home_behind_a_link_is_used_by_its_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, real, link) = (base.join("app"), base.join("disk/home"), base.join("home"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        b.step("build", "build", run_in("."), &["source"]);
+        let (exec, seen) = Recorder::new(|_| {});
+        execute(b.finish(), test_options(&app, &link, Some("app")), exec)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].cwd.starts_with(&real), "{}", seen[0].cwd.display());
+        assert!(seen[0].tmp.as_ref().unwrap().starts_with(&real));
+        assert!(seen[0].writable.iter().all(|d| d.starts_with(&real)));
+        let rootfs = base.join("rootfs-link");
+        std::os::unix::fs::symlink(real.join("layers"), &rootfs).unwrap();
+        std::fs::create_dir_all(real.join("layers")).unwrap();
+        assert_eq!(canonical_rootfs(rootfs).unwrap(), real.join("layers"));
+        assert_eq!(rootfs_root(&real).unwrap(), real.join("rootfs"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_source_copy_never_runs_under_a_step_that_writes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (app, home) = (base.join("app"), base.join("home"));
+        for i in 0..40 {
+            std::fs::create_dir_all(app.join(format!("d{i}"))).unwrap();
+            for j in 0..50 {
+                std::fs::write(app.join(format!("d{i}/f{j}")), "x").unwrap();
+            }
+        }
+        let mut b = crate::plan::PlanBuilder::new("t", "test");
+        b.step("early", "runs without waiting for the copy", run_in("."), &[]);
+        b.step("source", "copy source", Action::CopySource { exclude: vec![] }, &[]);
+        let count = |dir: &Path| {
+            let mut n = 0;
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    n += 1;
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(e.path());
+                    }
+                }
+            }
+            n
+        };
+        let changed = Arc::new(Mutex::new(None));
+        let c2 = changed.clone();
+        let (exec, _) = Recorder::new(move |cmd| {
+            let before = count(&cmd.cwd);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            *c2.lock().unwrap() = Some((before, count(&cmd.cwd)));
+        });
+        execute(b.finish(), test_options(&app, &home, None), exec)
+            .await
+            .unwrap();
+        let (before, after) = changed.lock().unwrap().unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn the_pnpm_config_is_not_written_through_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, victim) = (tmp.path().join("home"), tmp.path().join("victim"));
+        std::fs::create_dir_all(home.join(".config/pnpm")).unwrap();
+        std::fs::write(&victim, "builder file").unwrap();
+        std::os::unix::fs::symlink(&victim, home.join(".config/pnpm/rc")).unwrap();
+        std::os::unix::fs::symlink(&victim, home.join(".config/pnpm/config.yaml")).unwrap();
+        write_pnpm_config(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "builder file");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/pnpm/rc")).unwrap(),
+            "verify-deps-before-run=false\n"
+        );
+        std::fs::remove_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), home.join(".config")).unwrap();
+        assert!(write_pnpm_config(&home).is_err());
+        assert!(
+            std::fs::read_dir(tmp.path().join("elsewhere"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn install_targets_are_plain_names_of_the_work_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(work_tree(tmp.path(), "prod").unwrap(), tmp.path().join("prod"));
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "/etc",
+            "home",
+            "tmp",
+            "out",
+            "bundle",
+            "run-build",
+            ".x",
+        ] {
+            assert!(work_tree(tmp.path(), bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_base_that_became_a_link_contains_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (real, src) = (tmp.path().join("real"), tmp.path().join("src"));
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        assert!(contained(&real, &real.join("sub")).is_ok());
+        std::os::unix::fs::symlink(&real, &src).unwrap();
+        assert!(contained(&src, &src).is_err());
+        assert!(contained(&src, &src.join("sub")).is_err());
+        assert!(contained(&tmp.path().join("missing"), &real).is_err());
+    }
+
+    #[test]
+    fn step_outputs_are_opened_without_following_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, secret) = (tmp.path().join("work"), tmp.path().join("secret"));
+        std::fs::create_dir_all(work.join("out")).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(work.join("out/app"), "binary").unwrap();
+        std::fs::write(secret.join("app"), "credentials").unwrap();
+        let bases = [work.clone()];
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut open_work_file(&bases, &work.join("out/app")).unwrap(), &mut text).unwrap();
+        assert_eq!(text, "binary");
+        std::fs::remove_file(work.join("out/app")).unwrap();
+        std::os::unix::fs::symlink(secret.join("app"), work.join("out/app")).unwrap();
+        assert!(open_work_file(&bases, &work.join("out/app")).is_err());
+        std::fs::remove_dir_all(work.join("out")).unwrap();
+        std::os::unix::fs::symlink(&secret, work.join("out")).unwrap();
+        assert!(open_work_file(&bases, &work.join("out/app")).is_err());
+        assert!(open_work_file(&bases, &secret.join("app")).is_err());
+        let pipe = std::ffi::CString::new(work.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(open_work_file(&bases, &work.join("pipe")).is_err());
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&secret, &linked).unwrap();
+        assert!(open_work_file(std::slice::from_ref(&linked), &linked.join("app")).is_err());
+    }
+
+    fn kept_layer(store: &Store, tar: &[u8], media_type: &str) -> Layer {
+        let blob = match media_type {
+            layerpack_oci::layer::MT_OCI_LAYER_ZSTD => zstd::bulk::compress(tar, 3).unwrap(),
+            _ => tar.to_vec(),
+        };
+        let stored = store.put_bytes("layer", &blob, None).unwrap();
+        Layer {
+            digest: layerpack_store::sha256_bytes(&blob),
+            diff_id: layerpack_store::sha256_bytes(tar),
+            size: blob.len() as u64,
+            uncompressed_size: tar.len() as u64,
+            media_type: media_type.to_string(),
+            path: stored.path,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_kept_system_layer_is_checked_again_before_use() {
+        use layerpack_oci::layer::{MT_OCI_LAYER_TAR, MT_OCI_LAYER_ZSTD};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let mut tar = TarWriter::new(Vec::new());
+        tar.dir("usr", 0o755).unwrap();
+        tar.file_bytes("usr/tool", 0o755, b"elf").unwrap();
+        let good = tar.finish().unwrap();
+        for media_type in [MT_OCI_LAYER_ZSTD, MT_OCI_LAYER_TAR] {
+            let layer = kept_layer(&store, &good, media_type);
+            check_kept_layer(&layer).unwrap();
+            let mut other = layer.clone();
+            other.diff_id = layerpack_store::sha256_bytes(b"another layer");
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.uncompressed_size += 1;
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.size += 1;
+            assert!(check_kept_layer(&other).is_err());
+            let mut other = layer.clone();
+            other.media_type = "application/x-anything".into();
+            assert!(check_kept_layer(&other).is_err());
+        }
+        let mut twice = good[..good.len() - 1024].to_vec();
+        twice.extend_from_slice(&good);
+        let err = check_kept_layer(&kept_layer(&store, &twice, MT_OCI_LAYER_ZSTD)).unwrap_err();
+        assert!(format!("{err:#}").contains("twice"), "{err:#}");
+    }
+
+    #[test]
+    fn packages_resolved_from_the_manifests_are_not_keyed_by_the_lockfile() {
+        let state = |unlocked: Option<&str>| {
+            Out::Npm(Arc::new(NpmState {
+                plan: InstallPlan::default(),
+                tarballs: Tarballs::default(),
+                unlocked: unlocked.map(String::from),
+            }))
+        };
+        let modules = LayerFrom::NodeModules { dev: false };
+        assert!(shared_layer(&modules, &[state(None)]));
+        assert!(!shared_layer(&modules, &[state(Some("abc"))]));
+        assert!(shared_layer(&LayerFrom::Inline { files: BTreeMap::new() }, &[]));
+        let pj = |range: &str| serde_json::json!({ "dependencies": { "left-pad": range } });
+        assert_ne!(manifests_hash(&pj("^1.0.0"), &[]), manifests_hash(&pj("^1.3.0"), &[]));
+        assert_ne!(
+            manifests_hash(&pj("^1.0.0"), &[]),
+            manifests_hash(&pj("^1.0.0"), &[("web".into(), pj("^1.0.0"))])
+        );
+        let versions = ["node=22.1.0".to_string()];
+        let locked = nm_reuse_key("hash", &versions, None);
+        assert_ne!(locked, nm_reuse_key("hash", &versions, Some("abc")));
+        assert_ne!(
+            nm_reuse_key("hash", &versions, Some("abc")),
+            nm_reuse_key("hash", &versions, Some("abd"))
+        );
+        assert!(locked.contains("hash") && locked.contains("node=22.1.0"));
+    }
+
+    fn fake_program(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\necho \"args: $*\"\necho \"cwd: $(pwd)\"\nenv\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn helper_programs_get_a_clean_environment_and_a_neutral_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let neutral = base.join("neutral");
+        std::fs::create_dir_all(&neutral).unwrap();
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let text = |out: std::process::Output| String::from_utf8(out.stdout).unwrap();
+        let uv = fake_program(&base, "uv/bin/uv");
+        let mut cmd = uv_python_install(&uv, &base.join("install"), "3.12", &base.join("cache"), &neutral);
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("args: --no-config python install --install-dir"), "{out}");
+        assert!(out.contains("-- 3.12"), "{out}");
+        assert!(out.contains(&format!("cwd: {}", neutral.display())), "{out}");
+        assert!(out.contains("UV_NO_CONFIG=1"), "{out}");
+        assert!(!out.contains("CARGO_"), "{out}");
+        assert!(out.contains(&format!("HOME={}", neutral.display())), "{out}");
+        let python = base.join("python");
+        fake_program(&python, "bin/python3");
+        let mut cmd = python_version_probe(&python);
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("args: -I -c import platform"), "{out}");
+        assert!(out.contains(&format!("cwd: {}", python.display())), "{out}");
+        assert!(!out.contains("CARGO_") && !out.contains("HOME="), "{out}");
+        let go = base.join("go");
+        fake_program(&go, "bin/go");
+        let mut cmd = go_std_build(&go, &neutral, &base.join("gocache"));
+        assert!(cmd.get_kill_on_drop());
+        let out = text(cmd.output().await.unwrap());
+        assert!(out.contains("GOENV=off"), "{out}");
+        assert!(out.contains(&format!("HOME={}", neutral.display())), "{out}");
+        assert!(out.contains(&format!("cwd: {}", neutral.display())), "{out}");
+        assert!(!out.contains("CARGO_"), "{out}");
+    }
+
+    #[test]
+    fn images_named_by_the_repo_are_public_and_anonymous() {
+        let mut env = Env::default();
+        for image in [
+            "localhost:5000/other-tenant/app:latest",
+            "127.0.0.1:5000/x",
+            "10.0.0.5/x:1",
+            "169.254.169.254/x",
+            "[::1]:5000/x",
+        ] {
+            let err = repo_image(image, &env).unwrap_err();
+            assert_eq!(
+                crate::errors::classify(&err),
+                crate::errors::ErrorClass::Config,
+                "{err:#}"
+            );
+        }
+        let named = repo_image("ghcr.io/owner/tool:1", &env).unwrap();
+        assert!(named.anonymous);
+        assert!(!Reference::parse("ghcr.io/owner/tool:1").unwrap().anonymous);
+        env.vars.insert("LAYERPACK_ALLOW_PRIVATE_REGISTRY".into(), "1".into());
+        assert!(repo_image("localhost:5000/x", &env).unwrap().anonymous);
     }
 
     struct Sleeper;

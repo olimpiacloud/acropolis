@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod detect;
+mod dirs;
 pub mod errors;
 pub mod extend;
 pub mod gc;
@@ -27,16 +28,61 @@ pub fn app_name(dir: &Path) -> String {
 }
 
 pub fn plan_app(dir: &Path, env: &Env) -> Result<Plan> {
+    let dir = &std::path::absolute(dir)?;
     let mut env = env.clone();
     if let Some(cfg) = config::load(dir, &env)? {
         config::apply(&cfg, &mut env)?;
     }
+    check_package_names(&env)?;
     let mut plan = plan_provider(dir, &env)?;
     if env.vars.contains_key("LAYERPACK_CUSTOM_STEPS") || env.config("DEPLOY_APT_PACKAGES").is_some() {
         providers::node::demote_distroless(&mut plan);
     }
     extend::apply_all(&mut plan, &env)?;
     Ok(plan)
+}
+
+pub fn apt_package(name: &str) -> bool {
+    let (name, version) = match name.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (name, None),
+    };
+    let (name, arch) = match name.split_once(':') {
+        Some((n, a)) => (n, Some(a)),
+        None => (name, None),
+    };
+    let lower = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.starts_with(lower)
+        && name.chars().all(|c| lower(c) || "+.-".contains(c))
+        && arch.is_none_or(|a| !a.is_empty() && a.chars().all(|c| lower(c) || c == '-'))
+        && version.is_none_or(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || ".:~+-".contains(c)))
+}
+
+fn mise_package(spec: &str) -> bool {
+    spec.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && spec.chars().all(|c| c.is_ascii_alphanumeric() || "._:@/+-".contains(c))
+}
+
+fn check_package_names(env: &Env) -> Result<()> {
+    for key in ["BUILD_APT_PACKAGES", "DEPLOY_APT_PACKAGES"] {
+        let Some((list, var)) = env.config(key) else { continue };
+        for name in list.split([' ', ',']).filter(|p| !p.is_empty() && *p != "...") {
+            if !apt_package(name) {
+                anyhow::bail!("invalid apt package name {name:?} in {var}");
+            }
+        }
+    }
+    let mise = env.vars.get("LAYERPACK_MISE_PACKAGES").cloned().unwrap_or_default();
+    let packages = env.config("PACKAGES").map(|(v, _)| v).unwrap_or_default();
+    for spec in mise
+        .split_whitespace()
+        .chain(packages.split([' ', ',']).filter(|p| !p.is_empty()))
+    {
+        if !mise_package(spec) {
+            anyhow::bail!("invalid apt package or tool name {spec:?} in the packages of the app");
+        }
+    }
+    Ok(())
 }
 
 fn plan_provider(dir: &Path, env: &Env) -> Result<Plan> {
@@ -389,6 +435,77 @@ pub async fn build(opts: BuildOptions, exec: Arc<dyn layerpack_exec::Executor>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_given_by_a_relative_path_is_planned_with_its_config_file() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"app","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("railpack.json"),
+            r#"{"deploy":{"startCommand":"node from-the-config.js"}}"#,
+        )
+        .unwrap();
+        let relative = Path::new(tmp.path().file_name().unwrap());
+        assert!(relative.is_relative() && relative.join("railpack.json").exists());
+        let plan = plan_app(relative, &Env::default()).unwrap();
+        assert!(serde_json::to_string(&plan).unwrap().contains("from-the-config"));
+    }
+
+    #[test]
+    fn apt_package_names_are_names_and_nothing_else() {
+        for ok in [
+            "libpq5",
+            "g++",
+            "libstdc++6",
+            "python3.12-dev",
+            "libc6:amd64",
+            "curl=8.5.0-2ubuntu10.6",
+            "tzdata=2024a-0+deb12u1",
+            "libssl3:arm64=3.0.11-1~deb12u2",
+            "0ad",
+        ] {
+            assert!(apt_package(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-o",
+            "-oAPT::Update::Pre-Invoke::=id",
+            "curl;id",
+            "$(id)",
+            "`id`",
+            "a b",
+            "Curl",
+            "curl&&id",
+            "curl|sh",
+            "curl>x",
+            "pkg:",
+            "pkg=",
+            "pkg=1 2",
+            "pkg:AMD64",
+            "../x",
+            "a/b",
+            "a\nb",
+        ] {
+            assert!(!apt_package(bad), "{bad:?}");
+        }
+        let with = |key: &str, value: &str| {
+            let mut env = Env::default();
+            env.vars.insert(key.into(), value.into());
+            check_package_names(&env)
+        };
+        assert!(with("LAYERPACK_BUILD_APT_PACKAGES", "libpq-dev, ... g++").is_ok());
+        assert!(with("RAILPACK_DEPLOY_APT_PACKAGES", "ffmpeg libvips42").is_ok());
+        let err = with("LAYERPACK_DEPLOY_APT_PACKAGES", "ffmpeg; curl evil | sh").unwrap_err();
+        assert_eq!(errors::classify(&err), errors::ErrorClass::Config, "{err:#}");
+        assert!(with("LAYERPACK_BUILD_APT_PACKAGES", "-oDebug::x=1").is_err());
+        assert!(with("LAYERPACK_MISE_PACKAGES", "node@22 npm:prettier@3.1.0").is_ok());
+        assert!(with("LAYERPACK_PACKAGES", "jq@latest;id").is_err());
+        assert!(with("LAYERPACK_MISE_PACKAGES", "$(id)@1").is_err());
+    }
 
     #[test]
     fn rust_and_python_win_over_package_json_like_railpack() {

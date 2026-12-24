@@ -8,6 +8,8 @@ pub struct ZipEntry<'a> {
     pub size: u64,
 }
 
+const MAX_DEFLATE_RATIO: u64 = 1032;
+
 fn u16le(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
@@ -81,9 +83,10 @@ pub fn entries(buf: &[u8]) -> Result<Vec<ZipEntry<'_>>> {
 impl ZipEntry<'_> {
     pub fn read_all(&self) -> Result<Vec<u8>> {
         match self.method {
-            0 => Ok(self.data.to_vec()),
+            0 if self.data.len() as u64 == self.size => Ok(self.data.to_vec()),
+            0 => bail!("zip entry {} size mismatch", self.name),
             8 => {
-                let mut out = Vec::with_capacity(self.size as usize);
+                let mut out = Vec::with_capacity(self.size.min(self.data.len() as u64 * MAX_DEFLATE_RATIO) as usize);
                 flate2::read::DeflateDecoder::new(self.data)
                     .take(self.size + 1)
                     .read_to_end(&mut out)?;

@@ -4,6 +4,45 @@ All notable changes to Layerpack, called Acropolis until 0.3.1. The format follo
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.1) - 2026-12-23
+
+Security release. A review of what Layerpack does as root with code it did not write found ways for a build to reach past its own folders. Update before you build code from others. The details are in decision D28 and in `SECURITY.md`.
+
+### Build steps
+
+- **A step writes only its own folders:** the copy of the app, its home, the caches of its tools and its temporary folder. The work folder of the build and the cache of the app used to be writable as a whole, and Layerpack then followed links a step left there.
+- **A step has a `/tmp` of its own.** It used to share the machine's, and could read what other programs kept there.
+- **`/run` and Layerpack's home are hidden from steps.** A step can no longer use the Docker socket, or read the store and the caches of other apps. `LAYERPACK_MASK_PATHS` hides more folders, and `LAYERPACK_ALLOW_HOST_RUN=1` shows `/run` again.
+- **A step ends with its build.** A process that left its session, or that outlived a timeout, kept running after `layerpack build` returned.
+- A step cannot use `io_uring`, type into the terminal that started the build, or open VM sockets.
+- A step never starts in a folder that is hidden from it.
+
+### What Layerpack does itself
+
+- Files in folders that steps can write are created and read without following links: Go modules, vendored crates, `node_modules`, patches, the output of the bundler and the files of each layer.
+- The bundler reads every module itself, from inside the app. An import with `?` in its path could put any file of the machine into the image.
+- The `uv` version and the Rust channel are checked before they become part of a URL. A crafted version installed another package as `uv`.
+- An image named by the app in `deploy.inputs` is pulled without the machine's registry passwords, and only from public hosts.
+- An imported cache brings no links that leave it, and nothing that an export leaves out.
+- Builds that run at the same time never share a work folder, also when containers share the `work` volume.
+- `uv`, Python and Go, when Layerpack runs them itself, get a clean environment and a neutral folder.
+- The class of an error comes from its type, not from text the app can print. An app could make its failures look like network problems and be built twice.
+
+### Limits
+
+- Downloads stop at 32 GiB, npm packages at 1 GiB, an archive at 2,000,000 entries and a file of the app that Layerpack reads at 32 MiB.
+- A package checked only by SHA-1 is downloaded in every build instead of kept.
+
+### Changes you may notice
+
+- A build step that talks to the Docker socket fails. Set `LAYERPACK_ALLOW_HOST_RUN=1` on the machine if you want that.
+- Go prints `go: writing stat cache: read-only file system` when the app is a git checkout. The build works.
+- Only `tsc` or `vue-tsc` with flags runs next to the native bundler. Any other command before `vite build` runs in the build step.
+- A `tsconfig.json` in a subfolder, and an `extends` that names a package, are not read by the native bundler.
+- With `nodeLinker: pnpm`, yarn keeps its folder inside the copy of the app.
+- A `.dockerignore` or a `pnpm-workspace.yaml` that is a link to a file outside the app, or larger than 32 MiB, stops the build.
+- Releases are built only from commits on `main`, and a published version is never replaced.
+
 ## [0.5.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.0) - 2026-12-22
 
 The tests that other builders publish now run on every change, at their current versions. This release fixes what they found.

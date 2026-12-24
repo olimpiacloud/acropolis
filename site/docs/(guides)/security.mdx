@@ -10,7 +10,7 @@ Layerpack is made to build code that you didn't write. This page says how far th
 ## In short
 
 - Everything it downloads is checked before it is used.
-- A build step can't read your credentials or write outside its folder.
+- When Layerpack runs as root, a build step can't read your registry credentials or the variables Layerpack was started with, and it can't write outside its folders. It can still read the other files of the machine, those under `/root` and `/home` included. Without root, build steps are not isolated.
 - **It is not a virtual machine.** Code from different owners needs a separate container or machine per build.
 
 ## Downloads
@@ -29,11 +29,16 @@ Layerpack refuses `http://` and private addresses for its own downloads. It does
 
 ## Build steps
 
-Each step runs with its own processes and mounts. It has:
+This isolation needs root. When Layerpack runs as root, each step runs with its own processes and mounts. It has:
 
-- the system in read-only mode, except its working folder, its app's cache and the temporary folders;
+- the system in read-only mode. A step writes only its own folders: the copy of the app it builds, the caches of its tools, and a `/tmp` and a `/var/tmp` that belong to the build, not to the machine;
+- from Layerpack's own folder, only the tools, its working folder and its app's cache. It does not see the downloads, the caches of other apps or other builds;
 - the permissions of an ordinary container, and a system call filter based on Docker's;
 - no network, unless it is needed to install or to build.
+
+`/run` is hidden from steps, because the sockets of services such as Docker are there. `LAYERPACK_ALLOW_HOST_RUN=1` shows it again, and `LAYERPACK_MASK_PATHS` hides more folders or files of the machine: see [Settings of the machine](/configuration#settings-of-the-machine). A unix socket anywhere else, for example under `/var/lib` or `/var/snap`, stays reachable from a step unless you list its folder in `LAYERPACK_MASK_PATHS`.
+
+Without root there is no isolation of build steps. A step runs as your user: it reads and writes what you can, your credentials and Layerpack's own folder included, and it connects to the same sockets. Build only your own code that way.
 
 A step that does have network can reach anything the container reaches. `--hermetic off` removes this isolation: use it only with your own code.
 
@@ -41,7 +46,7 @@ Python, Ruby, PHP, Java, .NET and Elixir install their packages with network acc
 
 ## Credentials
 
-Registry passwords go only to their registry. Build steps can't see them.
+Registry passwords go only to their registry. When Layerpack runs as root, build steps can't see them. Without root, a step reads the same files as your user, `~/.docker` included.
 
 Variables passed with `-e` do reach the build, because the build may need them. A script of the app, or of one of its packages, can print them. Pass only what the build uses.
 

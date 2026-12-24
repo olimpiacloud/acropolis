@@ -1,3 +1,5 @@
+pub mod nofollow;
+
 use base64::Engine;
 use sha2::Digest;
 use std::ffi::{CStr, CString};
@@ -240,6 +242,9 @@ impl Store {
     }
 
     pub fn get(&self, i: &Integrity) -> Option<StoredBlob> {
+        if i.algo == Algo::Sha1 {
+            return None;
+        }
         let path = self.blob_path(i);
         let meta = fs::metadata(&path).ok()?;
         let truncated = match recorded_len(&path) {
@@ -359,7 +364,11 @@ impl BlobWriter<'_> {
                 actual: actual.to_sri(),
             });
         }
-        let key = actual.clone();
+        let key = if actual.algo == Algo::Sha1 {
+            sha256.clone()
+        } else {
+            actual
+        };
         let path = self.store.blob_path(&key);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -485,6 +494,26 @@ mod tests {
         let err = store.put_bytes("bad", b"tampered", Some(good.clone())).unwrap_err();
         assert!(matches!(err, Error::IntegrityMismatch { .. }));
         assert_eq!(fs::read_dir(store.tmp_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sha1_verifies_a_download_but_never_names_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let sha1 = hash_bytes(Algo::Sha1, b"payload");
+        let blob = store.put_bytes("old", b"payload", Some(sha1.clone())).unwrap();
+        assert_eq!(blob.integrity, sha256_bytes(b"payload"));
+        assert_eq!(blob.path, store.blob_path(&sha256_bytes(b"payload")));
+        assert!(!dir.path().join("blobs/sha1").exists());
+        assert!(store.get(&sha1).is_none());
+        assert!(store.get(&blob.sha256).is_some());
+        let planted = store.blob_path(&sha1);
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        fs::write(&planted, b"collision").unwrap();
+        fs::write(planted.with_extension("sha256"), sha256_bytes(b"collision").hex()).unwrap();
+        assert!(store.get(&sha1).is_none());
+        let err = store.put_bytes("bad", b"tampered", Some(sha1)).unwrap_err();
+        assert!(matches!(err, Error::IntegrityMismatch { .. }));
     }
 
     #[test]

@@ -35,10 +35,12 @@ Layerpack isolates each step with kernel features that containers block by defau
 docker run --cap-add SYS_ADMIN \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v layerpack-work:/var/lib/layerpack/work \
-  ghcr.io/olimpiacloud/layerpack-builder:0.5.0 ...
+  ghcr.io/olimpiacloud/layerpack-builder:0.5.1 ...
 ```
 
 `/var/lib/layerpack/work` has to be a volume: overlayfs does not work on top of the container's own disk. In Kubernetes, use an `emptyDir`.
+
+The named volume of the example is shared by every container started this way. That is safe from version 0.5.1 on, on a local disk, when every container that uses the volume runs 0.5.1 or later: each build creates a folder of its own there and holds a lock on it, and Layerpack only cleans a folder whose build has ended. Version 0.5.0 does not look at that lock, so don't share the volume with it. A build step never sees the folder of another build.
 
 ## Rebuild only when it matters
 
