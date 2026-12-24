@@ -336,11 +336,13 @@ pub(crate) fn mount_setattr_errno() -> Option<i32> {
     })
 }
 
-pub(crate) fn recursive_readonly(probed: Option<i32>) -> Result<()> {
+pub(crate) fn recursive_readonly(probed: Option<i32>, in_image: bool) -> Result<()> {
     if probed == Some(libc::ENOSYS) {
-        bail!(
-            "this kernel has no mount_setattr (Linux 5.12 or newer), which build steps need for a read-only view of the machine; pass --hermetic=off to build without isolation"
-        );
+        let needs = "this kernel has no mount_setattr (Linux 5.12 or newer), which build steps need for a read-only view of the machine";
+        if in_image {
+            bail!("{needs}; this step runs inside an image, which has no mode without it");
+        }
+        bail!("{needs}; pass --hermetic=off to build without isolation");
     }
     Ok(())
 }
@@ -1182,7 +1184,7 @@ impl HostExecutor {
         c.process_group(0);
         let hardened = self.hardens();
         if hardened {
-            recursive_readonly(mount_setattr_errno())?;
+            recursive_readonly(mount_setattr_errno(), false)?;
             let readonly: Vec<PathBuf> = self.readonly.iter().chain(&cmd.readonly).cloned().collect();
             let (mut mounts, cwd) = Mounts::plan(&readonly, &cmd.writable, &masked, cmd.tmp.as_deref(), &cmd.cwd)
                 .with_context(|| format!("preparing the sandbox of step {}", cmd.step))?;
@@ -2039,11 +2041,17 @@ mod tests {
 
     #[test]
     fn without_mount_setattr_steps_do_not_start() {
-        let err = recursive_readonly(Some(libc::ENOSYS)).unwrap_err().to_string();
+        let err = recursive_readonly(Some(libc::ENOSYS), false).unwrap_err().to_string();
         assert!(err.contains("mount_setattr") && err.contains("--hermetic=off"), "{err}");
-        assert!(recursive_readonly(Some(libc::EINVAL)).is_ok());
+        let in_image = recursive_readonly(Some(libc::ENOSYS), true).unwrap_err().to_string();
+        assert!(
+            in_image.contains("has no mount_setattr (Linux 5.12 or newer)") && !in_image.contains("--hermetic"),
+            "{in_image}"
+        );
+        assert!(recursive_readonly(Some(libc::EINVAL), false).is_ok());
         assert_ne!(mount_setattr_errno(), Some(libc::ENOSYS));
-        assert!(recursive_readonly(mount_setattr_errno()).is_ok());
+        assert!(recursive_readonly(mount_setattr_errno(), false).is_ok());
+        assert!(recursive_readonly(mount_setattr_errno(), true).is_ok());
     }
 
     #[tokio::test]
