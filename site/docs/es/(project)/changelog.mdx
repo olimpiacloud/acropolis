@@ -14,7 +14,7 @@ Los rebuilds conservan los pasos que agregas en `layerpack.json`, y un sitio est
 ### Sitios estáticos
 
 - **Un sitio estático responde `304` cuando el build tiene una fecha.** Caddy toma `ETag` y `Last-Modified` de la fecha de cada archivo, y Layerpack escribía todos los archivos sin fecha. Con `SOURCE_DATE_EPOCH` en el entorno de `layerpack`, los archivos del sitio llevan esa fecha, y una fracción de segundo que sigue a su contenido: `Last-Modified` es la fecha y `ETag` cambia con cada archivo. El mismo código con la misma fecha da la misma imagen.
-- Sin `SOURCE_DATE_EPOCH` la imagen es la que Layerpack construía antes, y el build indica que el sitio no envía ninguno de los dos headers.
+- Sin fecha la imagen es la que Layerpack construía antes, y el build indica que el sitio no envía ninguno de los dos headers. `0` y `1` significan que no hay fecha, y `LAYERPACK_SOURCE_DATE_EPOCH` se lee primero cuando están las dos.
 
 ### Rebuilds más rápidos
 
