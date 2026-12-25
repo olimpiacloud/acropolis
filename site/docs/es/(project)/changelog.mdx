@@ -7,6 +7,42 @@ description: >-
 
 El original está en [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md), en inglés. Hasta la 0.3.1 Layerpack se llamó Acropolis.
 
+## [0.6.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.6.0) - 2026-12-25
+
+Los rebuilds conservan los pasos que agregas en `layerpack.json`, y un sitio estático puede responder `304`. Un cambio requiere tu atención antes de actualizar: un paso que agregas ya no ve la app salvo que la pida. Los detalles están en las decisiones D29 y D30.
+
+### Sitios estáticos
+
+- **Un sitio estático responde `304` cuando el build tiene una fecha.** Caddy toma `ETag` y `Last-Modified` de la fecha de cada archivo, y Layerpack escribía todos los archivos sin fecha. Con `SOURCE_DATE_EPOCH` en el entorno de `layerpack`, los archivos del sitio llevan esa fecha, y una fracción de segundo que sigue a su contenido: `Last-Modified` es la fecha y `ETag` cambia con cada archivo. El mismo código con la misma fecha da la misma imagen.
+- Sin `SOURCE_DATE_EPOCH` la imagen es la que Layerpack construía antes, y el build indica que el sitio no envía ninguno de los dos headers.
+
+### Rebuilds más rápidos
+
+- **Un paso que agregas en `layerpack.json` se ejecuta de nuevo solo cuando cambia algo de lo que lee**: sus comandos, sus variables, los archivos que pidió, los paquetes del build o los pasos que toma como entrada. Lo que dejó se reutiliza, y viaja en la caché que exporta `layerpack cache`. Un worker que descarga ffmpeg en un paso pasó de 18 a 2 segundos por rebuild. Un paso también se ejecuta de nuevo después de actualizar Layerpack, cuando la caché no tiene un resultado legible para él, y cuando un paso que toma como entrada no se reutilizó. Un paso que toma el build como entrada se ejecuta en cada build, y un resultado de más de 2 GiB no se conserva.
+- Los `buildAptPackages` se conservan hasta una semana en lugar de instalarse en cada build, también cuando los usa un build de Node. Python es la excepción: todavía los instala dentro de su paso de build.
+- Un paso de imagen consulta su imagen en el registro una vez cada 15 minutos, como la imagen base, y no en cada build.
+
+### Pasos
+
+- Un paso declara los archivos de la app que lee con `inputs`: `{ "local": true, "include": [...] }` para archivos de la app, `{ "step": "..." }` para lo que dejó otro paso. Los `inputs` de un paso se aceptaban y se ignoraban.
+- Una ruta relativa en `deployOutputs` se toma del `/app` del paso y, en un paso que toma el build como entrada, de la app tal como la dejaron los pasos. Antes daba una capa vacía.
+- Un paso que toma como entradas el build y otro paso encuentra en `/app` los archivos y carpetas que ese paso dejó ahí. La copia de la app los ocultaba.
+- Un miembro de un workspace de Node con build y dos paquetes locales en una misma carpeta, como `packages/a` y `packages/b`, se construye. Fallaba con `layer has the path app/packages twice`.
+- Un paso en una app de Node con script de build también recibe los `buildAptPackages`.
+
+### Cambios que puedes notar
+
+- **Incompatible: un paso que agregas ya no ve la app salvo que la pida.** Antes empezaba en la copia de la app sobre la que trabaja el build, después del build. Ahora empieza en un `/app` vacío y se ejecuta junto al build. Un paso como `"commands": ["node scripts/gen.js"]` falla, y uno como `cp -r public /out || true` da otro resultado sin fallar. `"inputs": [{ "step": "build" }]` devuelve el comportamiento anterior, y ese paso se ejecuta en cada build, como antes. Mejor: nombra lo que el paso lee, `"inputs": [{ "local": true, "include": ["scripts"] }]`, o `"inputs": []` cuando no lee nada. `layerpack plan` y `layerpack build` muestran una nota por cada paso sin `inputs`.
+- Los archivos que un paso pide en `inputs` no forman parte de sus `deployOutputs`: solo lo que el paso escribe. Un paso que toma el build como entrada es la excepción: sus salidas relativas son rutas de la app, sin importar quién las escribió.
+- Un paso que no toma el build como entrada no tiene las cachés de paquetes de la app bajo `/root` (pip, Composer, Maven), y descarga lo que instala cada vez que se ejecuta.
+- Un paso no encuentra lo que dejó en `/tmp` o en `/run` el paso sobre el que se ejecuta.
+- `layerpack build` muestra en su log las advertencias del plan. Solo las tenían `layerpack plan` y el archivo de `--info`.
+- Los pasos que se nombran entre sí en círculo detienen el plan con un error que los lista.
+- Un paso ve todas las variables de `-e` salvo que `secrets` nombre las que necesita, y un cambio en cualquier variable que ve lo ejecuta de nuevo.
+- Lo que un paso descarga no se vuelve a comprobar mientras su comando no cambie, como con un `RUN` en un Dockerfile.
+- **Lo que un paso escribe en sus propios archivos se conserva en la caché de la app y en sus exportaciones**, como lo conserva una capa de Docker. Layerpack nunca escribe el valor de una variable, pero un paso que escribe un token en un archivo lo deja ahí.
+- **Una caché es tan confiable como el código de su app.** Quien puede escribir la caché de una app puede elegir qué contiene su próxima imagen: nunca importes una caché escrita por alguien cuyo código no construirías, y mantén una caché por app. `SECURITY.md` tiene los detalles.
+
 ## [0.5.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.1) - 2026-12-23
 
 Versión de seguridad. Una revisión de lo que Layerpack hace como root con código que no escribió encontró formas en que un build llegaba más allá de sus propias carpetas. Actualiza antes de construir código de otros. Los detalles están en la decisión D28 y en `SECURITY.md`.
