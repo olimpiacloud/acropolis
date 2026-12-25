@@ -4,10 +4,14 @@ All notable changes to Layerpack, called Acropolis until 0.3.1. The format follo
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.6.0) - 2026-12-25
+
+Rebuilds keep the steps you add in `layerpack.json`, and a static site can answer `304`. One change needs your attention before you update: a step you add no longer sees the app unless it asks for it. The details are in decisions D29 and D30.
+
 ### Static sites
 
 - **A static site answers `304` when the build has a date.** Caddy takes `ETag` and `Last-Modified` from the time of each file, and Layerpack wrote every file without one. With `SOURCE_DATE_EPOCH` in the environment of `layerpack`, the files of the site carry that date, and a fraction of a second that follows their content: `Last-Modified` is the date and `ETag` changes with each file. The same source with the same date gives the same image.
-- Without `SOURCE_DATE_EPOCH` the image is the one Layerpack built before, and the build says that the site sends neither header.
+- Without a date the image is the one Layerpack built before, and the build says that the site sends neither header. `0` and `1` mean no date, and `LAYERPACK_SOURCE_DATE_EPOCH` is read first when both are set.
 
 ### Faster rebuilds
 

@@ -34,7 +34,7 @@ Layerpack aísla cada paso con funciones del kernel que los contenedores bloquea
 docker run --cap-add SYS_ADMIN \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v layerpack-work:/var/lib/layerpack/work \
-  ghcr.io/olimpiacloud/layerpack-builder:0.5.1 ...
+  ghcr.io/olimpiacloud/layerpack-builder:0.6.0 ...
 ```
 
 `/var/lib/layerpack/work` tiene que ser un volumen: overlayfs no funciona sobre el disco del propio contenedor. En Kubernetes, usa un `emptyDir`.

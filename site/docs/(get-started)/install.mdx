@@ -8,7 +8,7 @@ Layerpack runs on Linux x86_64 and arm64 with glibc 2.36 or later: Debian 12, Ub
 ## Binary
 
 ```bash
-v=v0.5.1 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
+v=v0.6.0 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
 gh release download "$v" -R olimpiacloud/layerpack -p "layerpack-$v-$target.tar.gz" -p SHA256SUMS &&
   sha256sum --ignore-missing -c SHA256SUMS &&
   gh attestation verify "layerpack-$v-$target.tar.gz" -R olimpiacloud/layerpack &&
@@ -24,7 +24,7 @@ The builder image brings Layerpack, a compiler and the usual toolchains already 
 
 ```bash
 docker run --rm --privileged -v "$PWD:/app:ro" -v /tmp/out:/out \
-  ghcr.io/olimpiacloud/layerpack-builder:0.5.1 build /app --oci /out/image.tar
+  ghcr.io/olimpiacloud/layerpack-builder:0.6.0 build /app --oci /out/image.tar
 ```
 
 It works on macOS and Windows too, through Docker. `--privileged` can be narrowed: see [Production](/production#privileges).

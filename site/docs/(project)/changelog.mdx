@@ -5,6 +5,42 @@ description: Every notable change to Layerpack by release, from the repository's
 
 The source is [`CHANGELOG.md`](https://github.com/olimpiacloud/layerpack/blob/main/CHANGELOG.md). Until 0.3.1 Layerpack was called Acropolis.
 
+## [0.6.0](https://github.com/olimpiacloud/layerpack/releases/tag/v0.6.0) - 2026-12-25
+
+Rebuilds keep the steps you add in `layerpack.json`, and a static site can answer `304`. One change needs your attention before you update: a step you add no longer sees the app unless it asks for it. The details are in decisions D29 and D30.
+
+### Static sites
+
+- **A static site answers `304` when the build has a date.** Caddy takes `ETag` and `Last-Modified` from the time of each file, and Layerpack wrote every file without one. With `SOURCE_DATE_EPOCH` in the environment of `layerpack`, the files of the site carry that date, and a fraction of a second that follows their content: `Last-Modified` is the date and `ETag` changes with each file. The same source with the same date gives the same image.
+- Without a date the image is the one Layerpack built before, and the build says that the site sends neither header. `0` and `1` mean no date, and `LAYERPACK_SOURCE_DATE_EPOCH` is read first when both are set.
+
+### Faster rebuilds
+
+- **A step you add in `layerpack.json` runs again only when something it reads changes**: its commands, its variables, the files it asked for, the build packages or the steps it takes as input. What it left is reused, and it travels in the cache that `layerpack cache` exports. A worker that downloads ffmpeg in a step went from 18 to 2 seconds per rebuild. A step also runs again after a Layerpack upgrade, when the cache has no readable result for it, and when a step it takes as input was not reused. A step that takes the build as input runs on every build, and a result above 2 GiB is not kept.
+- `buildAptPackages` are kept for up to a week instead of installed in every build, also when a Node build uses them. Python is the exception: it still installs them inside its build step.
+- An image step asks the registry for its image once every 15 minutes, as the base image does, not in every build.
+
+### Steps
+
+- A step declares the files of the app it reads with `inputs`: `{ "local": true, "include": [...] }` for files of the app, `{ "step": "..." }` for what another step left. Step `inputs` were accepted and ignored.
+- A relative path in `deployOutputs` is taken from the step's `/app`, and for a step that takes the build as input, from the app as the steps left it. It used to give an empty layer.
+- A step that takes the build and another step as inputs finds in `/app` the files and folders that step left there. The copy of the app used to hide them.
+- A Node workspace member with a build and two local packages in one folder, such as `packages/a` and `packages/b`, builds. It failed with `layer has the path app/packages twice`.
+- A step in a Node app with a build script gets the `buildAptPackages` too.
+
+### Changes you may notice
+
+- **Breaking: a step you add no longer sees the app unless it asks for it.** It used to start in the copy of the app the build works on, after the build. Now it starts in an empty `/app` and runs next to the build. A step such as `"commands": ["node scripts/gen.js"]` fails, and one such as `cp -r public /out || true` gives another result without failing. `"inputs": [{ "step": "build" }]` brings the old behaviour back, and that step runs on every build, as before. Better: name what the step reads, `"inputs": [{ "local": true, "include": ["scripts"] }]`, or `"inputs": []` when it reads nothing. `layerpack plan` and `layerpack build` print a note for every step with no `inputs`.
+- The files a step asks for in `inputs` are not part of its `deployOutputs`: only what the step writes is. A step that takes the build as input is the exception: its relative outputs are paths of the app, whoever wrote them.
+- A step that does not take the build as input has no package caches of the app under `/root` (pip, Composer, Maven), and downloads what it installs each time it runs.
+- A step does not find what the step it runs over left in `/tmp` or `/run`.
+- `layerpack build` prints the warnings of the plan in its log. Only `layerpack plan` and the `--info` file had them.
+- Steps that name each other in a circle stop the plan with an error that lists them.
+- A step sees every `-e` variable unless `secrets` names the ones it needs, and a change in any variable it sees runs it again.
+- What a step downloads is not checked again while its command stays the same, as with a `RUN` in a Dockerfile.
+- **What a step writes into its own files is kept in the app's cache and in its exports**, as a Docker layer keeps it. Layerpack never writes the value of a variable, but a step that writes a token to a file leaves it there.
+- **A cache is as trusted as the code of its app.** Whoever can write an app's cache can choose what its next image contains: never import a cache written by someone whose code you would not build, and keep one cache per app. `SECURITY.md` has the details.
+
 ## [0.5.1](https://github.com/olimpiacloud/layerpack/releases/tag/v0.5.1) - 2026-12-23
 
 Security release. A review of what Layerpack does as root with code it did not write found ways for a build to reach past its own folders. Update before you build code from others. The details are in decision D28 and in `SECURITY.md`.

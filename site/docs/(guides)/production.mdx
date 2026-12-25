@@ -34,7 +34,7 @@ Layerpack isolates each step with kernel features that containers block by defau
 docker run --cap-add SYS_ADMIN \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v layerpack-work:/var/lib/layerpack/work \
-  ghcr.io/olimpiacloud/layerpack-builder:0.5.1 ...
+  ghcr.io/olimpiacloud/layerpack-builder:0.6.0 ...
 ```
 
 `/var/lib/layerpack/work` has to be a volume: overlayfs does not work on top of the container's own disk. In Kubernetes, use an `emptyDir`.
